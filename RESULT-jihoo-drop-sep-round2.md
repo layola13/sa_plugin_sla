@@ -106,7 +106,7 @@ Case 14 (`14_partial_move.sla`: `Pair { a: Vec<u64>, b: Vec<u64> }`,
 ```
 
 Per-field records ARE created (new in round 2; round 1 had only the
-`p` husk record). **Divergence from the expected outcome: `p.a`
+`p` husk record). **Divergence from the pre-ruling expected outcome: `p.a`
 is `kept`, not `deleted`.** `p.b` is `kept` as expected.
 
 Why `p.a` is kept — evidence chain (all first-hand, this round):
@@ -139,10 +139,7 @@ Why `p.a` is kept — evidence chain (all first-hand, this round):
    not between Pass B and the emission (the Q6 mirror invariant
    holds: Pass B and `emitRelease` agree on every field).
 
-**Open item for Muse:** whether the checker should taint `p.a`
-on a by-value field call (so Pass B deletes the record), or the
-expectation should be corrected to "kept (cloned, caller still
-owns)". No new unsoundness either way: sep/fused `.sa` are
+**Ruled by Muse 21022 (option A — Jev A 1.0/conf 1.0, hydrogen A 0.97/conf 0.97):** the expectation is corrected to "kept (cloned, caller still owns)"; the checker is NOT changed. Tainting `p.a` on a by-value field call would mark it consumed and could suppress the scope-exit drop (leak) or misreport use-after-move — contrary to clone semantics. KEPT is correct. No new unsoundness either way: sep/fused `.sa` are
 byte-identical, so round 2 changed nothing for case 14's
 emission; the record status affects only the audit trail here,
 because `p` survives in the cleanup list via its kept husk
@@ -177,9 +174,7 @@ record and `emitRelease`'s own gates decide the emission.
 | (b) A/B `.sa` byte-identical | **PASS** — 15/15 |
 | (c) Corpus runs OK | **PASS** — 14/14 native + case-15 `sla test` 6/6 |
 
-Case-14 audit divergence (§4) is recorded as an open item for
-Muse; it does not break any trio leg (the trio measures
-equivalence, and sep/fused agree everywhere).
+Case-14 audit divergence (§4) is resolved by Muse 21022 (option A): expectation corrected to kept, checker unchanged; it does not break any trio leg (the trio measures equivalence, and sep/fused agree everywhere).
 
 ## 7. Evidence paths (on the box, 25027)
 

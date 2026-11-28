@@ -114,9 +114,7 @@ whole local, per field, per element?
   cleanup-list name, with `key = resolved name`.
 
 **Current fallback:** the per-field / per-element sub-decisions stay
-inside `emitRelease` / `emitDeepValueDropText` (corpus 14: `p.a`
-deleted, `p.b` kept — decided by the existing taint gates, not by
-records). The record layer only decides whole-local delete-or-keep.
+inside `emitRelease` / `emitDeepValueDropText` (corpus 14: `p.a` kept [Muse 21022: by-value call clones, caller still owns], `p.b` kept — decided by the existing taint gates, not by records). The record layer only decides whole-local delete-or-keep.
 Lifting the sub-decisions into per-field records (keyed `"key.field"`,
 `"key.index"`, per A11) is the follow-up once Q3/Q5 fix the scope.
 

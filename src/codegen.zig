@@ -4,6 +4,24 @@ const ast = @import("ast.zig");
 const contract_parser = @import("contract_parser.zig");
 const type_checker = @import("type_checker.zig");
 const lowering_rules = @import("lowering_rules.zig");
+const drop_sep = @import("drop_sep.zig");
+
+/// jihoo ③ — MoveFacts adapter: exposes Codegen's emission-time
+/// state (consumed_bindings + the special-handle maps) as the
+/// MoveFacts interface drop_sep.trim() consults. See drop_sep.zig.
+const DropSepFactsCtx = struct {
+    codegen: *Codegen,
+
+    fn isConsumed(ctx: *anyopaque, name: []const u8) bool {
+        const self: *DropSepFactsCtx = @ptrCast(@alignCast(ctx));
+        return self.codegen.consumed_bindings.contains(name);
+    }
+
+    fn canSkip(ctx: *anyopaque, name: []const u8) bool {
+        const self: *DropSepFactsCtx = @ptrCast(@alignCast(ctx));
+        return self.codegen.dropSepCanSkipRelease(name);
+    }
+};
 
 pub const CodegenError = error{
     CodegenError,
@@ -215,6 +233,11 @@ pub const Codegen = struct {
     // release emission currently in progress (set by the branch-scoped
     // and function-tail cleanup emitters). Null = union snapshot.
     current_drop_node: ?*const ast.Node = null,
+    // jihoo ③ — whether the drop insertion/trimming separation is
+    // active (default true). Set from the JIHOO_NO_ELAB kill switch
+    // (PROVISIONAL name — pending Q1) in initWithOptions; when false
+    // the fused elaborator runs as before (design I6).
+    drop_sep_enabled: bool = true,
     closure_bindings: std.StringHashMap(*const ast.ClosureLiteral),
     closure_param_regs: std.StringHashMap([]const u8),
     stack_alloc_bindings: std.StringHashMap(void),
@@ -383,7 +406,7 @@ pub const Codegen = struct {
         for (options.injected_address_bindings) |binding| {
             injected_address_bindings.put(binding.name, binding.address) catch {};
         }
-        return .{
+        var cg: Codegen = .{
             .allocator = allocator,
             .tc = tc,
             .out = std.array_list.Managed(u8).init(allocator),
@@ -469,6 +492,8 @@ pub const Codegen = struct {
             .thread_helper_idx = 0,
             .use_plain_time_sleep_ms_abi = false,
         };
+        cg.drop_sep_enabled = !drop_sep.isSeparationDisabled();
+        return cg;
     }
 
     pub fn deinit(self: *Codegen) void {
@@ -804,7 +829,9 @@ pub const Codegen = struct {
             const prev_drop_node = self.current_drop_node;
             self.current_drop_node = last;
             defer self.current_drop_node = prev_drop_node;
-            for (list.items) |c_name| try self.emitRelease(c_name);
+            // jihoo ③ — A3 block exit: Pass A + Pass B over the list.
+            const kept_tail = try self.dropSepFilterCleanups(list.items, .a3_block_exit, "block-tail");
+            for (kept_tail) |c_name| try self.emitRelease(c_name);
         }
         return result;
     }
@@ -2294,6 +2321,97 @@ pub const Codegen = struct {
         try self.emitRelease(resolved_name);
     }
 
+    // jihoo ③ — whether skipping this consumed local's emitRelease is
+    // a pure no-op. Consults exactly the maps emitRelease's arms
+    // consult: a live handle (mutex/refcell/rwlock/file/borrow-temp/
+    // mpsc/iter-chain) or a mutex guard to flush for this receiver
+    // means the release has side effects and must still run. A name
+    // that is an active loop-body local of primitive type is also
+    // never skippable: emitLoopBodyLocalCleanup retires it with an
+    // explicit `!name` even when consumed (force_consumed_primitive).
+    fn dropSepCanSkipRelease(self: *Codegen, name: []const u8) bool {
+        if (self.borrow_source_temps.contains(name)) return false;
+        if (self.refcell_borrow_handles.contains(name)) return false;
+        if (self.mutex_guard_handles.contains(name)) return false;
+        if (self.mutex_lock_results.contains(name)) return false;
+        if (self.rwlock_guard_handles.contains(name)) return false;
+        if (self.rwlock_lock_results.contains(name)) return false;
+        if (self.file_bindings.contains(name)) return false;
+        if (self.iter_chain_bindings.contains(name)) return false;
+        if (self.mpsc_receiver_alias_channels.contains(name)) return false;
+        if (self.mpsc_sender_bindings.contains(name)) return false;
+        if (self.activeLoopBodyLocalContainsName(name)) {
+            if (self.local_binding_types.get(name)) |ty| {
+                if (ty.* == .primitive) return false;
+            }
+        }
+        // Mutex-guard flush: a consumed receiver with live guards.
+        var git = self.mutex_guard_handles.iterator();
+        while (git.next()) |entry| {
+            if (std.mem.eql(u8, entry.value_ptr.mutex_reg, name)) return false;
+        }
+        var rit = self.mutex_lock_results.iterator();
+        while (rit.next()) |entry| {
+            if (std.mem.eql(u8, entry.value_ptr.mutex_reg, name)) return false;
+        }
+        return true;
+    }
+
+    // jihoo ③ — Pass A + Pass B for a scope-exit cleanup list.
+    // Builds drop records from `names` (Pass A), trims them with the
+    // MoveFacts adapter (Pass B), and returns the names whose drop
+    // survives (kept records, in list order) plus any name that owns
+    // nothing (iter-chain bindings, which pass through untouched).
+    // When the separation is disabled (kill switch JIHOO_NO_ELAB),
+    // returns `names` unchanged and the fused path runs as before.
+    // The returned slice is allocated from self.allocator (arena).
+    fn dropSepFilterCleanups(self: *Codegen, names: []const []const u8, site: drop_sep.DropSite, origin: []const u8) CodegenError![]const []const u8 {
+        if (!self.drop_sep_enabled) return names;
+        var items = std.array_list.Managed(drop_sep.DropItem).init(self.allocator);
+        defer items.deinit();
+        var kept = std.array_list.Managed([]const u8).init(self.allocator);
+        for (names) |name| {
+            if (self.iter_chain_bindings.contains(name)) {
+                try kept.append(name);
+                continue;
+            }
+            const resolved = self.resolveBindingName(name);
+            const clone_covered = self.tc.dropCloneCoversAt(self.current_drop_node, resolved);
+            const taint_covered = self.tc.dropTaintCoversAt(self.current_drop_node, resolved);
+            const kind: drop_sep.DropKind = blk: {
+                const ty = self.local_binding_types.get(resolved) orelse break :blk .shallow;
+                const plan = self.tc.planValueDrop(ty) catch break :blk .shallow;
+                break :blk drop_sep.kindForPlan(plan, clone_covered);
+            };
+            try items.append(.{
+                .local = resolved,
+                .key = resolved,
+                .kind = kind,
+                .clone_covered = clone_covered,
+                .taint_covered = taint_covered,
+                .origin = origin,
+            });
+        }
+        const records = try drop_sep.buildRecords(self.allocator, items.items, site);
+        defer self.allocator.free(records);
+        var facts_ctx = DropSepFactsCtx{ .codegen = self };
+        const facts = drop_sep.MoveFacts{
+            .ctx = &facts_ctx,
+            .is_consumed = DropSepFactsCtx.isConsumed,
+            .can_skip = DropSepFactsCtx.canSkip,
+        };
+        drop_sep.trim(records, &facts);
+        // jihoo ③ — audit trail (JIHOO_DROP_SEP_DEBUG=1): the A/B .sa
+        // diff cannot distinguish a Pass B delete from a kept record
+        // that emitRelease early-returns on, so the debug report is
+        // what proves the delete decisions actually fire.
+        drop_sep.debugPrintRecords(records);
+        for (records) |rec| {
+            if (rec.status == .kept) try kept.append(rec.local);
+        }
+        return kept.toOwnedSlice();
+    }
+
     fn pushLoopBodyLocalScope(self: *Codegen) CodegenError!void {
         self.loop_body_local_scopes.append(std.array_list.Managed([]const u8).init(self.allocator)) catch return CodegenError.OutOfMemory;
         self.loop_body_block_depths.append(0) catch return CodegenError.OutOfMemory;
@@ -2359,12 +2477,21 @@ pub const Codegen = struct {
     fn emitActiveLoopBodyLocalCleanups(self: *Codegen, skip_list: ?*const std.array_list.Managed([]const u8), force_consumed_primitive: bool) CodegenError!void {
         if (self.loop_body_local_scopes.items.len == 0) return;
         const scope = &self.loop_body_local_scopes.items[self.loop_body_local_scopes.items.len - 1];
-        var i = scope.items.len;
+        // jihoo ③ — A5 loop-body exit: build records for the scope's
+        // locals (minus the skip list), trim (Pass B), then emit the
+        // kept ones in reverse order, as today. The canSkip adapter
+        // keeps consumed primitives (retired with an explicit `!name`
+        // by emitLoopBodyLocalCleanup) out of the deleted set.
+        var loop_release = std.array_list.Managed([]const u8).init(self.allocator);
+        defer loop_release.deinit();
+        for (scope.items) |item| {
+            if (!self.cleanupListContainsName(skip_list, item)) try loop_release.append(item);
+        }
+        const kept_loop = try self.dropSepFilterCleanups(loop_release.items, .a5_loop_body_exit, "loop-body");
+        var i = kept_loop.len;
         while (i > 0) {
             i -= 1;
-            if (!self.cleanupListContainsName(skip_list, scope.items[i])) {
-                try self.emitLoopBodyLocalCleanup(scope.items[i], force_consumed_primitive);
-            }
+            try self.emitLoopBodyLocalCleanup(kept_loop[i], force_consumed_primitive);
         }
     }
 
@@ -2975,7 +3102,11 @@ pub const Codegen = struct {
         var saved_refcell_handles = self.refcell_borrow_handles.clone() catch return CodegenError.OutOfMemory;
         defer saved_refcell_handles.deinit();
 
-        for (names) |name| try self.emitRelease(name);
+        // jihoo ③ — A3 branch exit (best-effort site: the checker
+        // does not stamp the list with its site yet). Trim against
+        // the entry state, before the transaction restores it.
+        const kept_branch = try self.dropSepFilterCleanups(names, .a3_block_exit, "branch-scoped");
+        for (kept_branch) |name| try self.emitRelease(name);
 
         try self.restoreConsumedBindings(&saved_consumed);
         try self.restoreBorrowSourceTemps(&saved_borrow_sources);
@@ -3001,9 +3132,16 @@ pub const Codegen = struct {
             const prev_drop_node = self.current_drop_node;
             self.current_drop_node = stmt;
             defer self.current_drop_node = prev_drop_node;
+            // Filter the list through the transfer-result plan
+            // first, then through the ③ record layer (Pass A + B).
+            var tail_release = std.array_list.Managed([]const u8).init(self.allocator);
+            defer tail_release.deinit();
             for (list.items) |name| {
-                if ((try self.planFunctionResultCleanup(name, tail_expr)).releasesValue()) try self.emitRelease(name);
+                if ((try self.planFunctionResultCleanup(name, tail_expr)).releasesValue()) try tail_release.append(name);
             }
+            // jihoo ③ — A1 function exit.
+            const kept_fn_tail = try self.dropSepFilterCleanups(tail_release.items, .a1_function_exit, "fn-tail");
+            for (kept_fn_tail) |name| try self.emitRelease(name);
         }
     }
 
@@ -3016,9 +3154,14 @@ pub const Codegen = struct {
         // transfer-result plan as the block-local tail cleanups so a
         // parameter that IS the result is never released.
         if (self.tc.fn_exit_cleanups.get(f)) |list| {
+            var param_release = std.array_list.Managed([]const u8).init(self.allocator);
+            defer param_release.deinit();
             for (list.items) |name| {
-                if ((try self.planFunctionResultCleanup(name, tail_expr)).releasesValue()) try self.emitRelease(name);
+                if ((try self.planFunctionResultCleanup(name, tail_expr)).releasesValue()) try param_release.append(name);
             }
+            // jihoo ③ — A1 function exit (parameters).
+            const kept_params = try self.dropSepFilterCleanups(param_release.items, .a1_function_exit, "fn-tail-params");
+            for (kept_params) |name| try self.emitRelease(name);
         }
     }
 
@@ -11089,7 +11232,9 @@ pub const Codegen = struct {
                 const prev_drop_node = self.current_drop_node;
                 if (f.body.len > 0) self.current_drop_node = f.body[f.body.len - 1];
                 defer self.current_drop_node = prev_drop_node;
-                for (list.items) |c_name| try self.emitRelease(c_name);
+                // jihoo ③ — A1 function exit (void epilogue).
+                const kept_void = try self.dropSepFilterCleanups(list.items, .a1_function_exit, "void-epilogue");
+                for (kept_void) |c_name| try self.emitRelease(c_name);
             }
             try self.emitVaEndIfVariadic();
             self.outPrint("    return\n", .{}) catch return CodegenError.CodegenError;
@@ -11666,7 +11811,9 @@ pub const Codegen = struct {
                 const prev_drop_node = self.current_drop_node;
                 self.current_drop_node = last;
                 defer self.current_drop_node = prev_drop_node;
-                for (list.items) |c_var| {
+                // jihoo ③ — A3 block exit (tail value into): Pass A + B.
+                const kept_tail_into = try self.dropSepFilterCleanups(list.items, .a3_block_exit, "block-tail-into");
+                for (kept_tail_into) |c_var| {
                     try self.emitRelease(c_var);
                 }
             }
@@ -11712,7 +11859,9 @@ pub const Codegen = struct {
                 const prev_drop_node = self.current_drop_node;
                 self.current_drop_node = last;
                 defer self.current_drop_node = prev_drop_node;
-                for (list.items) |c_var| {
+                // jihoo ③ — A3 block exit (tail value store): Pass A + B.
+                const kept_tail_store = try self.dropSepFilterCleanups(list.items, .a3_block_exit, "block-tail-store");
+                for (kept_tail_store) |c_var| {
                     try self.emitRelease(c_var);
                 }
             }
@@ -16421,7 +16570,9 @@ pub const Codegen = struct {
             const prev_drop_node = self.current_drop_node;
             self.current_drop_node = stmt;
             defer self.current_drop_node = prev_drop_node;
-            for (list.items) |c_var| {
+            // jihoo ③ — A3 block/scope exit: Pass A + Pass B.
+            const kept_stmt = try self.dropSepFilterCleanups(list.items, .a3_block_exit, "stmt-exit");
+            for (kept_stmt) |c_var| {
                 try self.emitLexicalCleanupRelease(c_var);
             }
         }
@@ -17556,7 +17707,15 @@ pub const Codegen = struct {
                     const prev_drop_node = self.current_drop_node;
                     self.current_drop_node = stmt;
                     defer self.current_drop_node = prev_drop_node;
-                    for (list.items) |c_var| {
+                    // jihoo ③ — A2 return path: Pass A + Pass B over
+                    // the list. The per-name loop below still applies
+                    // its own transfer-result plan and alias walk, so
+                    // a kept record for the result value may be skipped
+                    // there (same staleness as the iter-chain
+                    // pass-through); the delete path only removes names
+                    // the fused emission would no-op on.
+                    const kept_ret = try self.dropSepFilterCleanups(list.items, .a2_early_return, "return-path");
+                    for (kept_ret) |c_var| {
                         // TEXT35-OWNERSHIP (DEF-TEXT-SHADOW-CLEANUP-
                         // RESOLUTION): the cleanup list is name-based, so
                         // under shadowing every entry for a name resolves
@@ -17825,7 +17984,9 @@ pub const Codegen = struct {
                     const prev_drop_node = self.current_drop_node;
                     self.current_drop_node = stmt;
                     defer self.current_drop_node = prev_drop_node;
-                    for (list.items) |c_var| {
+                    // jihoo ③ — A4 loop exit: Pass A + Pass B.
+                    const kept_loop_exit = try self.dropSepFilterCleanups(list.items, .a4_loop_exit, "post-loop");
+                    for (kept_loop_exit) |c_var| {
                         try self.emitRelease(c_var);
                     }
                 }
@@ -17978,7 +18139,9 @@ pub const Codegen = struct {
                 defer self.current_drop_node = prev_drop_node;
                 const cleanup_list = self.tc.cleanups.getPtr(stmt);
                 if (cleanup_list) |list| {
-                    for (list.items) |c_var| {
+                    // jihoo ③ — A6 break: Pass A + Pass B.
+                    const kept_break = try self.dropSepFilterCleanups(list.items, .a6_break_continue, "break");
+                    for (kept_break) |c_var| {
                         if (self.activeLoopBodyLocalContainsName(c_var)) {
                             try self.emitLoopBodyLocalCleanup(c_var, true);
                         } else {
@@ -18001,7 +18164,9 @@ pub const Codegen = struct {
                 defer self.current_drop_node = prev_drop_node;
                 const cleanup_list = self.tc.cleanups.getPtr(stmt);
                 if (cleanup_list) |list| {
-                    for (list.items) |c_var| {
+                    // jihoo ③ — A6 continue: Pass A + Pass B.
+                    const kept_cont = try self.dropSepFilterCleanups(list.items, .a6_break_continue, "continue");
+                    for (kept_cont) |c_var| {
                         if (self.activeLoopBodyLocalContainsName(c_var)) {
                             try self.emitLoopBodyLocalCleanup(c_var, true);
                         } else {

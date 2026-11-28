@@ -10027,6 +10027,21 @@ pub const Codegen = struct {
         return helper;
     }
 
+    /// PARSUM-FIX: true when `expr` is a thread::spawn call whose slot
+    /// escapes to a real worker thread (not inline_join). The slot is
+    /// the spawned worker's env (captures live at +16..); releasing it
+    /// in the spawner is a use-after-free -- the freed block is handed
+    /// to the next alloc via tcache and every worker reads the last
+    /// interval. The slot must not enter the early-release set.
+    fn isEscapedThreadSpawn(self: *Codegen, expr: *const ast.Node) bool {
+        if (expr.* != .call_expr) return false;
+        if (!lowering_rules.isThreadSpawnCall(expr.call_expr)) return false;
+        if (self.thread_spawn_helpers.get(expr)) |helper| {
+            return !helper.inline_join;
+        }
+        return true;
+    }
+
     fn collectThreadSpawnInBlock(self: *Codegen, block: []const *ast.Node) CodegenError!void {
         // B3: scope-save for plan-time let/const-bound closure literals.
         // Entries this block's own let/const arms record are restored on
@@ -16790,7 +16805,9 @@ pub const Codegen = struct {
                             }
                         }
                     }
-                    if (callArgNeedsRelease(let.value)) try self.emitRelease(discard_reg);
+                    // PARSUM-FIX: same as the expr_stmt arm -- a discarded
+                    // thread::spawn slot escapes to the worker thread.
+                    if (callArgNeedsRelease(let.value) and !self.isEscapedThreadSpawn(let.value)) try self.emitRelease(discard_reg);
                     try self.emitStmtExitCleanups(stmt);
                     return;
                 }
@@ -18376,7 +18393,16 @@ pub const Codegen = struct {
                 } else {
                     const value_reg = try self.genExpr(expr, hoisted_allocs);
                     if (self.async_pending_return_emitted) return;
-                    try self.emitRelease(value_reg);
+                    // PARSUM-FIX: a discarded thread::spawn result is a
+                    // JoinHandle whose slot is the worker's env; the
+                    // worker still reads the captures after spawn
+                    // returns, so the spawner must not release the slot
+                    // here (use-after-free). Inline-join spawns run
+                    // synchronously, so their slot does not escape and
+                    // keeps the release.
+                    if (!self.isEscapedThreadSpawn(expr)) {
+                        try self.emitRelease(value_reg);
+                    }
                 }
             },
             .block_stmt => |blk| {

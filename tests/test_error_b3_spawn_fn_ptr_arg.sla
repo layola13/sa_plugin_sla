@@ -1,0 +1,15 @@
+// expect: TypeMismatch
+// B3 negative control: an opaque fn-pointer value is not a closure
+// literal either -- the checker rejects it, so it never reaches the
+// codegen helper lookup. The fix must not turn this into a build.
+@import "sa_std/thread.sa"
+@import "sa_std/core/result.sa"
+
+fn run_opaque(f: fn(i32) -> i32, value: i32) -> i32 {
+    let handle = thread::spawn(f);
+    return handle.join().unwrap();
+}
+
+fn main() -> i32 {
+    return 0;
+}

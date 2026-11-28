@@ -239,6 +239,12 @@ pub const Codegen = struct {
     // the fused elaborator runs as before (design I6).
     drop_sep_enabled: bool = true,
     closure_bindings: std.StringHashMap(*const ast.ClosureLiteral),
+    // B3 (DEF-SLA-CODEGEN-LET-CLOSURE-SPAWN): plan-time record of
+    // let/const-bound closure literals, so `thread::spawn(f)` where `f`
+    // was let-bound to `^|| ...` resolves to the same helper as the
+    // inline form. Populated during the collectThreadSpawnHelpers walk
+    // only; cleared per generate() and scope-restored per block.
+    plan_closure_bindings: std.StringHashMap(*const ast.ClosureLiteral),
     closure_param_regs: std.StringHashMap([]const u8),
     stack_alloc_bindings: std.StringHashMap(void),
     // DEFECT-A F-form: value-aggregate bindings that received a true
@@ -422,6 +428,7 @@ pub const Codegen = struct {
             .macro_arg_types = std.StringHashMap(*const ast.Type).init(allocator),
             .local_binding_types = std.StringHashMap(*const ast.Type).init(allocator),
             .closure_bindings = std.StringHashMap(*const ast.ClosureLiteral).init(allocator),
+            .plan_closure_bindings = std.StringHashMap(*const ast.ClosureLiteral).init(allocator),
             .closure_param_regs = std.StringHashMap([]const u8).init(allocator),
             .stack_alloc_bindings = std.StringHashMap(void).init(allocator),
             .aggregate_home_cells = std.StringHashMap([]const u8).init(allocator),
@@ -507,6 +514,7 @@ pub const Codegen = struct {
         self.macro_arg_types.deinit();
         self.local_binding_types.deinit();
         self.closure_bindings.deinit();
+        self.plan_closure_bindings.deinit();
         self.closure_param_regs.deinit();
         self.stack_alloc_bindings.deinit();
         self.aggregate_home_cells.deinit();
@@ -3536,12 +3544,59 @@ pub const Codegen = struct {
         };
     }
 
-    fn threadSpawnClosureLiteral(expr: *const ast.Node) ?*const ast.ClosureLiteral {
+    /// B3: resolve a thread::spawn argument to its closure literal.
+    /// Besides inline literals (and move-wrapped ones), a let/const-bound
+    /// identifier resolves through the plan-time bindings recorded by
+    /// collectThreadSpawnInBlock, so `let f = ^|| ...; thread::spawn(f)`
+    /// plans the same helper as `thread::spawn(^|| ...)`. Anything else
+    /// (an opaque fn value, a parameter, a non-closure) stays null and
+    /// the spawn keeps its CodegenError, as before.
+    fn threadSpawnClosureLiteral(self: *Codegen, expr: *const ast.Node) ?*const ast.ClosureLiteral {
         return switch (expr.*) {
             .closure_literal => |*lit| lit,
-            .move_expr => |mv| threadSpawnClosureLiteral(mv.expr),
+            .move_expr => |mv| self.threadSpawnClosureLiteral(mv.expr),
+            .identifier => |name| self.plan_closure_bindings.get(name),
             else => null,
         };
+    }
+
+    /// B3: one plan-time closure-binding save entry. `prev` is the value
+    /// the name held before this block's let/const arm (null = absent),
+    /// restored when the block walk exits.
+    const PlanClosureSave = struct {
+        name: []const u8,
+        prev: ?*const ast.ClosureLiteral,
+    };
+
+    /// B3: resolve a let/const value to its closure literal: the literal
+    /// itself, a move-wrapped literal, or an identifier aliasing a literal
+    /// already recorded in this walk (plan-time mirror of the FS-9
+    /// emission-time closure_bindings alias rule).
+    fn planClosureLiteralOf(self: *Codegen, value: *const ast.Node) ?*const ast.ClosureLiteral {
+        return switch (value.*) {
+            .closure_literal => |*lit| lit,
+            .move_expr => |mv| self.planClosureLiteralOf(mv.expr),
+            .identifier => |alias| self.plan_closure_bindings.get(alias),
+            else => null,
+        };
+    }
+
+    /// B3: record one let/const arm's plan-time closure binding.
+    /// `saved` is the enclosing block's scope-save list. A closure value
+    /// (or alias) is recorded; a non-closure value shadows the name, so
+    /// any earlier closure record is dropped — either way the previous
+    /// value is pushed so the block exit restores it. Names that are
+    /// neither closure-valued nor previously recorded cost no entry.
+    fn recordPlanClosureBinding(self: *Codegen, saved: *std.array_list.Managed(PlanClosureSave), name: []const u8, value: *const ast.Node) CodegenError!void {
+        const lit = self.planClosureLiteralOf(value);
+        const prev = self.plan_closure_bindings.get(name);
+        if (lit == null and prev == null) return;
+        try saved.append(.{ .name = name, .prev = prev });
+        if (lit) |l| {
+            try self.plan_closure_bindings.put(name, l);
+        } else {
+            _ = self.plan_closure_bindings.remove(name);
+        }
     }
 
     /// True when a bare call name denotes a value in scope — a free
@@ -9878,6 +9933,11 @@ pub const Codegen = struct {
     }
 
     fn collectThreadSpawnHelpers(self: *Codegen, program: *const ast.Node) CodegenError!void {
+        // B3: the plan-time closure map is walk-local; start empty so a
+        // previous generate() in this process cannot leak bindings in.
+        // (The per-block scope-save below already restores every entry
+        // a walk records, so this is belt-and-braces.)
+        self.plan_closure_bindings.clearRetainingCapacity();
         for (program.program.decls) |decl| {
             switch (decl.*) {
                 .func_decl => |f| {
@@ -9912,7 +9972,7 @@ pub const Codegen = struct {
         if (!lowering_rules.isThreadSpawnCall(call)) {
             return null;
         }
-        const closure = threadSpawnClosureLiteral(call.args[0]) orelse return null;
+        const closure = self.threadSpawnClosureLiteral(call.args[0]) orelse return null;
         if (closure.params.len != 0) return null;
         if (self.thread_spawn_helpers.get(expr)) |helper| return helper;
         const join_ty = self.tc.expr_types.get(expr) orelse return CodegenError.CodegenError;
@@ -9943,6 +10003,26 @@ pub const Codegen = struct {
     }
 
     fn collectThreadSpawnInBlock(self: *Codegen, block: []const *ast.Node) CodegenError!void {
+        // B3: scope-save for plan-time let/const-bound closure literals.
+        // Entries this block's own let/const arms record are restored on
+        // exit, so a name rebound in a nested block never leaks into the
+        // enclosing scope (a leaked literal would silently plan the wrong
+        // worker). Nested blocks restore themselves via their own frame;
+        // the function-body walk restores everything at its end.
+        var saved = std.array_list.Managed(PlanClosureSave).init(self.allocator);
+        defer {
+            var i = saved.items.len;
+            while (i > 0) {
+                i -= 1;
+                const s = saved.items[i];
+                if (s.prev) |p| {
+                    self.plan_closure_bindings.put(s.name, p) catch {};
+                } else {
+                    _ = self.plan_closure_bindings.remove(s.name);
+                }
+            }
+            saved.deinit();
+        }
         for (block) |stmt| {
             switch (stmt.*) {
                 .let_stmt => |let| {
@@ -9950,11 +10030,17 @@ pub const Codegen = struct {
                     // Record in-order so a later spawn in the same walk sees
                     // let-bound callee types (best-effort pre-pass context).
                     if (self.tc.expr_types.get(let.value)) |ty| try self.rememberLocalBindingType(let.name, ty);
+                    // B3: record a let-bound closure literal (or alias)
+                    // so a later thread::spawn of the name plans the
+                    // same helper as the inline form.
+                    try self.recordPlanClosureBinding(&saved, let.name, let.value);
                 },
                 .let_destructure_stmt => |let| try self.collectThreadSpawnInExpr(let.value),
                 .const_stmt => |c| {
                     try self.collectThreadSpawnInExpr(c.value);
                     if (self.tc.expr_types.get(c.value)) |ty| try self.rememberLocalBindingType(c.name, ty);
+                    // B3: same as let (const-bound closure literal).
+                    try self.recordPlanClosureBinding(&saved, c.name, c.value);
                 },
                 .assign_stmt => |assign| {
                     try self.collectThreadSpawnInExpr(assign.target);

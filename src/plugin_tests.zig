@@ -8263,6 +8263,43 @@ test "sla checker rejects closure literal for extern ptr param" {
     try std.testing.expect(std.mem.indexOf(u8, stderr_buf.items, "no callable trampoline address") != null);
 }
 
+test "sla B3 let-bound closure passed to thread::spawn lowers a helper" {
+    // (lxxiv) DEF-SLA-CODEGEN-LET-CLOSURE-SPAWN: a let-bound closure
+    // passed to thread::spawn failed codegen with error.CodegenError
+    // because plan-time helper collection only recognised inline
+    // closure literals. This is a codegen-level regression test: it
+    // compiles the corpus file to SA text and asserts the spawn helpers
+    // and worker functions were emitted. (The corpus @test fns cannot
+    // run under `sa sla test` yet: (lxxv) — let-bound closure lowering
+    // emits `f = ^tmp_N`, which the assembler rejects.)
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var stderr_buf = std.array_list.Managed(u8).init(std.testing.allocator);
+    defer stderr_buf.deinit();
+    var stderr_fw = sio.ForwardWriter(sio.ManagedWriter).init(sio.managedWriter(&stderr_buf));
+
+    const sa_text = (try compileSlaToSaString(
+        arena.allocator(),
+        "tests/test_unit_b3_let_closure_spawn.sla",
+        null,
+        stderr_fw.writer(),
+    )) orelse {
+        try stderr_fw.writer().flush();
+        std.debug.print("B3 compile failed: {s}\n", .{stderr_buf.items});
+        return error.TestExpectedEqual;
+    };
+    try std.testing.expect(std.mem.indexOf(u8, sa_text, "sla_thread_spawn_") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sa_text, "sla_thread_worker_") != null);
+}
+
+test "sla B3 spawn of a non-closure argument stays a TypeMismatch" {
+    try expectSlaCheckNamedDiagnostic("tests/test_error_b3_spawn_int_arg.sla", "TypeMismatch");
+}
+
+test "sla B3 spawn of an opaque fn-pointer stays a TypeMismatch" {
+    try expectSlaCheckNamedDiagnostic("tests/test_error_b3_spawn_fn_ptr_arg.sla", "TypeMismatch");
+}
+
 test "sla sab backend lowers escaped thread closure function pointer callee directly" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

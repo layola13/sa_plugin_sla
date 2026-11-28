@@ -1,0 +1,52 @@
+// B3 (gosla, DEF-SLA-CODEGEN-LET-CLOSURE-SPAWN): a let-bound closure
+// passed to thread::spawn failed codegen with error.CodegenError,
+// although the inline form worked -- the plan-time helper collection
+// only recognised inline closure literals. Before the fix this file
+// fails at build time (Codegen Error); after the fix all three tests
+// run green.
+@import "sa_std/thread.sa"
+@import "sa_std/core/result.sa"
+
+fn b3_work(v: i32) -> i32 {
+    return v + 1;
+}
+
+@test "b3 let-bound closure spawns and joins"() {
+    let a = 41;
+    let f = ^|| b3_work(a);
+    let h = thread::spawn(f);
+    let r = h.join().unwrap();
+    if r != 42 {
+        panic(77310);
+    }
+}
+
+@test "b3 let-bound closure alias spawns"() {
+    let a = 10;
+    let f = ^|| b3_work(a);
+    let g = f;
+    let h = thread::spawn(g);
+    let r = h.join().unwrap();
+    if r != 11 {
+        panic(77311);
+    }
+}
+
+@test "b3 shadowed closure does not leak out of its block"() {
+    let a = 1;
+    let f = ^|| b3_work(a);
+    if true {
+        let b = 100;
+        let f = ^|| b3_work(b);
+        let h0 = thread::spawn(f);
+        let r0 = h0.join().unwrap();
+        if r0 != 101 {
+            panic(77312);
+        }
+    };
+    let h = thread::spawn(f);
+    let r = h.join().unwrap();
+    if r != 2 {
+        panic(77313);
+    }
+}

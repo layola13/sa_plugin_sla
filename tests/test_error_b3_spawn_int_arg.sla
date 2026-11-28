@@ -1,0 +1,12 @@
+// expect: TypeMismatch
+// B3 negative control: thread::spawn only accepts a closure (literal or
+// let-bound); a non-closure argument is rejected by the checker on both
+// the baseline and the fixed compiler. The fix only widens which closure
+// spellings reach codegen; it does not widen the argument type.
+@import "sa_std/thread.sa"
+@import "sa_std/core/result.sa"
+
+fn main() -> i32 {
+    let h = thread::spawn(42);
+    return h.join().unwrap();
+}

@@ -95,6 +95,8 @@ restores the fused path exactly (the filter returns the list unchanged).
 | After ③, `zig build test` | **404/406 pass, 2 fail** — the same 2 baseline failures, **0 new failures**; the 9 new `drop_sep` IR tests all pass |
 | `drop_sep` IR tests only (`-Dtest-filter=drop_sep`) | **10/10 pass** — the 9 new `drop_sep` tests plus the pre-existing `plugin.test_0` the filter also picks up |
 
+**Env note:** this tree has no `../sci` sibling directory, so `zig build test` must be run with `SA_STD_DIR=/content/sa_all/sci/sa_std` and `SCI_ROOT=/content/sa_all/sci` set explicitly; without them 15 tests fail with `@import SLA sources: error.FileNotFound` (false failures, not a regression).
+
 ## 5. Verification — corpus A/B .sa diff + runs
 
 Plugin installed in the isolated plhome `plhome27-drop3`
@@ -150,7 +152,7 @@ Non-voting: case 15 verbatim text; branch-scoped site attribution
 ## 7. Commit
 
 - Branch: `jihoo-iii-drop-sep` (in `/content/kit-work/sa_plugin_sla-drop3`).
-- Commit: **cc594620** (parent 603232ac, plugin origin/master).
+- Commit: **ae3d778e** (parent 99276b00, plugin origin/master).
 - 4 files, +1032 / −17. Working tree clean. **Not pushed** (per assignment).
 - Installed plugin for verification: libsla.so sha256
   `7fb183c66837459e9283c208069be00de48edda92da5ebe9e17c605a7ab12610`

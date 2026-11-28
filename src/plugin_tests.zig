@@ -8292,6 +8292,35 @@ test "sla B3 let-bound closure passed to thread::spawn lowers a helper" {
     try std.testing.expect(std.mem.indexOf(u8, sa_text, "sla_thread_worker_") != null);
 }
 
+test "sla LXXVI top-level const min-int expression folds for codegen" {
+    // (lxxvi) DEF-SLA-CODEGEN-CONST-MIN-INT: a top-level const whose
+    // value is a binary expression with a binary sub-tree operand --
+    // `-9223372036854775807 - 1` (i64::MIN), whose left operand is the
+    // parser's `(0 - MAX)` unary-minus lowering -- failed codegen with
+    // a bare error.CodegenError, because the top-level binary fold only
+    // resolved literal/identifier operands and never recursed. This is
+    // a codegen-level regression test: it compiles the corpus file to
+    // SA text and asserts the folded i64::MIN literal reaches the use
+    // sites (the corpus @test also runs under `sa sla test`).
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var stderr_buf = std.array_list.Managed(u8).init(std.testing.allocator);
+    defer stderr_buf.deinit();
+    var stderr_fw = sio.ForwardWriter(sio.ManagedWriter).init(sio.managedWriter(&stderr_buf));
+
+    const sa_text = (try compileSlaToSaString(
+        arena.allocator(),
+        "tests/test_unit_toplevel_const_min_int.sla",
+        null,
+        stderr_fw.writer(),
+    )) orelse {
+        try stderr_fw.writer().flush();
+        std.debug.print("LXXVI compile failed: {s}\n", .{stderr_buf.items});
+        return error.TestExpectedEqual;
+    };
+    try std.testing.expect(std.mem.indexOf(u8, sa_text, "-9223372036854775808") != null);
+}
+
 test "sla B3 spawn of a non-closure argument stays a TypeMismatch" {
     try expectSlaCheckNamedDiagnostic("tests/test_error_b3_spawn_int_arg.sla", "TypeMismatch");
 }

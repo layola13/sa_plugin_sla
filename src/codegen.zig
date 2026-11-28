@@ -5318,11 +5318,36 @@ pub const Codegen = struct {
     // the operands cannot be reduced to scalar literals. The caller registers
     // the returned node into global_scalar_consts; the node is allocated on
     // Codegen.allocator which lives at least as long as the program AST.
+    // Resolve an operand of a top-level binary const to a scalar literal
+    // node. An operand may itself be a binary expression -- most commonly
+    // because the parser lowers unary minus to `(0 - expr)`, so a const
+    // such as `-9223372036854775807 - 1` (i64::MIN) has a binary sub-tree
+    // as its left operand. Fold such operands recursively; anything that
+    // still cannot be reduced yields null, and the caller keeps the loud
+    // emit-time CodegenError for genuinely unfoldable consts.
+    fn scalarConstantOperandNode(self: *Codegen, expr: *const ast.Node) CodegenError!?*const ast.Node {
+        if (self.scalarConstantNodeFor(expr)) |node| return node;
+        if (expr.* == .binary_expr) {
+            if (try self.foldTopLevelBinaryConst(&expr.binary_expr)) |folded| return folded;
+        }
+        return null;
+    }
+
     fn foldTopLevelBinaryConst(self: *Codegen, bin: *const ast.BinaryExpr) CodegenError!?*ast.Node {
-        const left_node = self.scalarConstantNodeFor(bin.left) orelse return null;
-        const right_node = self.scalarConstantNodeFor(bin.right) orelse return null;
+        const left_node = (try self.scalarConstantOperandNode(bin.left)) orelse return null;
+        const right_node = (try self.scalarConstantOperandNode(bin.right)) orelse return null;
         const left_lit = left_node.literal;
         const right_lit = right_node.literal;
+        // The parser lowers unary minus to `(0 - expr)` with an *integer*
+        // zero, so a negated float const (`const F: f64 = -1.5;`) reaches
+        // the fold as an int/float mix that neither the int arm (right is
+        // not an int) nor the float arm (left is not a float) accepts.
+        // Fold that exact synthetic shape by negating the operand.
+        if (bin.from_unary_neg and bin.op == .sub and left_lit == .int_val and left_lit.int_val == 0 and right_lit == .float_val) {
+            const negated = try self.allocator.create(ast.Node);
+            negated.* = .{ .literal = .{ .float_val = -right_lit.float_val } };
+            return negated;
+        }
         const folded = try self.allocator.create(ast.Node);
         switch (left_lit) {
             .int_val => |li| {

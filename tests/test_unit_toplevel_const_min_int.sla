@@ -1,0 +1,12 @@
+const LXXVI_MAX_INT: i64 = 9223372036854775807;
+const LXXVI_NEG_MAX: i64 = -9223372036854775807;
+const LXXVI_MIN_INT: i64 = -9223372036854775807 - 1;
+const LXXVI_MIN_INT_ALIAS: i64 = -LXXVI_MAX_INT - 1;
+const LXXVI_NESTED: i64 = (2 + 3) * 4;
+
+@test "top-level const min-int expression folds for codegen"() {
+    if LXXVI_MIN_INT + 1 != LXXVI_NEG_MAX { panic(17601); };
+    if LXXVI_MIN_INT_ALIAS != LXXVI_MIN_INT { panic(17602); };
+    if LXXVI_MIN_INT >= 0 { panic(17603); };
+    if LXXVI_NESTED != 20 { panic(17604); };
+}

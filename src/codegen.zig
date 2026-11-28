@@ -23108,16 +23108,31 @@ pub const Codegen = struct {
                     for (call.args, 0..) |arg, arg_index| {
                         const lowered_arg = if (arg_index < fn_ptr_ty.fn_ptr.params.len) blk: {
                             const param_ty = fn_ptr_ty.fn_ptr.params[arg_index];
+                            // DEF-LXXVII: the fn-pointer callee's parameter
+                            // is a plain by-value parameter — the fn-pointer
+                            // type carries no move marker, and every
+                            // candidate's declared parameter is by-value.
+                            // Marking it `is_move` from the type alone
+                            // disabled the copy-struct-value and
+                            // shallow-copy-preserved-value materializations
+                            // (both gated on `!param.is_move`), so a
+                            // by-value struct argument was MOVED (its loaded
+                            // heap pointer, via a temp) instead of COPIED —
+                            // and the enclosing `w = f(w)` assignment then
+                            // emitted a register rebind the verifier traps
+                            // as RegisterRedefinition 1006 (the binding was
+                            // never consumed, only the temp was moved). A
+                            // plain by-value parameter is never a move
+                            // parameter; the direct-call path already uses
+                            // the declared parameter with `is_move = false`.
+                            // The ABI `^` prefix is unaffected: it fires
+                            // whenever the type is non-copy and
+                            // non-borrow-like, regardless of `is_move`.
                             const param = ast.Param{
                                 .name = "",
                                 .ty = param_ty,
                                 .is_borrow = param_ty.* == .borrow,
-                                .is_move = !lowering_rules.byValueRawPointerParam(.{
-                                    .name = "",
-                                    .ty = param_ty,
-                                    .is_borrow = param_ty.* == .borrow,
-                                    .is_move = false,
-                                }) and !self.typeIsCopyValue(param_ty) and !lowering_rules.isBorrowLikeType(param_ty),
+                                .is_move = false,
                             };
                             break :blk try self.genCallArgForParam(arg, param, hoisted_allocs);
                         } else blk: {

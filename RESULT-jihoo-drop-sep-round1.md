@@ -149,4 +149,9 @@ Non-voting: case 15 verbatim text; branch-scoped site attribution
 
 ## 7. Commit
 
-(TODO — local commit hash after the verification is complete.)
+- Branch: `jihoo-iii-drop-sep` (in `/content/kit-work/sa_plugin_sla-drop3`).
+- Commit: **cc594620** (parent 603232ac, plugin origin/master).
+- 4 files, +1032 / −17. Working tree clean. **Not pushed** (per assignment).
+- Installed plugin for verification: libsla.so sha256
+  `7fb183c66837459e9283c208069be00de48edda92da5ebe9e17c605a7ab12610`
+  (ReleaseFast, plhome27-drop3).

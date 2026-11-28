@@ -13585,8 +13585,11 @@ pub const Codegen = struct {
 
     /// REG3-DEF-2: does the type graph reachable from `ty` (through
     /// Vec/GrowVec/Box/Rc/Arc elements, array/tuple elements and struct
-    /// fields) contain the struct type keyed `root_key`? The visited set
-    /// bounds the walk, mirroring the cycle handling of the checker's
+    /// fields) contain the struct type keyed `root_key`? Pointer and
+    /// borrow edges are followed too: a struct that reaches itself
+    /// only through a raw pointer (e.g. an error `cause: *GosError`
+    /// chain) is recursive for clone purposes. The visited set bounds
+    /// the walk, mirroring the cycle handling of the checker's
     /// planValueDrop.
     fn cloneGraphReaches(self: *Codegen, root_key: []const u8, ty: *const ast.Type, visited: *std.StringHashMap(void)) CodegenError!bool {
         if (vecElementType(ty)) |elem| return self.cloneGraphReaches(root_key, elem, visited);
@@ -13609,6 +13612,13 @@ pub const Codegen = struct {
                 return false;
             },
             .array => |arr| return self.cloneGraphReaches(root_key, arr.elem, visited),
+            // (lxxiii) DEF-SLA-CODEGEN-CLONE-RECURSION-STACKOVERFLOW:
+            // without these arms a pointer cycle was invisible to the
+            // reachability analysis, so typeHasRecursiveClone
+            // misclassified pointer-recursive structs as non-recursive
+            // and the clone generator recursed on them forever.
+            .pointer => |inner| return self.cloneGraphReaches(root_key, inner, visited),
+            .borrow => |inner| return self.cloneGraphReaches(root_key, inner, visited),
             .tuple => |tuple| {
                 for (tuple.elems) |elem| {
                     if (try self.cloneGraphReaches(root_key, elem, visited)) return true;
@@ -13766,7 +13776,19 @@ pub const Codegen = struct {
         }
         if (ty.* == .array) return try self.genArrayCloneValue(source_reg, ty.array);
         if (ty.* == .tuple) return try self.genTupleCloneValue(source_reg, ty.tuple);
-        if (self.structDeclForType(ty) != null and self.typeIsShallowCopyCallArgValue(ty, 0) and lowering_rules.shallowCopyCallArgFieldShouldRecurse(true, ty)) {
+        // (lxxiii) DEF-SLA-CODEGEN-CLONE-RECURSION-STACKOVERFLOW: the
+        // struct arm must only fire for a genuine struct value.
+        // structDeclForType peels borrow/pointer types, and
+        // shallowCopyCallArgValueBase classifies raw pointers as
+        // shallow-copyable, so without this check a `*T` field was
+        // treated as a T record: cloning the pointer re-entered the
+        // record copier on the same (interned) pointer type forever
+        // (genShallowCopyCallArgValue <-> genDeepCloneValue, same ty
+        // pointer every frame) until the compiler stack overflowed.
+        // A raw pointer is a non-owning handle: it clones as a plain
+        // word, so pointer/borrow types fall through to `return null`
+        // below instead of entering the struct clone path.
+        if (ty.* == .user_defined and self.structDeclForType(ty) != null and self.typeIsShallowCopyCallArgValue(ty, 0) and lowering_rules.shallowCopyCallArgFieldShouldRecurse(true, ty)) {
             // REG3-DEF-2: a struct type that transitively contains itself
             // cannot be clone-generated inline (generation recurses
             // forever at compile time); route the clone through the

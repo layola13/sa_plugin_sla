@@ -1,0 +1,38 @@
+// (lxxiii) DEF-SLA-CODEGEN-CLONE-RECURSION-STACKOVERFLOW.
+// Minimized from bisect_keyless_iso.sla (sha f0e06f9d...): a struct
+// that reaches itself only through a raw-pointer field (plus a Vec
+// self-reference) must not send codegen into unbounded
+// genShallowCopyCallArgValue <-> genDeepCloneValue recursion.
+// Raw pointers clone as plain words; the by-value call in
+// lxxiii_less must compile and run.
+struct LxxiiiErr {
+    msg: Vec<u8>,
+    cause: *LxxiiiErr,
+}
+
+struct LxxiiiVal {
+    tag: i64,
+    i: i64,
+    items: Vec<LxxiiiVal>,
+    err: *LxxiiiErr,
+}
+
+fn lxxiii_render(v: LxxiiiVal) -> Vec<u8> {
+    return Vec::new();
+}
+
+fn lxxiii_less(a: LxxiiiVal, b: LxxiiiVal) -> bool {
+    if a.tag == 2 {
+        if b.tag == 2 { return a.i < b.i; };
+    };
+    let ra = lxxiii_render(a);
+    let rb = lxxiii_render(b);
+    return len(ra) < len(rb);
+}
+
+@test "lxxiii clone ptr cycle does not overflow codegen"() {
+    let a = LxxiiiVal { tag: 2, i: 3, items: Vec::new(), err: 0 as *LxxiiiErr };
+    let b = LxxiiiVal { tag: 2, i: 5, items: Vec::new(), err: 0 as *LxxiiiErr };
+    if !lxxiii_less(a, b) { panic(1); };
+    if lxxiii_less(b, a) { panic(2); };
+}

@@ -6651,6 +6651,17 @@ pub fn isBorrowLikeType(ty: *const ast.Type) bool {
     };
 }
 
+/// B2 (gosla, R1539): a raw `ptr` value is an address copy, not a view
+/// into the storage it was read from. Reading a `ptr` field therefore
+/// must not register a field borrow: reassigning the field cannot
+/// invalidate the copied address, so `let e = r.err; r.err = nil;`
+/// (take-and-clear) is legal. Explicit `&` borrows keep the `.borrow`
+/// type and are unaffected, as are all non-`ptr` field borrows.
+pub fn isFieldBorrowLikeType(ty: *const ast.Type) bool {
+    if (ty.* == .primitive and ty.primitive == .raw_ptr) return false;
+    return isBorrowLikeType(ty);
+}
+
 pub fn storedValueMovesIdentifier(value: *const ast.Node, value_ty: *const ast.Type, value_is_copy: bool) ?[]const u8 {
     if (value.* != .identifier) return null;
     if (isBorrowLikeType(value_ty)) return null;

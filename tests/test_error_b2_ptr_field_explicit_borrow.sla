@@ -1,0 +1,9 @@
+// B2 control: the exemption is `ptr` reads only -- an explicit `&`
+// borrow of the same field still conflicts with a later write.
+struct PtrHolder { err: ptr }
+
+fn neg_explicit_borrow(h: &PtrHolder, other: ptr) -> i32 {
+    let e = &h.err;
+    h.err = other;
+    return 0;
+}

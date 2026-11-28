@@ -3471,6 +3471,10 @@ pub const TypeChecker = struct {
         return lowering_rules.isBorrowLikeType(ty);
     }
 
+    fn isFieldBorrowLikeType(ty: *const ast.Type) bool {
+        return lowering_rules.isFieldBorrowLikeType(ty);
+    }
+
     /// BTreeSet keys are slices/C strings at runtime (key slots hold
     /// pointer-sized string data); scalar keys (int/bool/…) would be stored
     /// as bogus pointers and silently never match. Reject them loudly.
@@ -8139,7 +8143,10 @@ pub const TypeChecker = struct {
                         try self.view_origin_of.put(let.name, vorigin);
                         try self.view_def_depth.put(let.name, self.closure_depth);
                     }
-                    if (isBorrowLikeType(declared_ty)) {
+                    // B2: a `ptr` field read is a copy, not a borrow --
+                    // do not register a field borrow for it (see
+                    // lowering_rules.isFieldBorrowLikeType).
+                    if (isFieldBorrowLikeType(declared_ty)) {
                         if (directBorrowSource(let.value)) |source| {
                             scope.lookupLocal(let.name).?.borrow_source = source;
                         }
@@ -8385,7 +8392,8 @@ pub const TypeChecker = struct {
                     }
                     // View-types stage 1: rebinding a borrow binding to a
                     // new borrowed place registers the new borrow.
-                    if (isBorrowLikeType(sym.ty)) {
+                    // B2: same ptr-read exemption as the let site.
+                    if (isFieldBorrowLikeType(sym.ty)) {
                         if (self.borrowPlaceOfValue(scope, assign.value)) |place| {
                             try self.registerFieldBorrow(scope, place, assign.target.identifier);
                         }

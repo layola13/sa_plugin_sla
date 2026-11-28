@@ -605,6 +605,16 @@ test "sla check allows Vec let alias with later use (R1394)" {
     try expectSlaCheckNamedDiagnostic("tests/test_error_r1394_string_let_move.sla", "UseAfterMove");
 }
 
+test "sla check allows ptr field take-and-clear (B2)" {
+    // B2 (gosla, R1539): reading a `ptr` field copies the address, it
+    // is not a borrow of the field -- `let e = r.err; r.err = nil;`
+    // (bufio.sla:651-652 take-and-clear) checks clean.
+    try expectSlaCheckOk("tests/test_unit_b2_ptr_field_take_clear.sla");
+    // Control: the exemption is `ptr` reads only -- an explicit `&`
+    // borrow of the same field still conflicts with a later write.
+    try expectSlaCheckBorrowConflictDiagnostic("tests/test_error_b2_ptr_field_explicit_borrow.sla", "cannot assign to `h.err`");
+}
+
 test "sla check enforces F2-A arena domains (C1)" {
     // Root admission: the section 2.2 forbidden registry, one
     // corpus file per row. The diagnostic quadruple names the

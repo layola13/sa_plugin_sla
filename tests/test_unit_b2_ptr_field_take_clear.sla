@@ -1,0 +1,10 @@
+// B2 (gosla, R1539): reading a `ptr` field copies the address, it is
+// not a borrow of the field -- take-and-clear (`let e = r.err;
+// r.err = nil;`, bufio.sla:651-652) must check clean.
+struct PtrHolder { err: ptr }
+
+fn take_clear(h: &PtrHolder, other: ptr) -> ptr {
+    let e = h.err;
+    h.err = other;
+    return e;
+}

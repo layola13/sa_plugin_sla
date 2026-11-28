@@ -34,17 +34,30 @@
 //!     all-paths-vs-some-paths proof procedure (Q3/Q5). Records whose
 //!     key is covered by union taint carry needs_flag=true so a later
 //!     round can upgrade them.
-//!   * Kill switch (PROVISIONAL name — pending Q1): JIHOO_NO_ELAB.
+//!   * Kill switch (Q1 ruling, Muse 20831, round 2): JIHOO_DROP_SEP.
 //!     Set to a non-empty value other than "0" to disable the whole ③
 //!     separation and restore the fused elaborator (design I6). Unset or
 //!     "0" enables the separation (default).
 //!
+//! Round-2 scope (Muse 20831 ballot; see DESIGN-DECISIONS-PENDING.md):
+//!   * Q1: kill switch renamed JIHOO_NO_ELAB -> JIHOO_DROP_SEP.
+//!   * Q5 per_field: per-field records (A11) — a deep_struct / tuple
+//!     local gets one record per owned field (key "local.field" /
+//!     "local.index") plus its husk record (key == local); Pass B
+//!     decides each field on the checker's per-node snapshot (Q3).
+//!   * Q3 checker_proof_only: a field record is deleted only on the
+//!     checker's per-node snapshot covering its key at the exit;
+//!     the whole-program union NEVER justifies a delete (Pass A
+//!     records taint_covered=false when there is no exit node).
+//!     Whole-local deletes stay on consumed_bindings as in round 1.
+//!   * Q2 flag-guarded drops are DEFERRED — not implemented.
+//!   * Q6 equivalence_trio: the landing gate is the equivalence trio
+//!     only (unit suite name-set, A/B .sa diff, corpus runs) — no
+//!     bench / memory harness.
+//!
 //! Deliberately NOT done this round (follow-up, see the RESULT):
-//!   * Per-field record expansion (A11): records are per-local; the
-//!     per-field sub-decisions (corpus 14: delete p.a, keep p.b) stay
-//!     inside emitRelease's taint gates. Lifting them into per-field
-//!     records (keyed "key.field") is the Q3/Q5 follow-up.
-//!   * Flag-guarded emission (Q2).
+//!   * Flag-guarded emission (Q2 — deferred by the ballot until the
+//!     Q5 per-field scope lands and is re-discussed).
 //!   * Site attribution for branch-scoped lists is best-effort A3
 //!     (the checker does not stamp cleanup lists with their site yet).
 
@@ -114,14 +127,18 @@ pub const DropStatus = enum {
 };
 
 /// Which fact justified a record's status. `consumed` is the
-/// all-paths move proof (consumed_bindings at the site).
-/// `union_taint` / `clone_taint` are recorded facts, not decisions:
-/// they mark that the union taint / clone taint covers the key, which
-/// is what a later round's flag-guarded outcome will consult.
+/// all-paths move proof (consumed_bindings at the site) for a husk
+/// record. `snapshot_taint` is the checker's per-node snapshot
+/// covering a FIELD record's key at the exit (Q3 checker_proof_only:
+/// the per-node snapshot is the checker proof for a field delete;
+/// the whole-program union never justifies a delete). `clone_taint`
+/// is a recorded fact, not a decision: it marks that the clone taint
+/// covers the key, which is what a later round's flag-guarded
+/// outcome will consult.
 pub const DropEvidence = enum {
     none,
     consumed,
-    union_taint,
+    snapshot_taint,
     clone_taint,
 };
 
@@ -137,9 +154,15 @@ pub const DropRecord = struct {
     id: u32,
     /// The owned local (resolved register name).
     local: []const u8,
-    /// Taint key for this drop unit (usually == local; "key.field"
-    /// once per-field records land — A11 follow-up).
+    /// Taint key for this drop unit: == local for a husk record,
+    /// "local.field" / "local.index" for a per-field record (Q5,
+    /// round 2 — A11). The field key is what the per-node snapshot
+    /// query and the emission's per-field gate both consult.
     key: []const u8,
+    /// True for a per-field record (key != local); false for the
+    /// husk record of a local (key == local). Pass B's delete rule
+    /// differs by shape (see trim()).
+    is_field: bool,
     site: DropSite,
     kind: DropKind,
     /// Exit identity for diagnostics (caller-provided, e.g. "stmt-exit").
@@ -149,9 +172,15 @@ pub const DropRecord = struct {
     /// dropCloneCoversAt(node, key): this local is a VEC_CLONE result
     /// sharing its payload with the source (design I3).
     clone_covered: bool,
-    /// dropTaintCoversAt(node, key): the union taint covers this key
-    /// (moved on SOME path — over-suppression direction; see the
-    /// module header). Recorded, never used to delete.
+    /// dropTaintCoversAt at the exit node: the checker's per-node
+    /// snapshot covers this key (moved on SOME path — the snapshot
+    /// unions branch arms, so this is NOT an all-paths proof on its
+    /// own; see trim() for why it still justifies a FIELD delete:
+    /// the delete mirrors the emission's own per-field gate on the
+    /// same query, so the separated path stays byte-identical to
+    /// the fused path). False when there is no exit node — the
+    /// whole-program union fallback NEVER feeds a delete (Q3).
+    /// For a husk record this is recorded only and never deletes.
     taint_covered: bool,
     /// True when this kept record's key is union-taint-covered: a
     /// later round (Q2 flag spelling + Q3/Q5 proof procedure) may
@@ -168,6 +197,9 @@ pub const DropRecord = struct {
 pub const DropItem = struct {
     local: []const u8,
     key: []const u8,
+    /// True for a per-field item (key "local.field" / "local.index");
+    /// false (default) for the husk item of a local (key == local).
+    is_field: bool = false,
     kind: DropKind,
     clone_covered: bool,
     taint_covered: bool,
@@ -214,6 +246,7 @@ pub fn buildRecords(
             .id = @intCast(i + 1),
             .local = item.local,
             .key = item.key,
+            .is_field = item.is_field,
             .site = site,
             .kind = item.kind,
             .origin = item.origin,
@@ -262,8 +295,66 @@ pub fn kindForPlan(
 ///   * `flag_guarded` — NOT produced this round (pending Q2 flag
 ///     spelling + Q3/Q5 proof procedure). The enum value exists so
 ///     the vocabulary is complete; trim() never sets it.
+/// Pass B — trimming (design §3.2). For each record, exactly one
+/// outcome:
+///   * Husk record (key == local) — round-1 rule, unchanged:
+///     `deleted` iff the local was consumed on all paths to this exit
+///     (MoveFacts.isConsumed) AND its release is skippable
+///     (MoveFacts.canSkip). This is the all-paths move proof the
+///     design requires, taken from the checker's own move tracking.
+///     Clone coverage NEVER deletes a record on its own (design I3 /
+///     IR-SKELETON §3.3): a clone shares the payload, it does not own
+///     it — the clone fact only sets the kind (see kindForPlan).
+///   * Field record (key == "local.field" / "local.index", Q5
+///     per_field, round 2) — `deleted` iff the checker's per-node
+///     snapshot covers this field key at the exit (rec.taint_covered,
+///     recorded by Pass A from dropTaintCoversAt at the exit node —
+///     the Q3 checker proof for a field) AND the owning local's
+///     release is skippable (MoveFacts.canSkip). This mirrors the
+///     emission's own per-field gate exactly (emitDeepValueDropText
+///     suppresses the field's deep drop on the same
+///     dropTaintCoversAt query), so the separated path emits
+///     byte-identical .sa to the fused path (Q6 equivalence trio).
+///     Soundness note: the per-node snapshot is some-paths after
+///     branches (the taint walk unions arms), so a field deleted on
+///     snapshot coverage can leak on a path where the field was not
+///     moved — exactly the leak the fused taint gate already
+///     produces. The delete introduces no NEW unsoundness class (a
+///     deleted drop can never double-free), and the A/B .sa diff
+///     proves the separation changed nothing.
+///   * `kept` — otherwise (conservative default). A kept record whose
+///     key is snapshot-covered gets needs_flag=true: the current
+///     system would shallow/skip parts of its emission via the taint
+///     gates inside emitRelease, and a later round (Q2, deferred)
+///     may upgrade it to flag_guarded once the flag exists.
+///   * `flag_guarded` — NOT produced this round (Q2 deferred).
+///     The enum value exists so the vocabulary is complete;
+///     trim() never sets it.
 pub fn trim(records: []DropRecord, facts: *const MoveFacts) void {
     for (records) |*rec| {
+        if (rec.is_field) {
+            // A11 per-field (Q5 + Q3): delete iff the checker
+            // per-node snapshot covers this field key at the exit
+            // AND the owner local's release is skippable. Clone
+            // coverage alone never deletes: dropTaintCoversAt
+            // ignores "clone:" keys, so a purely cloned field has
+            // taint_covered=false and is kept (design I3).
+            if (rec.taint_covered and facts.canSkip(rec.local)) {
+                rec.status = .deleted;
+                rec.evidence = .snapshot_taint;
+                rec.needs_flag = false;
+                rec.decision_note = "deleted: checker per-node snapshot covers this field key at this exit; owner release skippable";
+            } else {
+                rec.status = .kept;
+                rec.evidence = .none;
+                rec.needs_flag = rec.taint_covered and (rec.kind == .deep or rec.kind == .box_shell);
+                rec.decision_note = if (rec.needs_flag)
+                    "kept: field still owned on some path; snapshot covers key — flag-guard candidate (Q2 deferred)"
+                else
+                    "kept: field still owned on some path; conservative keep";
+            }
+            continue;
+        }
         if (facts.isConsumed(rec.local) and facts.canSkip(rec.local)) {
             rec.status = .deleted;
             rec.evidence = .consumed;
@@ -275,11 +366,11 @@ pub fn trim(records: []DropRecord, facts: *const MoveFacts) void {
             // A taint-covered deep or Box drop is a flag-guard
             // candidate: its emission is taint-sensitive (the deep
             // recursion / Box payload recursion is shallow-gated on
-            // the union taint inside emitRelease). Shallow and
+            // the taint inside emitRelease). Shallow and
             // container-only drops have no taint-sensitive sub-drops.
             rec.needs_flag = rec.taint_covered and (rec.kind == .deep or rec.kind == .box_shell);
             rec.decision_note = if (rec.needs_flag)
-                "kept: still owned on some path; union taint covers key — flag-guard candidate (pending Q2/Q3/Q5)"
+                "kept: still owned on some path; taint covers key — flag-guard candidate (Q2 deferred)"
             else
                 "kept: still owned on some path; conservative keep";
         }
@@ -324,12 +415,14 @@ pub fn debugPrintRecords(records: []const DropRecord) void {
     }
 }
 
-/// Kill switch (PROVISIONAL name — pending Q1 ruling). Set
-/// JIHOO_NO_ELAB to a non-empty value other than "0" to disable the
-/// whole ③ separation and restore the fused elaborator (design I6).
-/// Unset or "0" enables the separation (default). Mirrors the
-/// PROOF_ELIM=0 pattern (sci src/proof_elim/pass.zig).
-pub const kill_switch_env_name: [:0]const u8 = "JIHOO_NO_ELAB";
+/// Kill switch (Q1 ruling, Muse 20831, round 2: renamed from
+/// JIHOO_NO_ELAB). Set JIHOO_DROP_SEP to a non-empty value other
+/// than "0" to disable the whole ③ separation and restore the fused
+/// elaborator (design I6). Unset or "0" enables the separation
+/// (default). The name now shares its prefix with the debug report
+/// var JIHOO_DROP_SEP_DEBUG. Mirrors the PROOF_ELIM=0 pattern
+/// (sci src/proof_elim/pass.zig).
+pub const kill_switch_env_name: [:0]const u8 = "JIHOO_DROP_SEP";
 
 /// Pure part of the kill-switch decision (unit-testable without
 /// touching process env): true iff the env value disables separation.
@@ -523,4 +616,95 @@ test "drop_sep trim decides a whole exit list (no double-free, no dropped drop)"
     try std.testing.expect(records[2].needs_flag);
     // Every record got exactly one outcome (no record left `inserted`).
     for (records) |rec| try std.testing.expect(rec.status != .inserted);
+}
+
+test "drop_sep Pass B deletes a taint-covered field record (corpus 14 shape)" {
+    const alloc = std.testing.allocator;
+    // p: Pair { a: Vec, b: Vec }; consume(p.a) moved field a out.
+    // Pass A builds the husk record plus one record per field.
+    const items = [_]DropItem{
+        .{ .local = "p", .key = "p", .kind = .deep, .clone_covered = false, .taint_covered = false, .origin = "fn-exit" },
+        .{ .local = "p", .key = "p.a", .is_field = true, .kind = .deep, .clone_covered = false, .taint_covered = true, .origin = "fn-exit" },
+        .{ .local = "p", .key = "p.b", .is_field = true, .kind = .deep, .clone_covered = false, .taint_covered = false, .origin = "fn-exit" },
+    };
+    const records = try buildRecords(alloc, &items, .a1_function_exit);
+    defer alloc.free(records);
+    var fake = FakeFacts{ .consumed = &.{}, .unskippable = &.{} };
+    trim(records, &fake.facts());
+    // The husk survives (p itself was not consumed); field a's drop
+    // is deleted on the per-node snapshot proof, field b's is kept.
+    try std.testing.expect(records[0].status == .kept);
+    try std.testing.expect(!records[0].is_field);
+    try std.testing.expect(records[1].status == .deleted);
+    try std.testing.expect(records[1].evidence == .snapshot_taint);
+    try std.testing.expect(records[1].is_field);
+    try std.testing.expect(records[2].status == .kept);
+    try std.testing.expect(!records[2].needs_flag);
+}
+
+test "drop_sep Pass B keeps a taint-covered field record when the owner is unskippable" {
+    const alloc = std.testing.allocator;
+    const items = [_]DropItem{
+        .{ .local = "p", .key = "p.a", .is_field = true, .kind = .deep, .clone_covered = false, .taint_covered = true, .origin = "fn-exit" },
+    };
+    const records = try buildRecords(alloc, &items, .a1_function_exit);
+    defer alloc.free(records);
+    // Snapshot covers the field, but the owner local has a live
+    // handle, so its release is not skippable: keep (conservative).
+    var fake = FakeFacts{ .consumed = &.{}, .unskippable = &.{"p"} };
+    trim(records, &fake.facts());
+    try std.testing.expect(records[0].status == .kept);
+    try std.testing.expect(records[0].needs_flag);
+}
+
+test "drop_sep Pass B never deletes a field on clone coverage alone" {
+    const alloc = std.testing.allocator;
+    const items = [_]DropItem{
+        .{ .local = "w", .key = "w.f", .is_field = true, .kind = .container_only, .clone_covered = true, .taint_covered = false, .origin = "fn-exit" },
+    };
+    const records = try buildRecords(alloc, &items, .a1_function_exit);
+    defer alloc.free(records);
+    var fake = FakeFacts{ .consumed = &.{}, .unskippable = &.{} };
+    trim(records, &fake.facts());
+    // Clone coverage is not a delete proof (design I3): a purely
+    // cloned field is kept. (dropTaintCoversAt ignores "clone:"
+    // keys, so a cloned field carries taint_covered=false.)
+    try std.testing.expect(records[0].status == .kept);
+    try std.testing.expect(records[0].kind == .container_only);
+}
+
+test "drop_sep Pass B deletes husk and field together when both proofs hold" {
+    const alloc = std.testing.allocator;
+    const items = [_]DropItem{
+        .{ .local = "p", .key = "p", .kind = .deep, .clone_covered = false, .taint_covered = false, .origin = "fn-exit" },
+        .{ .local = "p", .key = "p.a", .is_field = true, .kind = .deep, .clone_covered = false, .taint_covered = true, .origin = "fn-exit" },
+    };
+    const records = try buildRecords(alloc, &items, .a1_function_exit);
+    defer alloc.free(records);
+    var fake = FakeFacts{ .consumed = &.{"p"}, .unskippable = &.{} };
+    trim(records, &fake.facts());
+    try std.testing.expect(records[0].status == .deleted);
+    try std.testing.expect(records[0].evidence == .consumed);
+    try std.testing.expect(records[1].status == .deleted);
+    try std.testing.expect(records[1].evidence == .snapshot_taint);
+    for (records) |rec| try std.testing.expect(rec.status != .inserted);
+}
+
+test "drop_sep per-field records carry is_field and the key split" {
+    const alloc = std.testing.allocator;
+    const items = [_]DropItem{
+        .{ .local = "p", .key = "p", .kind = .deep, .clone_covered = false, .taint_covered = false, .origin = "fn-exit" },
+        .{ .local = "p", .key = "p.a", .is_field = true, .kind = .deep, .clone_covered = false, .taint_covered = true, .origin = "fn-exit" },
+        .{ .local = "t", .key = "t.0", .is_field = true, .kind = .deep, .clone_covered = false, .taint_covered = false, .origin = "fn-exit" },
+    };
+    const records = try buildRecords(alloc, &items, .a1_function_exit);
+    defer alloc.free(records);
+    try std.testing.expect(!records[0].is_field);
+    try std.testing.expectEqualStrings("p", records[0].key);
+    try std.testing.expect(records[1].is_field);
+    try std.testing.expectEqualStrings("p.a", records[1].key);
+    try std.testing.expectEqualStrings("p", records[1].local);
+    try std.testing.expect(records[2].is_field);
+    try std.testing.expectEqualStrings("t.0", records[2].key);
+    try std.testing.expectEqualStrings("t", records[2].local);
 }

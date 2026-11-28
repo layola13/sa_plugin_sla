@@ -30,6 +30,11 @@ Semantics mirror the established `PROOF_ELIM=0` pattern
 **If the ruling changes the name:** change the one const; no other code
 moves (the field, the init wiring and the switch semantics stay).
 
+**Ruling (Muse 20831, round 2):** `feature_named_switch` 9/10 — the
+switch is renamed `JIHOO_NO_ELAB` -> `JIHOO_DROP_SEP` (done in round 2:
+`kill_switch_env_name` in `src/drop_sep.zig`; semantics unchanged —
+set to a non-empty value other than "0" disables the separation).
+
 ---
 
 ## Q2 — flag spelling (flag-guarded drops)
@@ -54,6 +59,11 @@ No record is deleted on union evidence alone.
 **What the ruling unblocks:** emitting a flag-guarded drop (flag set at
 the move, consulted at the exit) for `needs_flag` records, and the
 `flag_guarded` outcome in `trim()`.
+
+**Ruling (Muse 20831, round 2):** `defer_until_q5` 5/7 — DEFERRED.
+Flag-guarded drops are NOT implemented in round 2; revisit after the
+Q5 per-field scope lands. `flag_guarded` stays unproduced;
+`needs_flag` stays a marker.
 
 ---
 
@@ -81,6 +91,15 @@ using it for a delete would be unsound.
 ever sound (e.g. with an additional all-paths proof), and the snapshot
 ordering for per-field records (Q5 follow-up).
 
+**Ruling (Muse 20831, round 2):** `checker_proof_only` 9/9 unanimous —
+only the checker's proof justifies a delete. Implemented in round 2
+as: a husk record is deleted only on `consumed_bindings` (the
+checker's move tracking); a FIELD record is deleted only on the
+checker's per-node snapshot covering its key at the exit
+(`dropTaintCoversAt` at the exit node). The whole-program union
+(`tainted_places_union`) NEVER justifies a delete — Pass A records
+`taint_covered=false` when there is no exit node.
+
 ---
 
 ## Q5 — may_alias / taint scope (per-field records)
@@ -103,6 +122,14 @@ Lifting the sub-decisions into per-field records (keyed `"key.field"`,
 
 **What the ruling unblocks:** per-field record expansion, and the
 `A11_field_move` site's record shape.
+
+**Ruling (Muse 20831, round 2):** `per_field` 7/7 unanimous — the
+contamination scope is per-field. Implemented in round 2: a
+deep_struct / tuple local gets one record per owned field (key
+"local.field" / "local.index") plus its husk record; Pass B decides
+each field on the per-node snapshot (see Q3). The record layer now
+owns the A11 per-field decisions; the emission's per-field taint
+gates stay as the emission authority and must agree (Q6 trio).
 
 ---
 
@@ -128,13 +155,19 @@ not speed).
 **What the ruling unblocks:** the landing gate for the ③ line as a
 whole (e.g. whether a mandel_par / bench comparison is also required).
 
+**Ruling (Muse 20831, round 2):** `equivalence_trio` 5/8 — the landing
+gate tests ONLY the equivalence trio (unit suite name-set, A/B .sa
+diff, corpus runs). No separate bench / memory harness is built.
+
 ---
 
 ## Non-voting pending points (recorded, not decided here)
 
-- **Case 15 ((xlix) verbatim repro):** the original text never arrived
-  (`drop-corpus/15_xlix_repro.PENDING.md`); the corpus has a placeholder
-  only. It is added verbatim when Muse sends it — never invented.
+- **Case 15 ((xlix) verbatim repro):** ARRIVED (Muse 17539) and added
+  verbatim in round 2 as `drop-corpus/15_xlix_repro.sla` (sha256
+  `48221a36...`, verified against the relay text before adding).
+  It is a @test file: the corpus verifier runs it with `sa sla test`
+  instead of the native build+run step.
 - **Branch-scoped site attribution (best-effort A3):** the checker does
   not stamp cleanup lists with their site, so `emitBranchScopedCleanupList`
   records every list as A3. A checker-side stamp (site on the list) is a
@@ -160,7 +193,7 @@ whole (e.g. whether a mandel_par / bench comparison is also required).
   trim decision, never the emission). The decision is correct (kept);
   the classification is worth revisiting when Q5 fixes the taint scope.
 - **Build-cache caveat (verification note):** `sla build` reuses the
-  incremental cache and the cache key does not include `JIHOO_NO_ELAB`
+  incremental cache and the cache key does not include `JIHOO_DROP_SEP`
   (nor `JIHOO_DROP_SEP_DEBUG`). A repeat compile returns the cached
   .sa and skips codegen, which makes an A/B diff trivially identical
   and the debug report empty. Verification must pass

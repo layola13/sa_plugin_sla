@@ -234,8 +234,8 @@ pub const Codegen = struct {
     // and function-tail cleanup emitters). Null = union snapshot.
     current_drop_node: ?*const ast.Node = null,
     // jihoo ③ — whether the drop insertion/trimming separation is
-    // active (default true). Set from the JIHOO_NO_ELAB kill switch
-    // (PROVISIONAL name — pending Q1) in initWithOptions; when false
+    // active (default true). Set from the JIHOO_DROP_SEP kill switch
+    // (Q1 ruling, Muse 20831, round 2) in initWithOptions; when false
     // the fused elaborator runs as before (design I6).
     drop_sep_enabled: bool = true,
     closure_bindings: std.StringHashMap(*const ast.ClosureLiteral),
@@ -2362,7 +2362,12 @@ pub const Codegen = struct {
     // MoveFacts adapter (Pass B), and returns the names whose drop
     // survives (kept records, in list order) plus any name that owns
     // nothing (iter-chain bindings, which pass through untouched).
-    // When the separation is disabled (kill switch JIHOO_NO_ELAB),
+    // Round 2 (Q5 per_field): a deep_struct / tuple local also gets
+    // one record per owned field (key "local.field" / "local.index")
+    // plus its husk record (key == local); Pass B decides each field
+    // on the checker's per-node snapshot (Q3). A local survives iff
+    // its husk record or any of its field records is kept.
+    // When the separation is disabled (kill switch JIHOO_DROP_SEP),
     // returns `names` unchanged and the fused path runs as before.
     // The returned slice is allocated from self.allocator (arena).
     fn dropSepFilterCleanups(self: *Codegen, names: []const []const u8, site: drop_sep.DropSite, origin: []const u8) CodegenError![]const []const u8 {
@@ -2377,10 +2382,15 @@ pub const Codegen = struct {
             }
             const resolved = self.resolveBindingName(name);
             const clone_covered = self.tc.dropCloneCoversAt(self.current_drop_node, resolved);
-            const taint_covered = self.tc.dropTaintCoversAt(self.current_drop_node, resolved);
+            // Q3 checker_proof_only: the taint fact Pass B may use is
+            // the checker's per-node snapshot at this exit. When there
+            // is no exit node the query falls back to the whole-program
+            // union, which NEVER justifies a delete — record false.
+            const taint_covered = if (self.current_drop_node) |n| self.tc.dropTaintCoversAt(n, resolved) else false;
+            const ty_opt = self.local_binding_types.get(resolved);
+            const plan_opt: ?*const lowering_rules.DropPlan = if (ty_opt) |t| self.tc.planValueDrop(t) catch null else null;
             const kind: drop_sep.DropKind = blk: {
-                const ty = self.local_binding_types.get(resolved) orelse break :blk .shallow;
-                const plan = self.tc.planValueDrop(ty) catch break :blk .shallow;
+                const plan = plan_opt orelse break :blk .shallow;
                 break :blk drop_sep.kindForPlan(plan, clone_covered);
             };
             try items.append(.{
@@ -2391,6 +2401,59 @@ pub const Codegen = struct {
                 .taint_covered = taint_covered,
                 .origin = origin,
             });
+            // Q5 per_field (round 2): per-field records, mirroring
+            // emitStructFieldDropsText / emitTupleElementDropsText
+            // exactly (same field list, same skip rule), so Pass B's
+            // per-field decisions agree with the emission's per-field
+            // gates by construction.
+            if (ty_opt) |t| {
+                if (plan_opt) |plan| {
+                    switch (plan.*) {
+                        .deep_struct => |fields| {
+                            for (fields) |field| {
+                                const field_ty = self.fieldTypeForType(t, field.name) orelse continue;
+                                if (field.plan.* == .none and field_ty.* != .array) continue;
+                                const child_key = std.fmt.allocPrint(self.allocator, "{s}.{s}", .{ resolved, field.name }) catch return CodegenError.OutOfMemory;
+                                const child_clone = self.tc.dropCloneCoversAt(self.current_drop_node, child_key);
+                                const child_taint = if (self.current_drop_node) |n| self.tc.dropTaintCoversAt(n, child_key) else false;
+                                try items.append(.{
+                                    .local = resolved,
+                                    .key = child_key,
+                                    .is_field = true,
+                                    .kind = drop_sep.kindForPlan(field.plan, child_clone),
+                                    .clone_covered = child_clone,
+                                    .taint_covered = child_taint,
+                                    .origin = origin,
+                                });
+                            }
+                        },
+                        else => {},
+                    }
+                }
+                // Tuple: plan .none with a tuple type (emitRelease's
+                // tuple arm). Element keys "local.index".
+                if (t.* == .tuple) {
+                    const tuple = t.tuple;
+                    var index: usize = 0;
+                    while (index < tuple.elems.len) : (index += 1) {
+                        const elem_ty = tuple.elems[index];
+                        const elem_plan = self.tc.planValueDrop(elem_ty) catch continue;
+                        if (elem_plan.kind() == .none and elem_ty.* != .array) continue;
+                        const child_key = std.fmt.allocPrint(self.allocator, "{s}.{d}", .{ resolved, index }) catch return CodegenError.OutOfMemory;
+                        const child_clone = self.tc.dropCloneCoversAt(self.current_drop_node, child_key);
+                        const child_taint = if (self.current_drop_node) |n| self.tc.dropTaintCoversAt(n, child_key) else false;
+                        try items.append(.{
+                            .local = resolved,
+                            .key = child_key,
+                            .is_field = true,
+                            .kind = drop_sep.kindForPlan(elem_plan, child_clone),
+                            .clone_covered = child_clone,
+                            .taint_covered = child_taint,
+                            .origin = origin,
+                        });
+                    }
+                }
+            }
         }
         const records = try drop_sep.buildRecords(self.allocator, items.items, site);
         defer self.allocator.free(records);
@@ -2406,8 +2469,18 @@ pub const Codegen = struct {
         // that emitRelease early-returns on, so the debug report is
         // what proves the delete decisions actually fire.
         drop_sep.debugPrintRecords(records);
+        // A local survives iff its husk record or any of its field
+        // records is kept, in list order, each local once.
         for (records) |rec| {
-            if (rec.status == .kept) try kept.append(rec.local);
+            if (rec.status != .kept) continue;
+            var already = false;
+            for (kept.items) |k| {
+                if (std.mem.eql(u8, k, rec.local)) {
+                    already = true;
+                    break;
+                }
+            }
+            if (!already) try kept.append(rec.local);
         }
         return kept.toOwnedSlice();
     }

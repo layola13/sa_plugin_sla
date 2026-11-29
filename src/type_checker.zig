@@ -74,6 +74,20 @@ pub const Symbol = struct {
     // on every place rooted at the binding (design section 3: the
     // label lives at place-key level, beside the drop taint).
     arena_domain: u32 = 0,
+    // F2+F10 (X_checker_unified): the initializer node this binding
+    // was declared with (let/const value), or null for parameters and
+    // other bindings. The struct-literal expected-type unification
+    // uses it to find the array literal / Vec::new() call whose
+    // recorded layout type must be re-pinned to the field's declared
+    // element type.
+    init_node: ?*const ast.Node = null,
+    // F2+F10 (X_checker_unified): the field type this binding's
+    // element type was already unified to by an earlier
+    // struct-literal store, or null. A binding stored into two
+    // fields with different-width element types is ambiguous
+    // (last-writer-wins would silently miscompile one store), so a
+    // second, conflicting unification is a loud TypeMismatch.
+    expected_unified_ty: ?*ast.Type = null,
     // True when this binding's storage outlives the current function
     // frame: a borrow or pointer parameter (the pointee belongs to the
     // caller). Only such roots (and globals) may be borrowed out of a
@@ -5228,6 +5242,166 @@ pub const TypeChecker = struct {
         return self.arrayElemStrictEqual(p_arr.elem, a_arr.elem);
     }
 
+    /// F2+F10 (X_checker_unified): width-exact structural equality.
+    /// Unlike typesEqual (which treats all integer widths as
+    /// interchangeable), two types are strictly equal only when every
+    /// primitive matches exactly. `.infer` is never strictly equal:
+    /// an unpinned inference still needs a concrete type. Used to
+    /// detect the width-only mismatches that expected-type
+    /// unification may repair; anything else is left untouched.
+    fn typesStrictEqual(self: *TypeChecker, a: *ast.Type, b: *ast.Type) bool {
+        if (a.* == .infer or b.* == .infer) return false;
+        if (std.meta.activeTag(a.*) != std.meta.activeTag(b.*)) return false;
+        switch (a.*) {
+            .infer => return false,
+            .primitive => |pa| return pa == b.primitive,
+            .pointer => |pa| return self.typesStrictEqual(pa, b.pointer),
+            .borrow => |ba| return self.typesStrictEqual(ba, b.borrow),
+            .array => |aa| return aa.len == b.array.len and self.typesStrictEqual(aa.elem, b.array.elem),
+            .tuple => |ta| {
+                if (ta.elems.len != b.tuple.elems.len) return false;
+                for (ta.elems, b.tuple.elems) |ea, eb| if (!self.typesStrictEqual(ea, eb)) return false;
+                return true;
+            },
+            .future => |fa| return self.typesStrictEqual(fa, b.future),
+            .closure => |ca| {
+                if (ca.params.len != b.closure.params.len) return false;
+                for (ca.params, b.closure.params) |pa, pb| if (!self.typesStrictEqual(pa, pb)) return false;
+                return self.typesStrictEqual(ca.ret, b.closure.ret);
+            },
+            .fn_ptr => |fa| {
+                if (fa.is_variadic != b.fn_ptr.is_variadic) return false;
+                if (fa.params.len != b.fn_ptr.params.len) return false;
+                for (fa.params, b.fn_ptr.params) |pa, pb| if (!self.typesStrictEqual(pa, pb)) return false;
+                return self.typesStrictEqual(fa.ret, b.fn_ptr.ret);
+            },
+            .user_defined => |uda| {
+                if (!std.mem.eql(u8, uda.name, b.user_defined.name)) return false;
+                if (uda.generics.len != b.user_defined.generics.len) return false;
+                for (uda.generics, b.user_defined.generics) |ga, gb| if (!self.typesStrictEqual(ga, gb)) return false;
+                return true;
+            },
+        }
+    }
+
+    /// F2+F10 (X_checker_unified): unify a struct-literal field
+    /// value's inferred element type with the field's declared element
+    /// type. Root cause: an unadorned integer literal defaults to i64,
+    /// so a value built from such literals (`Vec::new()` + push, or a
+    /// let-bound array literal) is laid out at i64 stride, while the
+    /// field is declared i32 and every read uses i32 stride -- a
+    /// runtime panic with no check-time error, because typesEqual
+    /// treats all integer widths as interchangeable. The fix is
+    /// applied at the struct-literal store, the single point where
+    /// the expected type is known: the value's inferred element type
+    /// is re-pinned to the field's, so the value is built at the
+    /// declared stride from the start and no conversion is needed.
+    /// Only width-only mismatches (typesEqual true, strict false) are
+    /// touched; genuinely different types are left to the existing
+    /// TypeMismatch diagnostic, and value shapes with no local
+    /// literal initializer (parameters, call results, field reads)
+    /// are left untouched.
+    fn unifyStructFieldExpectedElemType(self: *TypeChecker, field_ty: *ast.Type, value_ty: *ast.Type, value: *const ast.Node, scope: *Scope) TypeError!void {
+        if (self.typesStrictEqual(field_ty, value_ty)) return;
+        if (!self.typesEqual(field_ty, value_ty)) return;
+        // A binding stored into two fields with different-width
+        // element types is ambiguous: the value has one layout, so
+        // the second store cannot also be satisfied. Reject loudly
+        // instead of silently re-pinning (last-writer-wins) and
+        // miscompiling the first store.
+        if (value.* == .identifier) {
+            if (scope.lookup(value.identifier)) |sym| {
+                if (sym.expected_unified_ty) |prev| {
+                    if (!self.typesStrictEqual(prev, field_ty)) {
+                        self.setError("TypeMismatch in struct literal field: binding `{s}` was already unified to element type `{s}` by an earlier struct-literal store and cannot also satisfy `{s}` (element types differ only in integer width); annotate the binding's element type explicitly", .{ value.identifier, typeDesc(prev), typeDesc(field_ty) });
+                        return TypeError.TypeMismatch;
+                    }
+                }
+            }
+        }
+        if (field_ty.* == .array and value_ty.* == .array and field_ty.array.len == value_ty.array.len) {
+            try self.unifyArrayFieldValue(field_ty, value, scope);
+            return;
+        }
+        if (vecElementType(field_ty)) |field_elem| {
+            if (vecElementType(value_ty)) |_| {
+                try self.unifyVecFieldValue(field_ty, field_elem, value, scope);
+                return;
+            }
+        }
+    }
+
+    fn unifyArrayFieldValue(self: *TypeChecker, field_ty: *ast.Type, value: *const ast.Node, scope: *Scope) TypeError!void {
+        switch (value.*) {
+            .array_literal, .repeat_array_literal => {
+                // Direct literal (Part A also covers this at codegen
+                // via expected_ty; recording the field type here keeps
+                // the checker's own records consistent).
+                try self.expr_types.put(value, field_ty);
+            },
+            .identifier => |name| {
+                const sym = scope.lookup(name) orelse return;
+                const init_node = sym.init_node orelse return;
+                switch (init_node.*) {
+                    .array_literal, .repeat_array_literal => {
+                        // The literal is emitted at the let site; its
+                        // layout comes from the recorded node type
+                        // (genArrayLiteralInto), so re-pinning the node
+                        // type rebuilds it at the field's stride.
+                        try self.expr_types.put(init_node, field_ty);
+                        sym.ty = field_ty;
+                        sym.expected_unified_ty = field_ty;
+                        try self.expr_types.put(value, field_ty);
+                    },
+                    else => {},
+                }
+            },
+            else => {},
+        }
+    }
+
+    fn unifyVecFieldValue(self: *TypeChecker, field_ty: *ast.Type, field_elem: *ast.Type, value: *const ast.Node, scope: *Scope) TypeError!void {
+        switch (value.*) {
+            .call_expr => |call| {
+                // Direct Vec::new() / vec(...) in the field: record
+                // the field type for the call node (codegen's vec arm
+                // reads expr_types for the element type).
+                if ((call.associated_target != null and std.mem.eql(u8, call.associated_target.?, "Vec") and std.mem.eql(u8, call.func_name, "new")) or
+                    (call.associated_target == null and std.mem.eql(u8, call.func_name, "vec")))
+                {
+                    try self.expr_types.put(value, field_ty);
+                }
+            },
+            .identifier => |name| {
+                const sym = scope.lookup(name) orelse return;
+                // Re-pin the binding's Vec element type to the field's.
+                // The binding's type object is the same one the push
+                // refinement installed (and the same one every push
+                // receiver recording aliases), so rewriting it in
+                // place re-points all of them at once: pushes store
+                // at the field's stride, reads already do.
+                if (sym.ty.* == .user_defined and std.mem.eql(u8, sym.ty.user_defined.name, "Vec") and sym.ty.user_defined.generics.len == 1) {
+                    const new_generics = try self.allocator.alloc(*ast.Type, 1);
+                    new_generics[0] = field_elem;
+                    sym.ty.* = .{ .user_defined = .{ .name = "Vec", .generics = new_generics } };
+                } else {
+                    return;
+                }
+                sym.expected_unified_ty = field_ty;
+                try self.expr_types.put(value, field_ty);
+                // Also re-pin the initializer call node when it is a
+                // Vec::new() (keeps the checker's records consistent;
+                // codegen's Vec::new arm takes no size from it).
+                if (sym.init_node) |init_node| {
+                    if (init_node.* == .call_expr) {
+                        try self.expr_types.put(init_node, field_ty);
+                    }
+                }
+            },
+            else => {},
+        }
+    }
+
     fn isNumericType(ty: *const ast.Type) bool {
         return lowering_rules.isNumericType(ty);
     }
@@ -8136,6 +8310,11 @@ pub const TypeChecker = struct {
                 }
                 if (!isDiscardName(let.name)) {
                     try self.defineSymbol(scope, let.name, declared_ty, false);
+                    // F2+F10 (X_checker_unified): remember the
+                    // initializer node so a later struct-literal store
+                    // can re-pin its inferred element type to the
+                    // field's declared element type.
+                    if (scope.lookupLocal(let.name)) |sym| sym.init_node = let.value;
                     // E_res: a binding initialized from a view
                     // production (or from another view binding) is
                     // itself a view of the same origin.
@@ -8242,6 +8421,9 @@ pub const TypeChecker = struct {
                     }
                 }
                 try self.defineSymbol(scope, c.name, declared_ty, true);
+                // F2+F10 (X_checker_unified): same initializer
+                // recording as the let arm.
+                if (scope.lookupLocal(c.name)) |sym| sym.init_node = c.value;
             },
             .var_stmt => |v| {
                 if (v.ty.* != .primitive) {
@@ -9136,6 +9318,10 @@ pub const TypeChecker = struct {
                         self.setError("TypeMismatch in struct literal field {s}.{s}: expected {s}, actual {s}", .{ ud.name, literal_field.name, typeDesc(field_ty), typeDesc(value_ty) });
                         return TypeError.TypeMismatch;
                     }
+                    // F2+F10 (X_checker_unified): unify the value's
+                    // inferred element type with the field's declared
+                    // element type (see unifyStructFieldExpectedElemType).
+                    try self.unifyStructFieldExpectedElemType(field_ty, value_ty, literal_field.value, scope);
                     // DEF-deep-copy: filling a deep (handle-owning) field
                     // from a plain binding transfers ownership into the
                     // literal on both backends (the SA-text emitter stores

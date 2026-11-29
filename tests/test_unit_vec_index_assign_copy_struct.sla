@@ -1,0 +1,99 @@
+// Regression (frontend-bench psa line): Vec index-assign of a
+// @derive(copy) aggregate element stored the source record's pointer
+// in the slot without materialising a slot-owned copy, so the source
+// binding's scope drop freed the very record the slot aliased
+// (genIndexAssign skipped the copy materialisation the push path
+// performs — the CLASSB-DEF1 contract). The slot dangled: later reads
+// returned allocator freelist words and the second free aborted the
+// process (psa dict/list element replacement corrupted every stored
+// value; json.loads results double-freed).
+@import "sa_std/vec.sa"
+@import "sa_std/core/box.sa"
+
+@derive(copy)
+struct ViaVal {
+    tag: i64,
+    ipay: i64,
+    fpay: f64,
+}
+
+fn via_push_h(p: ptr, x: ViaVal) {
+    let b = unsafe { Box::from_raw(p as *Vec<ViaVal>) };
+    (*b).push(x);
+    let rp: i64 = Box::into_raw(b) as i64;
+}
+
+fn via_set_h(p: ptr, i: i64, x: ViaVal) {
+    let b = unsafe { Box::from_raw(p as *Vec<ViaVal>) };
+    (*b)[i] = x;
+    let rp: i64 = Box::into_raw(b) as i64;
+}
+
+fn via_get_h(p: ptr, i: i64) -> ViaVal {
+    let b = unsafe { Box::from_raw(p as *Vec<ViaVal>) };
+    let v = (*b)[i];
+    let rp: i64 = Box::into_raw(b) as i64;
+    return v;
+}
+
+@test "vec index-assign of copy struct through box keeps the value"() {
+    let xs: Vec<ViaVal> = Vec::new();
+    let p = Box::into_raw(Box::new(xs)) as i64;
+    via_push_h(p as ptr, ViaVal { tag: 0, ipay: 1, fpay: 0.0 });
+    via_set_h(p as ptr, 0, ViaVal { tag: 0, ipay: 2, fpay: 0.0 });
+    let ys: Vec<ViaVal> = Vec::new();
+    ys.push(ViaVal { tag: 9, ipay: 90, fpay: 9.0 });
+    ys.push(ViaVal { tag: 8, ipay: 80, fpay: 8.0 });
+    let v = via_get_h(p as ptr, 0);
+    if v.tag != 0 { panic(31101); };
+    if v.ipay != 2 { panic(31102); };
+}
+
+@test "vec index-assign of copy struct from a live binding keeps both"() {
+    let xs: Vec<ViaVal> = Vec::new();
+    xs.push(ViaVal { tag: 0, ipay: 1, fpay: 0.0 });
+    let nv = ViaVal { tag: 3, ipay: 33, fpay: 0.0 };
+    xs[0] = nv;
+    if nv.ipay != 33 { panic(31111); };
+    let zs: Vec<ViaVal> = Vec::new();
+    zs.push(ViaVal { tag: 7, ipay: 70, fpay: 7.0 });
+    let v = xs[0];
+    if v.tag != 3 { panic(31112); };
+    if v.ipay != 33 { panic(31113); };
+}
+
+fn via_parse_like() -> (ViaVal, i64) {
+    let xs: Vec<ViaVal> = Vec::new();
+    let out = ViaVal { tag: 5, ipay: Box::into_raw(Box::new(xs)) as i64, fpay: 0.0 };
+    return (out, 3);
+}
+
+@test "tuple construction from a copy binding keeps the element"() {
+    let (v, n) = via_parse_like();
+    if n != 3 { panic(31121); };
+    if v.tag != 5 { panic(31122); };
+}
+
+fn mkarr_literal() -> [ViaVal; 2] {
+    let a = ViaVal { tag: 7, ipay: 70, fpay: 0.0 };
+    return [a, a];
+}
+
+@test "array literal elements are array-owned copies, not binding aliases"() {
+    let arr = mkarr_literal();
+    if (arr[0].tag != 7) { panic(115); };
+    if (arr[0].ipay != 70) { panic(116); };
+    if (arr[1].tag != 7) { panic(117); };
+    if (arr[1].ipay != 70) { panic(118); };
+}
+
+fn mkarr_repeat() -> [ViaVal; 2] {
+    let a = ViaVal { tag: 9, ipay: 90, fpay: 0.0 };
+    return [a; 2];
+}
+
+@test "repeat array literal slots are per-slot copies, not one aliased record"() {
+    let arr = mkarr_repeat();
+    if (arr[0].tag != 9) { panic(119); };
+    if (arr[1].ipay != 90) { panic(120); };
+}

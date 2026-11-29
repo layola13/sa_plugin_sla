@@ -18774,7 +18774,27 @@ pub const Codegen = struct {
                 }
             }
             const elem_expected: ?*const ast.Type = if (eff_ty.* == .tuple) eff_ty else null;
-            const val_reg = try self.genExprWithExpectedTy(elem, elem_expected, hoisted_allocs);
+            var val_reg = try self.genExprWithExpectedTy(elem, elem_expected, hoisted_allocs);
+            // DEF-ARR-CTOR-COPY: a Copy aggregate element taken from a
+            // live binding must be materialised into an array-owned
+            // copy before the store (same contract as
+            // DEF-TUPLE-CTOR-COPY / DEF-VECIDX-COPY): the plain store
+            // aliased the binding's record and the binding's scope
+            // drop freed the record the array references.
+            var arr_copy: ?[]const u8 = null;
+            if (elem.* == .identifier and self.typeIsCopyValue(eff_ty) and lowering_rules.isHeapHandleType(eff_ty) and !self.inlinePodElement(eff_ty)) {
+                if (eff_ty.* == .tuple) {
+                    const copied = try self.newTmp();
+                    try self.genTupleCopyValueInto(copied, val_reg, eff_ty);
+                    arr_copy = copied;
+                    val_reg = copied;
+                } else if (self.structDeclForType(eff_ty) != null and self.typeHasCopyDerive(eff_ty)) {
+                    const copied = try self.newTmp();
+                    try self.genCopyValueInto(copied, val_reg, eff_ty);
+                    arr_copy = copied;
+                    val_reg = copied;
+                }
+            }
             // DEF-BATCH1-R4: an owned element temporary (non-Copy value,
             // not an identifier binding) moves into the array: store it
             // with a consume, the same transfer rule struct field stores
@@ -18812,7 +18832,12 @@ pub const Codegen = struct {
                 // Active at function exit (MemoryLeak 1012 in
                 // acl_mk_array), the same lesson as DEF-TUPLE-COPY-EMIT
                 // and STD-HYGIENE F5. Retire it with a forget.
-                if (lowering_rules.isHeapHandleType(eff_ty) and elem.* != .identifier) {
+                if (arr_copy) |copied| {
+                    // The materialised copy's ownership transferred
+                    // into the array slot with the store; retire the
+                    // copy register so it is not dropped again.
+                    try self.emitForgetMovedValue(copied);
+                } else if (lowering_rules.isHeapHandleType(eff_ty) and elem.* != .identifier) {
                     try self.markConsumedBinding(val_reg);
                     try self.emitForgetMovedValue(val_reg);
                 } else if (callArgNeedsRelease(elem)) {
@@ -18893,7 +18918,25 @@ pub const Codegen = struct {
         } else {
             const elem_ty_str = typeString(arr.elem);
             for (0..arr.len) |i| {
-                const slot_reg = try self.genExpr(lit.value, hoisted_allocs);
+                var slot_reg = try self.genExpr(lit.value, hoisted_allocs);
+                // DEF-ARR-CTOR-COPY (repeat form): [binding; N] with a
+                // Copy aggregate binding aliased the one record into
+                // every slot; materialise a fresh array-owned copy
+                // per slot, as genArrayLiteralInto does.
+                var rep_copy: ?[]const u8 = null;
+                if (lit.value.* == .identifier and self.typeIsCopyValue(arr.elem) and lowering_rules.isHeapHandleType(arr.elem) and !self.inlinePodElement(arr.elem)) {
+                    if (arr.elem.* == .tuple) {
+                        const copied = try self.newTmp();
+                        try self.genTupleCopyValueInto(copied, slot_reg, arr.elem);
+                        rep_copy = copied;
+                        slot_reg = copied;
+                    } else if (self.structDeclForType(arr.elem) != null and self.typeHasCopyDerive(arr.elem)) {
+                        const copied = try self.newTmp();
+                        try self.genCopyValueInto(copied, slot_reg, arr.elem);
+                        rep_copy = copied;
+                        slot_reg = copied;
+                    }
+                }
                 // DEF-BATCH1-R4: same owned-element transfer rule as
                 // genArrayLiteralInto above.
                 const move_elem = lit.value.* != .identifier and !std.mem.startsWith(u8, slot_reg, "&") and !self.typeIsCopyValue(arr.elem);
@@ -18917,7 +18960,9 @@ pub const Codegen = struct {
                     // fix as genArrayLiteralInto -- bookkeeping alone
                     // left the per-slot temp Active at function exit
                     // (MemoryLeak 1012 in acl_mk_repeat).
-                    if (lowering_rules.isHeapHandleType(arr.elem) and lit.value.* != .identifier) {
+                    if (rep_copy) |copied| {
+                        try self.emitForgetMovedValue(copied);
+                    } else if (lowering_rules.isHeapHandleType(arr.elem) and lit.value.* != .identifier) {
                         try self.markConsumedBinding(slot_reg);
                         try self.emitForgetMovedValue(slot_reg);
                     } else if (callArgNeedsRelease(lit.value)) {

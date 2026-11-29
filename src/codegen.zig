@@ -6870,7 +6870,17 @@ pub const Codegen = struct {
                 }
                 return false;
             },
-            .array => |arr| return self.typeContainsOwningHandles(arr.elem, depth + 1),
+            // (lxxx) DEF-ARR-OWNING-HANDLE: a fixed array is heap-backed
+            // storage on this backend (an array value is a pointer to a
+            // block of abi-sized element slots), so ANY array field counts
+            // as an owning handle -- not only arrays whose element type
+            // itself owns handles. Before this, a struct whose only heap
+            // storage was a fixed array of primitives (for example the
+            // Messages [i64; 16] or Arr4 [i32; 4]) was classified as
+            // owning nothing, so a field extraction aliased the array
+            // buffer and both the source and the extracted binding
+            // dropped it (E7 double free, L2a4 count==0, L2a1/L2a2 sig11).
+            .array => return true,
             .tuple => |tuple| {
                 for (tuple.elems) |elem| {
                     if (self.typeContainsOwningHandles(elem, depth + 1)) return true;
@@ -14359,6 +14369,18 @@ pub const Codegen = struct {
             try self.emitRelease(src);
             return out;
         }
+        // (lxxx) DEF-ARR-CLONE-EXTRACT: a bare fixed-array field
+        // extracts as an independently-owned deep copy as well (the same
+        // aliasing as the struct case: the array value is a pointer to a
+        // heap block, so a plain load hands the same buffer to two
+        // owners). Uses the shared array clone (fresh block, element-wise
+        // deep clone). Without this, a let binding of a bare array field
+        // aliased the field buffer and both bindings dropped it (F9).
+        if (result_ty.* == .array) {
+            const cloned = try self.genArrayCloneValue(src, result_ty.array);
+            try self.emitRelease(src);
+            return cloned;
+        }
         // DEF-AOF-EXIT69: a struct-typed field whose value owns heap
         // handles (e.g. `res.cfg` where Cfg holds a Vec) extracts as an
         // independently-owned deep copy as well; the copy routine
@@ -17096,7 +17118,7 @@ pub const Codegen = struct {
                 } else if (let.value.* == .tuple_literal) {
                     try self.genTupleLiteralInto(let.name, &let.value.tuple_literal, let_ty, hoisted_allocs);
                 } else if (let.value.* == .array_literal) {
-                    try self.genArrayLiteralInto(let.name, let.value, &let.value.array_literal, hoisted_allocs);
+                    try self.genArrayLiteralInto(let.name, let.value, &let.value.array_literal, let_ty, hoisted_allocs);
                 } else if (let.value.* == .repeat_array_literal) {
                     try self.genRepeatArrayLiteralInto(let.name, let.value, &let.value.repeat_array_literal, hoisted_allocs);
                 } else if (let.value.* == .identifier and self.typeIsCopyStruct(let_ty)) {
@@ -17526,7 +17548,7 @@ pub const Codegen = struct {
                 } else if (c.value.* == .tuple_literal) {
                     try self.genTupleLiteralInto(c.name, &c.value.tuple_literal, const_ty, hoisted_allocs);
                 } else if (c.value.* == .array_literal) {
-                    try self.genArrayLiteralInto(c.name, c.value, &c.value.array_literal, hoisted_allocs);
+                    try self.genArrayLiteralInto(c.name, c.value, &c.value.array_literal, const_ty, hoisted_allocs);
                 } else if (c.value.* == .repeat_array_literal) {
                     try self.genRepeatArrayLiteralInto(c.name, c.value, &c.value.repeat_array_literal, hoisted_allocs);
                 } else if (c.value.* == .identifier and self.typeIsCopyStruct(const_ty)) {
@@ -18690,6 +18712,7 @@ pub const Codegen = struct {
         target: []const u8,
         node: *const ast.Node,
         lit: *const ast.ArrayLiteral,
+        expected_ty: ?*const ast.Type,
         hoisted_allocs: *const std.array_list.Managed([]const u8),
     ) CodegenError!void {
         if (lit.elements.len == 0) return CodegenError.CodegenError;
@@ -18700,9 +18723,23 @@ pub const Codegen = struct {
         // an annotated [u8; 2] = [13, 10] at i64 stride and every read at
         // index >= 1 came back 0. Mirrors genRepeatArrayLiteralInto,
         // which already looks the element type up on the node.
+        // (lxxx) DEF-ARR-EXPECTED-TY: when the caller supplies an
+        // expected array type of matching length (e.g. a struct-literal
+        // field's declared [i32; 4]), its element type drives layout
+        // and size instead. Without this, an untyped-integer literal
+        // [10,20,30,40] in a [i32; 4] field was built at i64 stride
+        // while every read used i32 stride (F7: xs[2] read offset 8 =
+        // 20, not offset 16 = 30).
         var elem_ty: ?*const ast.Type = null;
-        if (self.tc.expr_types.get(node)) |node_ty| {
-            if (arrayType(node_ty)) |arr| elem_ty = arr.elem;
+        if (expected_ty) |ty| {
+            if (arrayType(ty)) |arr| {
+                if (arr.len == lit.elements.len) elem_ty = arr.elem;
+            }
+        }
+        if (elem_ty == null) {
+            if (self.tc.expr_types.get(node)) |node_ty| {
+                if (arrayType(node_ty)) |arr| elem_ty = arr.elem;
+            }
         }
         const first_ty = self.tc.expr_types.get(lit.elements[0]) orelse return CodegenError.CodegenError;
         const eff_ty = elem_ty orelse first_ty;
@@ -18902,6 +18939,17 @@ pub const Codegen = struct {
                     const reg = try self.newTmp();
                     try self.genTupleLiteralInto(reg, &expr.tuple_literal, expected_ty, hoisted_allocs);
                     return reg;
+                }
+            }
+        }
+        if (expr.* == .array_literal) {
+            if (expected_ty) |ty| {
+                if (arrayType(ty)) |arr| {
+                    if (arr.len == expr.array_literal.elements.len) {
+                        const reg = try self.newTmp();
+                        try self.genArrayLiteralInto(reg, expr, &expr.array_literal, expected_ty, hoisted_allocs);
+                        return reg;
+                    }
                 }
             }
         }
@@ -19763,22 +19811,23 @@ pub const Codegen = struct {
                 if (vec_receiver.consume_reg) |consume_reg| try self.emitForgetMovedValue(consume_reg);
                 return;
             }
-            // DEF-LXV: when the stored value is a live binding whose
-            // ownership does not transfer into the slot (a by-value
-            // aggregate parameter, a Copy local), the slot must take
-            // a fresh materialized copy -- the same copy push owes
-            // such an element (CLASSB-DEF1). Storing the binding's
-            // own record pointer aliases its cell, and the binding's
-            // scope drop then frees the very record the slot points
-            // at (psa pickle.loads: __psa_vec_set_h stored its PsaVal
-            // parameter, whose cell the callee exit freed). A store
-            // that itself moves the identifier (storedIdentifierNeedsRelease)
-            // keeps the historical transfer: the slot takes the cell
-            // and the finish below forgets the source.
-            const val_copy = if (self.storedIdentifierNeedsRelease(value, elem_ty))
-                null
-            else
-                try self.pushArgCopyMaterialization(value, val_reg, elem_ty);
+            // (lxxx) DEF-VECSET-DEEP-COPY: the slot must ALWAYS take a
+            // fresh materialized copy for a heap-handle/struct element --
+            // the same copy push owes such an element (CLASSB-DEF1). The
+            // previous DEF-LXV shortcut skipped the copy when the stored
+            // identifier itself "moved" (storedIdentifierNeedsRelease),
+            // storing the binding's own record pointer and relying on the
+            // finish to forget the source. But the function-exit cleanup
+            // still frees a by-value parameter's cell (the move-out is not
+            // recorded in the cleanup plan), so the slot dangled: the
+            // ModEnv diag3 vec_set_h stored its struct parameter, then
+            // the callee exit freed it, while the push path -- which
+            // always copies -- was correct. Always copy; the source is
+            // freed normally by its owner and the slot holds its own copy.
+            // (When no copy is materializable -- a scalar, a fresh temp,
+            // or a consuming push -- pushArgCopyMaterialization returns
+            // null and the direct store below is unchanged.)
+            const val_copy = try self.pushArgCopyMaterialization(value, val_reg, elem_ty);
             const store_reg = val_copy orelse val_reg;
             // VECFIX phase 1: a compact-scalar slot is only its ABI
             // width wide; a full-word store would stomp the following
@@ -19802,6 +19851,19 @@ pub const Codegen = struct {
                 // The store consumed the fresh copy; the source
                 // binding was never touched and needs no settlement.
                 try self.emitForgetMovedValue(store_reg);
+                // (lxxx) Form 2 / Form A (muse DM 22760; Jev A 0.99,
+                // hydrogen A 0.85): the source was planned as a move
+                // by the checker (storedIdentifierNeedsRelease) and is
+                // therefore excluded from the function-exit cleanup --
+                // but the copy means the source was NOT moved, so
+                // nobody retires it (MemoryLeak trap 1012). The slot
+                // holds its own copy, so the source storage is dead:
+                // drop it here with emitRelease, the same drop
+                // primitive the exit cleanup uses. (A forget here
+                // would be Form B -- verifier-silent but a real leak.)
+                if (self.storedIdentifierNeedsRelease(value, elem_ty)) {
+                    try self.emitRelease(val_reg);
+                }
             } else {
                 try self.finishStoredValueAfterSlotStore(value, elem_ty, val_reg);
             }
@@ -21938,7 +22000,7 @@ pub const Codegen = struct {
             },
             .array_literal => |lit| {
                 const reg = try self.newTmp();
-                try self.genArrayLiteralInto(reg, expr, &lit, hoisted_allocs);
+                try self.genArrayLiteralInto(reg, expr, &lit, null, hoisted_allocs);
                 return reg;
             },
             .repeat_array_literal => |lit| {

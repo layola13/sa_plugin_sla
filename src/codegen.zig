@@ -14769,10 +14769,13 @@ pub const Codegen = struct {
                 // once after the call (release_reg), or it leaks;
                 // an identifier source stays live and is dropped at
                 // its own scope exit, so it keeps release_reg null.
+                // DEF-DF-INDEX-COPY: an index-read source is likewise
+                // a fresh caller-owned temp (inline-POD element) —
+                // retire it once.
                 break :blk .{
                     .reg = copied,
-                    .release_after_call = arg.* == .struct_literal,
-                    .release_reg = if (arg.* == .struct_literal) source_reg else null,
+                    .release_after_call = arg.* == .struct_literal or arg.* == .index_expr,
+                    .release_reg = if (arg.* == .struct_literal or arg.* == .index_expr) source_reg else null,
                     .consume_reg = copied,
                 };
             };
@@ -15063,7 +15066,25 @@ pub const Codegen = struct {
             // fn exit while the caller's post-call release frees it
             // again (double free on every f(Literal{...}) shape).
             (options.include_copy_struct_value and arg.* == .struct_literal and
-                if (options.param) |param| !param.is_borrow and !param.is_move and self.typeIsCopyStruct(param.ty) else false);
+                if (options.param) |param| !param.is_borrow and !param.is_move and self.typeIsCopyStruct(param.ty) else false) or
+            // DEF-DF-INDEX-COPY (dag DF): the index-read analog of
+            // callArgIsCopyStructValue / DEF-XLIX-A4, text-local only
+            // (the shared rule stays identifier-only so the SAB
+            // emitter never sees this classification): a Copy struct
+            // read from a Vec slot (`left[i]`) passed by value is
+            // copied at the boundary — the callee receives a fresh
+            // copy and frees it, the caller's index temp is released
+            // once after the call. Without the copy the callee frees
+            // the index temp's own cell at fn exit while the caller's
+            // post-call release frees it again (double free in
+            // tcache 2 on every contains(right, left[i]) shape;
+            // gdb-proven in dag_df_replace_simple). The gate requires
+            // an inline-POD element: the index read then materializes
+            // a fresh owned record, so releasing the source temp once
+            // is exact; a borrowed slot handle must never take this
+            // path.
+            (options.include_copy_struct_value and arg.* == .index_expr and
+                if (options.param) |param| !param.is_borrow and !param.is_move and self.typeIsCopyStruct(param.ty) and self.indexExprIsInlinePodElement(arg) else false);
         const arg_ty = self.resolvedTypeForExpr(arg);
         // Shallow-copy materialization has struct-layout support only. Pure
         // enums still participate in copy analysis for nested struct fields,
@@ -22986,6 +23007,109 @@ pub const Codegen = struct {
                 if (lowering_rules.isPushCall(call) and call.args.len == 2) {
                     const recv_ty = self.tc.expr_types.get(call.args[0]) orelse return CodegenError.CodegenError;
                     const elem_ty = lowering_rules.vecLikeElementType(recv_ty) orelse return CodegenError.CodegenError;
+                    // DEF-DF-FORM4-PUSH (dag DF Form 4b): a push on a
+                    // field projection rooted at a Vec index
+                    // (`world.targets[slot].sources.push(x)`) must
+                    // mutate the LIVE field Vec. The genExpr receiver
+                    // materializes a clone of the entry record and
+                    // pushes into the clone's Vec, which is then
+                    // dropped — the push never lands (DF6: count stays
+                    // 3, expected 6). Address the live field slot
+                    // (same addressing as the Vec-index field-assign
+                    // arm), push through its header, and write the
+                    // (possibly reallocated) header back into the
+                    // field. Non-index receivers keep the historical
+                    // path below untouched.
+                    if (call.args[0].* == .field_expr and call.args[0].field_expr.expr.* == .index_expr) {
+                        const field = call.args[0].field_expr;
+                        const idx = field.expr.index_expr;
+                        const idx_target_ty = self.resolvedTypeForExpr(idx.target) orelse return CodegenError.CodegenError;
+                        if (lowering_rules.vecLikeElementType(idx_target_ty)) |idx_elem_ty| {
+                            const layout = try self.fieldAddressLayout(idx_elem_ty, field.field_name);
+                            const len_def = if (lowering_rules.growVecElementType(idx_target_ty) != null) "GrowVec_len" else "Vec_len";
+                            const ptr_def = if (lowering_rules.growVecElementType(idx_target_ty) != null) "GrowVec_ptr" else "Vec_ptr";
+                            const vec_receiver = try self.genVecOwnerReceiver(idx.target, hoisted_allocs);
+                            const vec_reg = vec_receiver.reg;
+                            const index_reg = try self.genExpr(idx.index, hoisted_allocs);
+                            const len_reg = try self.newTmp();
+                            const in_bounds_reg = try self.newTmp();
+                            const hit_label = try self.newLabel("L_VEC_INDEX_FIELD_PUSH_OK");
+                            const miss_label = try self.newLabel("L_VEC_INDEX_FIELD_PUSH_OOB");
+                            self.outPrint("    {s} = load {s}+{s} as u64\n", .{ len_reg, vec_reg, len_def }) catch return CodegenError.CodegenError;
+                            self.outPrint("    {s} = ult {s}, {s}\n", .{ in_bounds_reg, index_reg, len_reg }) catch return CodegenError.CodegenError;
+                            self.outPrint("    br {s} -> {s}, {s}\n\n", .{ in_bounds_reg, hit_label, miss_label }) catch return CodegenError.CodegenError;
+                            self.outPrint("{s}:\n", .{miss_label}) catch return CodegenError.CodegenError;
+                            self.outPrint("    panic(87)\n\n", .{}) catch return CodegenError.CodegenError;
+                            self.outPrint("{s}:\n", .{hit_label}) catch return CodegenError.CodegenError;
+                            const data_reg = try self.newTmp();
+                            const offset_reg = try self.newTmp();
+                            const slot_reg = try self.newTmp();
+                            const owner_reg = try self.newTmp();
+                            const field_addr_reg = try self.newTmp();
+                            const owner = try self.newTmp();
+                            self.outPrint("    !{s}\n", .{in_bounds_reg}) catch return CodegenError.CodegenError;
+                            self.outPrint("    {s} = load {s}+{s} as ptr\n", .{ data_reg, vec_reg, ptr_def }) catch return CodegenError.CodegenError;
+                            self.outPrint("    {s} = mul {s}, {}\n", .{ offset_reg, index_reg, self.vecElementSlotSize(idx_elem_ty) }) catch return CodegenError.CodegenError;
+                            self.outPrint("    {s} = ptr_add {s}, {s}\n", .{ slot_reg, data_reg, offset_reg }) catch return CodegenError.CodegenError;
+                            const pod_inline = self.inlinePodElement(idx_elem_ty);
+                            if (!pod_inline) {
+                                self.outPrint("    {s} = load {s}+0 as ptr\n", .{ owner_reg, slot_reg }) catch return CodegenError.CodegenError;
+                            }
+                            const owner_addr = if (pod_inline) slot_reg else owner_reg;
+                            self.outPrint("    {s} = ptr_add {s}, {}\n", .{ field_addr_reg, owner_addr, layout.offset }) catch return CodegenError.CodegenError;
+                            self.outPrint("    {s} = load {s}+0 as ptr\n", .{ owner, field_addr_reg }) catch return CodegenError.CodegenError;
+                            // Value side: identical to the plain push
+                            // arm below, with the live header as the
+                            // receiver. The fast path mutates the
+                            // shared header record in place; the VEC_PUSH
+                            // fallback rebinds `owner` to the (possibly
+                            // new) header, which the write-back below
+                            // stores into the live field.
+                            if (self.inlinePodElement(elem_ty)) {
+                                if (call.args[1].* == .struct_literal and call.args[1].struct_literal.update_expr == null and lowering_rules.growVecElementType(recv_ty) == null) {
+                                    try self.genVecPushPodLiteralDps(owner, elem_ty, call.args[1], hoisted_allocs);
+                                } else {
+                                    const raw_arg_reg = try self.genExpr(call.args[1], hoisted_allocs);
+                                    const word = try self.inlinePodWordOfValue(raw_arg_reg);
+                                    if (lowering_rules.growVecElementType(recv_ty) != null) {
+                                        self.outPrint("    EXPAND GROWVEC_PUSH {s}, {s}, {}\n", .{ owner, word, self.vecElementSlotSize(elem_ty) }) catch return CodegenError.CodegenError;
+                                    } else {
+                                        try self.emitVecPushFastPath(owner, word, elem_ty);
+                                    }
+                                    try self.emitForgetMovedValue(word);
+                                    if (self.callArgResultTempNeedsRelease(call.args[1], raw_arg_reg)) try self.emitRelease(raw_arg_reg);
+                                }
+                            } else {
+                                const raw_arg_reg = try self.genExpr(call.args[1], hoisted_allocs);
+                                const arg_copy = try self.pushArgCopyMaterialization(call.args[1], raw_arg_reg, elem_ty);
+                                const arg_reg = arg_copy orelse raw_arg_reg;
+                                if (lowering_rules.growVecElementType(recv_ty) != null) {
+                                    self.outPrint("    EXPAND GROWVEC_PUSH {s}, {s}, {}\n", .{ owner, arg_reg, self.vecElementSlotSize(elem_ty) }) catch return CodegenError.CodegenError;
+                                } else {
+                                    try self.emitVecPushFastPath(owner, arg_reg, elem_ty);
+                                }
+                                if (arg_copy != null) {
+                                    try self.emitForgetMovedValue(arg_reg);
+                                } else if (self.vecElementPushConsumesSource(elem_ty) or
+                                    (lowering_rules.isHeapHandleType(elem_ty) and call.args[1].* != .identifier))
+                                {
+                                    try self.emitForgetMovedValue(arg_reg);
+                                } else if (self.callArgResultTempNeedsRelease(call.args[1], arg_reg)) try self.emitRelease(arg_reg);
+                            }
+                            self.outPrint("    store {s}+0, {s} as ptr\n", .{ field_addr_reg, owner }) catch return CodegenError.CodegenError;
+                            try self.emitForgetMovedValue(owner);
+                            try self.emitRelease(field_addr_reg);
+                            if (!pod_inline) try self.emitForgetMovedValue(owner_reg);
+                            try self.emitRelease(slot_reg);
+                            try self.emitRelease(offset_reg);
+                            try self.emitRelease(data_reg);
+                            try self.emitRelease(len_reg);
+                            if (self.indexResultNeedsRelease(idx.index)) try self.emitRelease(index_reg);
+                            if (vec_receiver.release_reg) |release_reg| try self.emitRelease(release_reg);
+                            if (vec_receiver.consume_reg) |consume_reg| try self.emitForgetMovedValue(consume_reg);
+                            return "return_ty_sentinel";
+                        }
+                    }
                     const recv_reg = try self.genExpr(call.args[0], hoisted_allocs);
                     // CLASSB segment 3: inline-POD elements are stored
                     // as their packed record image. A struct-literal

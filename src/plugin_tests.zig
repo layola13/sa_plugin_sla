@@ -503,6 +503,18 @@ test "sla check reports redeclared symbol names" {
     try expectSlaCheckRedeclarationDiagnostic("tests/test_error_redeclaration_method.sla", "method `score` for `RepeatedMethod`");
     try expectSlaCheckSyntaxDiagnostic("tests/test_error_bare_overload.sla", "found 'overload'");
 }
+test "sla check rejects constant unsigned comparisons against zero (D5)" {
+    // D5 (dag): u64 `i >= 0` is always true and `i < 0` always false,
+    // so the checker rejects the constant cases outright (and the
+    // flipped `0 <= u` / `0 > u`). The same carriers are also judged
+    // in test form by tools/run_diag_checks.sh.
+    try expectSlaCheckNamedDiagnostic("tests/test_error_unsigned_ge_zero.sla", "UnsignedZeroComparison");
+    try expectSlaCheckNamedDiagnostic("tests/test_error_unsigned_lt_zero.sla", "UnsignedZeroComparison");
+    try expectSlaCheckNamedDiagnostic("tests/test_error_unsigned_le_zero_flipped.sla", "UnsignedZeroComparison");
+    try expectSlaCheckNamedDiagnostic("tests/test_error_unsigned_gt_zero_flipped.sla", "UnsignedZeroComparison");
+    // Neighboring operators against 0 still carry information.
+    try expectSlaCheckOk("tests/test_diag_unsigned_zero_legal.sla");
+}
 test "sla check reports monomorphization conflicts" {
     // The MonomorphizeError set surfaces under the prose label
     // "Monomorphization Error", not a "Type Check Error" header, so it

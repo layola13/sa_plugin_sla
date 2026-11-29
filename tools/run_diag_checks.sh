@@ -124,6 +124,19 @@ judge FnValueBorrowPlainArg "TypeMismatch" \
     "$SA" sla check tests/test_error_def_lvi_fn_value_plain_arg.sla
 judge_ok lvi-fn-value-borrow-shapes "$SA" sla check tests/test_diag_def_lvi_fn_value_borrow_ok.sla
 
+# D5 (dag): unsigned comparison against literal 0 whose result is
+# constant (`u >= 0` always true, `u < 0` always false, and the
+# flipped `0 <= u` / `0 > u`) is rejected by the checker.
+judge UnsignedZeroComparison-ge "UnsignedZeroComparison" \
+    "$SA" sla check tests/test_error_unsigned_ge_zero.sla
+judge UnsignedZeroComparison-lt "UnsignedZeroComparison" \
+    "$SA" sla check tests/test_error_unsigned_lt_zero.sla
+judge UnsignedZeroComparison-le-flipped "UnsignedZeroComparison" \
+    "$SA" sla check tests/test_error_unsigned_le_zero_flipped.sla
+judge UnsignedZeroComparison-gt-flipped "UnsignedZeroComparison" \
+    "$SA" sla check tests/test_error_unsigned_gt_zero_flipped.sla
+judge_ok unsigned-zero-legal "$SA" sla check tests/test_diag_unsigned_zero_legal.sla
+
 # Positive control: the judging frontends must accept a legal program.
 judge_ok control-check "$SA" sla check tests/test_diag_control_ok.sla
 

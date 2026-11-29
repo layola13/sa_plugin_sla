@@ -1,0 +1,15 @@
+// D5 control: none of these unsigned/signed comparisons against 0 is
+// constant, so  must keep accepting this file.
+fn unsigned_zero_legal(n: u64, m: i64) -> bool {
+    let a: bool = n >= 1;
+    let b: bool = n < 5;
+    let c: bool = n == 0;
+    let d: bool = n != 0;
+    let e: bool = n <= 0;
+    let f: bool = n > 0;
+    let g: bool = m >= 0;
+    let h: bool = m < 0;
+    let i: bool = 0 <= m;
+    let j: bool = 0 > m;
+    return a && b && c && d && e && f && g && h && i && j;
+}

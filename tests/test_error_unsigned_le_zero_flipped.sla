@@ -1,0 +1,4 @@
+// expect: UnsignedZeroComparison
+fn unsigned_le_zero_flipped(n: u64) -> bool {
+    return 0 <= n;
+}

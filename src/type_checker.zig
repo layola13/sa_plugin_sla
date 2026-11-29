@@ -11,6 +11,7 @@ pub const TypeError = error{
     UndefinedVariable,
     Redeclaration,
     TypeMismatch,
+    UnsignedZeroComparison,
     UseAfterMove,
     UseBeforeInit,
     InvalidBorrow,
@@ -8962,6 +8963,36 @@ pub const TypeChecker = struct {
                     }
                 }
                 if (!self.typesEqual(l_ty, r_ty)) return TypeError.TypeMismatch;
+                // D5 (dag): an unsigned value compared against the
+                // literal 0 with an operator whose result is constant
+                // is rejected here instead of silently compiling to a
+                // loop that can never exit (u64 `i >= 0` is always
+                // true, `i < 0` is always false). The constant cases
+                // are `u >= 0`, `u < 0`, `0 <= u` and `0 > u`; the
+                // other operators against 0 (`==`, `!=`, `<=`, `>`)
+                // still carry information and stay legal.
+                const unsigned_ty: ?*const ast.Type = if (lowering_rules.isUnsignedIntegerType(l_ty) and literalZero(bin.right))
+                    l_ty
+                else if (literalZero(bin.left) and lowering_rules.isUnsignedIntegerType(r_ty))
+                    r_ty
+                else
+                    null;
+                if (unsigned_ty) |uty| {
+                    const always_true = switch (bin.op) {
+                        .ge => literalZero(bin.right),
+                        .le => literalZero(bin.left),
+                        else => false,
+                    };
+                    const always_false = switch (bin.op) {
+                        .lt => literalZero(bin.right),
+                        .gt => literalZero(bin.left),
+                        else => false,
+                    };
+                    if (always_true or always_false) {
+                        self.setError("UnsignedZeroComparison: comparison of unsigned `{s}` against literal 0 with `{s}` is always {s}; an unsigned value can never be negative, rewrite the counter as a signed integer (for example `let i = len(x) as i64`) or drop the comparison", .{ typeDesc(uty), @tagName(bin.op), if (always_true) "true" else "false" });
+                        return TypeError.UnsignedZeroComparison;
+                    }
+                }
                 ty.* = .{ .primitive = .boolean };
             },
             .logical_and, .logical_or => {

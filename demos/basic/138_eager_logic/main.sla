@@ -1,9 +1,12 @@
 @import "sa_std/io/print.sai"
 @import "sa_std/fmt.sai"
 
-// 对标 tsgosa 643_logic_short：逻辑运算符求值（0,3，且两侧各执行一次）。
-// SLA `&&`/`||` 为急求值（eager）：`false && eff()` 与 `true || eff()`
-// 仍执行右侧（exe 打印两次 EFF，与 TS 短路语义不同，见缺口 #21）；
+// 对标 tsgosa 643_logic_short：逻辑运算符求值（结果 0,3）。
+// SLA `&&`/`||` 为短路求值（short-circuit）：`false && eff()` 与
+// `true || eff()` 不执行右侧（exe 只打印 0,3、无 EFF 行，与 TS 语义
+// 一致）。短路是已裁定语义（sala 24_sapy_blueprint (xviii)）；早期
+// 实现曾急求值（缺口 #21），已由 DEF-XVIII 修复，本 demo 随之同步
+// 口径（目录名保留历史命名）。
 
 fn eff() -> bool {
     println("EFF");

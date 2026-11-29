@@ -1,0 +1,109 @@
+@import "sa_std/vec.sa"
+
+// DEF-XVIII regression (else-if chain form): the tail operand of an
+// `else if` chain condition (`A && B && boom()`) is a call, where A/B
+// are plain comparisons (not OOB guards). Short-circuit is the ruled
+// semantics (sala 24_sapy_blueprint (xviii)), so when an earlier
+// comparison already decides the chain the tail call must not run;
+// boom() panics with 88530 so any eager path fails loudly. This is
+// the exact shape of the frontend-bench W2 probe loop, whose tail
+// call is the expensive word comparison behind hash/length checks.
+
+fn boom() -> bool {
+    panic(88530);
+    return true;
+}
+
+fn yes() -> bool {
+    return true;
+}
+
+fn no() -> bool {
+    return false;
+}
+
+@test "else-if chain skips tail call when head comparison fails"() {
+    let a = 1;
+    let b = 2;
+    let r = 0;
+    if a == 9 {
+        r = 1;
+    } else if a == 1 && b == 9 && boom() {
+        r = 2;
+    } else {
+        r = 3;
+    };
+    if r != 3 {
+        panic(88501);
+    };
+}
+
+@test "else-if chain skips tail call when middle comparison fails"() {
+    let a = 1;
+    let b = 2;
+    let r = 0;
+    if a == 9 {
+        r = 1;
+    } else if b == 2 && a == 9 && boom() {
+        r = 2;
+    } else {
+        r = 3;
+    };
+    if r != 3 {
+        panic(88502);
+    };
+}
+
+@test "else-if chain runs tail call when head and middle pass"() {
+    let a = 1;
+    let b = 2;
+    let r = 0;
+    if a == 9 {
+        r = 1;
+    } else if a == 1 && b == 2 && no() {
+        r = 2;
+    } else {
+        r = 3;
+    };
+    if r != 3 {
+        panic(88503);
+    };
+    let r2 = 0;
+    if a == 9 {
+        r2 = 1;
+    } else if a == 1 && b == 2 && yes() {
+        r2 = 2;
+    } else {
+        r2 = 3;
+    };
+    if r2 != 2 {
+        panic(88504);
+    };
+}
+
+@test "while condition chain skips tail call"() {
+    let i = 0;
+    let hits = 0;
+    while i > 0 && boom() {
+        hits = hits + 1;
+        i = i - 1;
+    }
+    if hits != 0 {
+        panic(88505);
+    };
+}
+
+@test "or else-if chain skips tail call when head decides"() {
+    let a = 1;
+    let r = 0;
+    if a == 9 {
+        r = 1;
+    } else if a == 1 || boom() {
+        r = 2;
+    } else {
+        r = 3;
+    };
+    if r != 2 {
+        panic(88506);
+    };
+}

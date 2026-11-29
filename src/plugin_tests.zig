@@ -8321,6 +8321,60 @@ test "sla LXXVI top-level const min-int expression folds for codegen" {
     try std.testing.expect(std.mem.indexOf(u8, sa_text, "-9223372036854775808") != null);
 }
 
+test "sla LXXVIII A-1 struct-literal clones vec reused by two direct calls" {
+    // (lxxviii) A-1: a struct literal whose two fields each call a function
+    // with the same by-value Vec. The liveness gate must see the second
+    // field when the first is generated, so the first call takes a clone
+    // (VEC_CLONE) and the original stays live for the second call.
+    // Without the clone the verifier traps UseAfterMove 1009 on the
+    // second call. This is a codegen-level regression test: it compiles
+    // the corpus file to SA text and asserts the clone is emitted.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var stderr_buf = std.array_list.Managed(u8).init(std.testing.allocator);
+    defer stderr_buf.deinit();
+    var stderr_fw = sio.ForwardWriter(sio.ManagedWriter).init(sio.managedWriter(&stderr_buf));
+
+    const sa_text = (try compileSlaToSaString(
+        arena.allocator(),
+        "tests/test_unit_a1_structlit_vec_reuse.sla",
+        null,
+        stderr_fw.writer(),
+    )) orelse {
+        try stderr_fw.writer().flush();
+        std.debug.print("LXXVIII structlit compile failed: {s}\n", .{stderr_buf.items});
+        return error.TestExpectedEqual;
+    };
+    try std.testing.expect(std.mem.indexOf(u8, sa_text, "VEC_CLONE") != null);
+}
+
+test "sla LXXVIII A-1 if-condition clones vec reused in branches" {
+    // (lxxviii) A-1 form 2: an if-condition calls a predicate with a
+    // by-value Vec and both branches return the same Vec. The liveness
+    // gate must see the branch bodies when the condition is generated,
+    // so the condition call takes a clone (VEC_CLONE) and the original
+    // stays live for the branch return. Without the clone the verifier
+    // traps UseAfterMove 1009 on the return. Same shape as the struct
+    // literal test, asserted on the emitted SA text.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var stderr_buf = std.array_list.Managed(u8).init(std.testing.allocator);
+    defer stderr_buf.deinit();
+    var stderr_fw = sio.ForwardWriter(sio.ManagedWriter).init(sio.managedWriter(&stderr_buf));
+
+    const sa_text = (try compileSlaToSaString(
+        arena.allocator(),
+        "tests/test_unit_a1_ifcond_vec_reuse.sla",
+        null,
+        stderr_fw.writer(),
+    )) orelse {
+        try stderr_fw.writer().flush();
+        std.debug.print("LXXVIII ifcond compile failed: {s}\n", .{stderr_buf.items});
+        return error.TestExpectedEqual;
+    };
+    try std.testing.expect(std.mem.indexOf(u8, sa_text, "VEC_CLONE") != null);
+}
+
 test "sla B3 spawn of a non-closure argument stays a TypeMismatch" {
     try expectSlaCheckNamedDiagnostic("tests/test_error_b3_spawn_int_arg.sla", "TypeMismatch");
 }

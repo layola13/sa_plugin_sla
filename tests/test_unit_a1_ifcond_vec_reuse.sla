@@ -1,0 +1,25 @@
+// (lxxviii) A-1 form 2: an if-condition calls a predicate with a by-value
+// Vec and both branches return the same Vec. The condition call argument
+// is cloned (the liveness gate sees the branch bodies); without the clone
+// the verifier traps UseAfterMove 1009 on the branch return.
+fn pred(v: Vec<i32>, x: i32) -> bool {
+    return len(v) as i64 > x as i64;
+}
+
+fn use_if(v: Vec<i32>, x: i32) -> Vec<i32> {
+    if pred(v, x) {
+        return v;
+    } else {
+        return v;
+    };
+}
+
+@test "a1 if-condition reuses vec in both branches"() {
+    let v: Vec<i32> = Vec::new();
+    v.push(10);
+    v.push(20);
+    let r = use_if(v, 1);
+    if len(r) as i64 != 2 { panic(17803); };
+    if r[0] != 10 { panic(17804); };
+    if r[1] != 20 { panic(17805); };
+}

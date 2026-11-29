@@ -1,0 +1,23 @@
+// (lxxviii) A-1: a struct literal whose two fields each call a function
+// with the same by-value Vec must not trap UseAfterMove 1009. The first
+// call argument is cloned (the liveness gate sees the second field),
+// the second call takes the original; both calls observe the full Vec.
+struct UamPair { has_a: bool, has_b: bool }
+
+fn uam_has(v: Vec<i32>, x: i32) -> bool {
+    return len(v) as i64 > x as i64;
+}
+
+fn uam_fetch(v: Vec<i32>, a: i32, b: i32) -> UamPair {
+    return UamPair { has_a: uam_has(v, a), has_b: uam_has(v, b) };
+}
+
+@test "a1 struct-literal reuses one vec across two direct calls"() {
+    let v: Vec<i32> = Vec::new();
+    v.push(10);
+    v.push(20);
+    let r = uam_fetch(v, 1, 2);
+    // len(v) == 2: has_a (2 > 1) true, has_b (2 > 2) false.
+    if r.has_a != true { panic(17801); };
+    if r.has_b != false { panic(17802); };
+}

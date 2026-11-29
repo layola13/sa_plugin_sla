@@ -14383,6 +14383,48 @@ pub const Codegen = struct {
         return mark;
     }
 
+    /// A-1 (lxxviii): push the value nodes of the struct-literal
+    /// fields declared after `field_index`, so the liveness gate
+    /// (identifierMustStayLiveForLaterUse) sees an identifier used
+    /// in a later field while generating the current field. Mirrors
+    /// pushCallSiblingArgExprs, which does the same for sibling
+    /// arguments of one call. Fields are evaluated in declared-field
+    /// order (genStructLiteralInto's loop), so "later" is by declared
+    /// index, not by literal source order.
+    fn pushStructLiteralLaterFieldExprs(self: *Codegen, struct_decl: *const ast.StructDecl, lit: *const ast.StructLiteral, field_index: usize) CodegenError!usize {
+        const mark = self.current_expr_later_nodes.items.len;
+        for (struct_decl.fields, 0..) |later_decl, later_idx| {
+            if (later_idx <= field_index) continue;
+            for (lit.fields) |later_lit| {
+                if (std.mem.eql(u8, later_lit.name, later_decl.name)) {
+                    self.current_expr_later_nodes.append(later_lit.value) catch return CodegenError.OutOfMemory;
+                    break;
+                }
+            }
+        }
+        return mark;
+    }
+
+    /// A-1 (lxxviii) Form 2: push the then/else branch statement
+    /// nodes of an if-expression, so the liveness gate
+    /// (identifierMustStayLiveForLaterUse) sees an identifier used
+    /// in a branch while generating the condition. The condition is
+    /// evaluated before either branch, so a branch use means the
+    /// identifier must stay live through the condition. Mirrors
+    /// pushStructLiteralLaterFieldExprs for struct-literal fields.
+    fn pushIfBranchLaterNodes(self: *Codegen, ife: *const ast.IfExpr) CodegenError!usize {
+        const mark = self.current_expr_later_nodes.items.len;
+        for (ife.then_block) |stmt| {
+            self.current_expr_later_nodes.append(stmt) catch return CodegenError.OutOfMemory;
+        }
+        if (ife.else_block) |eb| {
+            for (eb) |stmt| {
+                self.current_expr_later_nodes.append(stmt) catch return CodegenError.OutOfMemory;
+            }
+        }
+        return mark;
+    }
+
     fn popExprLaterNodesTo(self: *Codegen, mark: usize) void {
         self.current_expr_later_nodes.shrinkRetainingCapacity(mark);
     }
@@ -18550,7 +18592,7 @@ pub const Codegen = struct {
             return;
         }
 
-        for (struct_decl.fields) |decl_field| {
+        for (struct_decl.fields, 0..) |decl_field, field_idx| {
             var literal_value: ?*ast.Node = null;
             for (lit.fields) |literal_field| {
                 if (std.mem.eql(u8, literal_field.name, decl_field.name)) {
@@ -18560,6 +18602,13 @@ pub const Codegen = struct {
             }
             if (literal_value == null and lit.update_expr != null) continue;
             const value = literal_value orelse return CodegenError.CodegenError;
+            // A-1 (lxxviii): later struct-literal fields are evaluated
+            // after this one, so an identifier used in a later field
+            // must stay live — push the later fields' value nodes so
+            // the liveness gate (identifierMustStayLiveForLaterUse)
+            // sees them, mirroring pushCallSiblingArgExprs for call args.
+            const later_mark = try self.pushStructLiteralLaterFieldExprs(struct_decl, lit, field_idx);
+            defer self.popExprLaterNodesTo(later_mark);
             const layout = self.aggregateFieldLayout(lit.ty, decl_field.name) orelse return CodegenError.CodegenError;
             const plan = lowering_rules.planStructLiteralField(struct_decl, lit, decl_field) orelse return CodegenError.CodegenError;
             const transfer = lowering_rules.planStructLiteralFieldTransfer(plan, self.typeIsCopyStruct(plan.field_ty));
@@ -25123,7 +25172,14 @@ pub const Codegen = struct {
                     return try self.newTmp();
                 }
 
+                // A-1 (lxxviii) Form 2: the condition is evaluated
+                // before the branches, so an identifier used in a
+                // branch must stay live through the condition — push
+                // the branch statements so the liveness gate sees
+                // them, mirroring pushCallSiblingArgExprs.
+                const branch_mark = try self.pushIfBranchLaterNodes(&ife);
                 const cond_reg = try self.genBranchConditionReg(ife.cond, hoisted_allocs);
+                self.popExprLaterNodesTo(branch_mark);
                 const expr_ty = self.tc.expr_types.get(expr) orelse return CodegenError.CodegenError;
                 const value_if = !isVoidType(expr_ty);
                 const result_slot = if (value_if) try self.newTmp() else null;

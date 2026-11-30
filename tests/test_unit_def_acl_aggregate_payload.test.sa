@@ -1,0 +1,1539 @@
+@import "sa_std/fmt.sai"
+
+[MACRO] SLA_ARRAY_FILL_U8 %array_ptr, %value, %length
+    call @sa_mem_set(&%array_ptr, %value, %length)
+[END_MACRO]
+@import "sa_std/core/option.sa"
+@import "sa_std/core/result.sa"
+@const SLA_FNPTR_VT_acl_mk_pod3 = vtable { call = @sla__acl_mk_pod3 }
+@const SLA_FNPTR_VT_acl_mk_opt = vtable { call = @sla__acl_mk_opt }
+@const SLA_FNPTR_VT_acl_mk_nested = vtable { call = @sla__acl_mk_nested }
+@const SLA_FNPTR_VT_acl_mk_result = vtable { call = @sla__acl_mk_result }
+@const SLA_FNPTR_VT_acl_mk_wrap = vtable { call = @sla__acl_mk_wrap }
+@const SLA_FNPTR_VT_acl_mk_tuple = vtable { call = @sla__acl_mk_tuple }
+@const SLA_FNPTR_VT_acl_mk_array = vtable { call = @sla__acl_mk_array }
+@const SLA_FNPTR_VT_acl_mk_repeat = vtable { call = @sla__acl_mk_repeat }
+@const SLA_FNPTR_VT_acl_mk_outer = vtable { call = @sla__acl_mk_outer }
+@const SLA_FNPTR_VT_acl_mk_inner = vtable { call = @sla__acl_mk_inner }
+@const SLA_FNPTR_VT_acl_mk_opt_call = vtable { call = @sla__acl_mk_opt_call }
+@const SLA_FNPTR_VT_acl_mk_result_ident = vtable { call = @sla__acl_mk_result_ident }
+@const SLA_FNPTR_VT_acl_mk_opt_ident = vtable { call = @sla__acl_mk_opt_ident }
+@const SLA_FNPTR_VT_acl_mk_err_ident = vtable { call = @sla__acl_mk_err_ident }
+@sla__acl_mk_pod3() -> ptr:
+L_ENTRY:
+    tmp_0 = alloc 24
+    tmp_1 = 11
+    store tmp_0+0, tmp_1 as u64
+    !tmp_1
+    tmp_2 = 22
+    store tmp_0+8, tmp_2 as u64
+    !tmp_2
+    tmp_3 = 33
+    store tmp_0+16, tmp_3 as u64
+    !tmp_3
+    return tmp_0
+
+@sla__acl_mk_opt() -> ptr:
+L_ENTRY:
+    tmp_4 = alloc 24
+    tmp_5 = 11
+    store tmp_4+0, tmp_5 as u64
+    !tmp_5
+    tmp_6 = 22
+    store tmp_4+8, tmp_6 as u64
+    !tmp_6
+    tmp_7 = 33
+    store tmp_4+16, tmp_7 as u64
+    !tmp_7
+    EXPAND OPTION_NEW_SOME tmp_8, tmp_4
+    ^tmp_4
+    return tmp_8
+
+@sla__acl_mk_nested() -> ptr:
+L_ENTRY:
+    inner_val = alloc 24
+    tmp_9 = 4
+    store inner_val+0, tmp_9 as u64
+    !tmp_9
+    tmp_10 = 167772160
+    store inner_val+8, tmp_10 as u64
+    !tmp_10
+    tmp_11 = 0
+    store inner_val+16, tmp_11 as u64
+    !tmp_11
+    inner_val__agg_home = stack_alloc 8
+    store inner_val__agg_home+0, inner_val as ptr
+    tmp_12 = 8
+    tmp_13 = 4294967295
+    n = and tmp_12, tmp_13
+    !tmp_13
+    !tmp_12
+    tmp_14 = alloc 12
+    tmp_15 = alloc 24
+    tmp_16 = load inner_val+0 as u64
+    store tmp_15+0, tmp_16 as u64
+    !tmp_16
+    tmp_17 = load inner_val+8 as u64
+    store tmp_15+8, tmp_17 as u64
+    !tmp_17
+    tmp_18 = load inner_val+16 as u64
+    store tmp_15+16, tmp_18 as u64
+    !tmp_18
+    store tmp_14+0, ^tmp_15 as ptr
+    tmp_19 = 4294967295
+    tmp_20 = and n, tmp_19
+    !tmp_19
+    store tmp_14+8, tmp_20 as u32
+    !tmp_20
+    EXPAND OPTION_NEW_SOME tmp_21, tmp_14
+    ^tmp_14
+    tmp_22 = add inner_val, 0
+    call @sa_mem_free(^tmp_22)
+    !inner_val
+    !n
+    return tmp_21
+
+@sla__acl_mk_result() -> ptr:
+L_ENTRY:
+    tmp_23 = alloc 24
+    tmp_24 = 11
+    store tmp_23+0, tmp_24 as u64
+    !tmp_24
+    tmp_25 = 22
+    store tmp_23+8, tmp_25 as u64
+    !tmp_25
+    tmp_26 = 33
+    store tmp_23+16, tmp_26 as u64
+    !tmp_26
+    EXPAND RESULT_NEW_OK tmp_27, tmp_23
+    ^tmp_23
+    return tmp_27
+
+@sla__acl_mk_wrap() -> ptr:
+L_ENTRY:
+    tmp_28 = alloc 16
+    store tmp_28+0, 0 as i64
+    tmp_29 = alloc 24
+    tmp_30 = 11
+    store tmp_29+0, tmp_30 as u64
+    !tmp_30
+    tmp_31 = 22
+    store tmp_29+8, tmp_31 as u64
+    !tmp_31
+    tmp_32 = 33
+    store tmp_29+16, tmp_32 as u64
+    !tmp_32
+    store tmp_28+8, tmp_29 as ptr
+    ^tmp_29
+    return tmp_28
+
+@sla__acl_mk_tuple() -> ptr:
+L_ENTRY:
+    tmp_33 = alloc 16
+    tmp_34 = alloc 24
+    tmp_35 = 11
+    store tmp_34+0, tmp_35 as u64
+    !tmp_35
+    tmp_36 = 22
+    store tmp_34+8, tmp_36 as u64
+    !tmp_36
+    tmp_37 = 33
+    store tmp_34+16, tmp_37 as u64
+    !tmp_37
+    store tmp_33+0, tmp_34 as ptr
+    ^tmp_34
+    tmp_38 = 7
+    store tmp_33+8, tmp_38 as u64
+    return tmp_33
+
+@sla__acl_mk_array() -> ptr:
+L_ENTRY:
+    tmp_39 = alloc 16
+    tmp_40 = alloc 24
+    tmp_41 = 11
+    store tmp_40+0, tmp_41 as u64
+    !tmp_41
+    tmp_42 = 22
+    store tmp_40+8, tmp_42 as u64
+    !tmp_42
+    tmp_43 = 33
+    store tmp_40+16, tmp_43 as u64
+    !tmp_43
+    store tmp_39+0, tmp_40 as ptr
+    ^tmp_40
+    tmp_44 = alloc 24
+    tmp_45 = 44
+    store tmp_44+0, tmp_45 as u64
+    !tmp_45
+    tmp_46 = 55
+    store tmp_44+8, tmp_46 as u64
+    !tmp_46
+    tmp_47 = 66
+    store tmp_44+16, tmp_47 as u64
+    !tmp_47
+    store tmp_39+8, tmp_44 as ptr
+    ^tmp_44
+    return tmp_39
+
+@sla__acl_mk_repeat() -> ptr:
+L_ENTRY:
+    tmp_48 = alloc 16
+    tmp_49 = alloc 24
+    tmp_50 = 11
+    store tmp_49+0, tmp_50 as u64
+    !tmp_50
+    tmp_51 = 22
+    store tmp_49+8, tmp_51 as u64
+    !tmp_51
+    tmp_52 = 33
+    store tmp_49+16, tmp_52 as u64
+    !tmp_52
+    store tmp_48+0, tmp_49 as ptr
+    ^tmp_49
+    tmp_53 = alloc 24
+    tmp_54 = 11
+    store tmp_53+0, tmp_54 as u64
+    !tmp_54
+    tmp_55 = 22
+    store tmp_53+8, tmp_55 as u64
+    !tmp_55
+    tmp_56 = 33
+    store tmp_53+16, tmp_56 as u64
+    !tmp_56
+    store tmp_48+8, tmp_53 as ptr
+    ^tmp_53
+    return tmp_48
+
+@sla__acl_mk_outer() -> ptr:
+L_ENTRY:
+    tmp_57 = alloc 12
+    tmp_58 = call @sla__acl_mk_inner()
+    tmp_59 = alloc 24
+    tmp_60 = load tmp_58+0 as u64
+    store tmp_59+0, tmp_60 as u64
+    !tmp_60
+    tmp_61 = load tmp_58+8 as u64
+    store tmp_59+8, tmp_61 as u64
+    !tmp_61
+    tmp_62 = load tmp_58+16 as u64
+    store tmp_59+16, tmp_62 as u64
+    !tmp_62
+    store tmp_57+0, ^tmp_59 as ptr
+    !tmp_58
+    tmp_63 = 8
+    tmp_64 = 4294967295
+    tmp_65 = and tmp_63, tmp_64
+    !tmp_64
+    store tmp_57+8, tmp_65 as u32
+    !tmp_65
+    !tmp_63
+    return tmp_57
+
+@sla__acl_mk_inner() -> ptr:
+L_ENTRY:
+    tmp_66 = alloc 24
+    tmp_67 = 4
+    store tmp_66+0, tmp_67 as u64
+    !tmp_67
+    tmp_68 = 167772160
+    store tmp_66+8, tmp_68 as u64
+    !tmp_68
+    tmp_69 = 0
+    store tmp_66+16, tmp_69 as u64
+    !tmp_69
+    return tmp_66
+
+@sla__acl_mk_opt_call() -> ptr:
+L_ENTRY:
+    tmp_70 = call @sla__acl_mk_pod3()
+    EXPAND OPTION_NEW_SOME tmp_71, tmp_70
+    ^tmp_70
+    return tmp_71
+
+@sla__acl_mk_result_ident() -> ptr:
+L_ENTRY:
+    p = alloc 24
+    tmp_72 = 11
+    store p+0, tmp_72 as u64
+    !tmp_72
+    tmp_73 = 22
+    store p+8, tmp_73 as u64
+    !tmp_73
+    tmp_74 = 33
+    store p+16, tmp_74 as u64
+    !tmp_74
+    p__agg_home = stack_alloc 8
+    store p__agg_home+0, p as ptr
+    EXPAND RESULT_NEW_OK tmp_75, p
+    ^p
+    return tmp_75
+
+@sla__acl_mk_opt_ident() -> ptr:
+L_ENTRY:
+    p = alloc 24
+    tmp_76 = 11
+    store p+0, tmp_76 as u64
+    !tmp_76
+    tmp_77 = 22
+    store p+8, tmp_77 as u64
+    !tmp_77
+    tmp_78 = 33
+    store p+16, tmp_78 as u64
+    !tmp_78
+    p__agg_home = stack_alloc 8
+    store p__agg_home+0, p as ptr
+    EXPAND OPTION_NEW_SOME tmp_79, p
+    ^p
+    return tmp_79
+
+@sla__acl_mk_err_ident() -> ptr:
+L_ENTRY:
+    p = alloc 24
+    tmp_80 = 11
+    store p+0, tmp_80 as u64
+    !tmp_80
+    tmp_81 = 22
+    store p+8, tmp_81 as u64
+    !tmp_81
+    tmp_82 = 33
+    store p+16, tmp_82 as u64
+    !tmp_82
+    p__agg_home = stack_alloc 8
+    store p__agg_home+0, p as ptr
+    EXPAND RESULT_NEW_ERR tmp_83, p
+    ^p
+    return tmp_83
+
+@test "def-acl option of pod struct literal keeps every field"():
+L_TEST_ENTRY_0:
+    tmp_84 = call @sla__acl_mk_opt()
+    jmp L_OPTION_MATCH_CHECK_0_3
+
+L_OPTION_MATCH_CHECK_0_3:
+    EXPAND OPTION_IS_SOME tmp_85, tmp_84
+    br tmp_85 -> L_OPTION_MATCH_CASE_0_3, L_OPTION_MATCH_CHECK_1_3
+
+L_OPTION_MATCH_CASE_0_3:
+    EXPAND OPTION_GET p, tmp_84
+    !tmp_85
+    tmp_86 = load p+0 as u64
+    tmp_87 = 11
+    tmp_88 = ne tmp_86, tmp_87
+    !tmp_86
+    !tmp_87
+    br tmp_88 -> L_THEN_4, L_ELSE_5
+
+L_THEN_4:
+    !tmp_88
+    panic(31011)
+
+L_ELSE_5:
+    !tmp_88
+    jmp L_MERGE_6
+
+L_MERGE_6:
+    tmp_91 = load p+8 as u64
+    tmp_92 = 22
+    tmp_93 = ne tmp_91, tmp_92
+    !tmp_91
+    !tmp_92
+    br tmp_93 -> L_THEN_7, L_ELSE_8
+
+L_THEN_7:
+    !tmp_93
+    panic(31012)
+
+L_ELSE_8:
+    !tmp_93
+    jmp L_MERGE_9
+
+L_MERGE_9:
+    tmp_96 = load p+16 as u64
+    tmp_97 = 33
+    tmp_98 = ne tmp_96, tmp_97
+    !tmp_96
+    !tmp_97
+    br tmp_98 -> L_THEN_10, L_ELSE_11
+
+L_THEN_10:
+    !tmp_98
+    panic(31013)
+
+L_ELSE_11:
+    !tmp_98
+    jmp L_MERGE_12
+
+L_MERGE_12:
+    tmp_101 = add p, 0
+    call @sa_mem_free(^tmp_101)
+    !p
+    jmp L_OPTION_MATCH_MERGE_1
+
+L_OPTION_MATCH_CHECK_1_3:
+    !tmp_85
+    EXPAND OPTION_IS_SOME tmp_102, tmp_84
+    br tmp_102 -> L_OPTION_MATCH_NO_MATCH_2, L_OPTION_MATCH_CASE_1_3
+
+L_OPTION_MATCH_CASE_1_3:
+    !tmp_102
+    panic(31010)
+
+L_OPTION_MATCH_NO_MATCH_2:
+    !tmp_102
+    panic(1)
+
+L_OPTION_MATCH_MERGE_1:
+    !tmp_84
+    return
+
+@test "def-acl option of nested struct literal keeps every field"():
+L_TEST_ENTRY_13:
+    tmp_105 = call @sla__acl_mk_nested()
+    jmp L_OPTION_MATCH_CHECK_0_16
+
+L_OPTION_MATCH_CHECK_0_16:
+    EXPAND OPTION_IS_SOME tmp_106, tmp_105
+    br tmp_106 -> L_OPTION_MATCH_CASE_0_16, L_OPTION_MATCH_CHECK_1_16
+
+L_OPTION_MATCH_CASE_0_16:
+    EXPAND OPTION_GET p, tmp_105
+    !tmp_106
+    tmp_107 = load p+0 as ptr
+    tmp_108 = load tmp_107+0 as u64
+    !tmp_107
+    tmp_109 = 4
+    tmp_110 = ne tmp_108, tmp_109
+    !tmp_108
+    !tmp_109
+    br tmp_110 -> L_THEN_17, L_ELSE_18
+
+L_THEN_17:
+    !tmp_110
+    panic(31021)
+
+L_ELSE_18:
+    !tmp_110
+    jmp L_MERGE_19
+
+L_MERGE_19:
+    tmp_113 = load p+0 as ptr
+    tmp_114 = load tmp_113+8 as u64
+    !tmp_113
+    tmp_115 = 167772160
+    tmp_116 = ne tmp_114, tmp_115
+    !tmp_114
+    !tmp_115
+    br tmp_116 -> L_THEN_20, L_ELSE_21
+
+L_THEN_20:
+    !tmp_116
+    panic(31022)
+
+L_ELSE_21:
+    !tmp_116
+    jmp L_MERGE_22
+
+L_MERGE_22:
+    tmp_119 = load p+0 as ptr
+    tmp_120 = load tmp_119+16 as u64
+    !tmp_119
+    tmp_121 = 0
+    tmp_122 = ne tmp_120, tmp_121
+    !tmp_120
+    !tmp_121
+    br tmp_122 -> L_THEN_23, L_ELSE_24
+
+L_THEN_23:
+    !tmp_122
+    panic(31023)
+
+L_ELSE_24:
+    !tmp_122
+    jmp L_MERGE_25
+
+L_MERGE_25:
+    tmp_125 = load p+8 as u32
+    tmp_126 = 8
+    tmp_127 = ne tmp_125, tmp_126
+    !tmp_125
+    !tmp_126
+    br tmp_127 -> L_THEN_26, L_ELSE_27
+
+L_THEN_26:
+    !tmp_127
+    panic(31024)
+
+L_ELSE_27:
+    !tmp_127
+    jmp L_MERGE_28
+
+L_MERGE_28:
+    tmp_130 = add p, 0
+    call @sa_mem_free(^tmp_130)
+    !p
+    jmp L_OPTION_MATCH_MERGE_14
+
+L_OPTION_MATCH_CHECK_1_16:
+    !tmp_106
+    EXPAND OPTION_IS_SOME tmp_131, tmp_105
+    br tmp_131 -> L_OPTION_MATCH_NO_MATCH_15, L_OPTION_MATCH_CASE_1_16
+
+L_OPTION_MATCH_CASE_1_16:
+    !tmp_131
+    panic(31020)
+
+L_OPTION_MATCH_NO_MATCH_15:
+    !tmp_131
+    panic(1)
+
+L_OPTION_MATCH_MERGE_14:
+    !tmp_105
+    return
+
+@test "def-acl result of pod struct literal keeps every field"():
+L_TEST_ENTRY_29:
+    tmp_134 = call @sla__acl_mk_result()
+    jmp L_OPTION_MATCH_CHECK_0_32
+
+L_OPTION_MATCH_CHECK_0_32:
+    EXPAND RESULT_IS_OK tmp_135, tmp_134
+    br tmp_135 -> L_OPTION_MATCH_CASE_0_32, L_OPTION_MATCH_CHECK_1_32
+
+L_OPTION_MATCH_CASE_0_32:
+    EXPAND RESULT_GET_OK p, tmp_134
+    !tmp_135
+    tmp_136 = load p+0 as u64
+    tmp_137 = 11
+    tmp_138 = ne tmp_136, tmp_137
+    !tmp_136
+    !tmp_137
+    br tmp_138 -> L_THEN_33, L_ELSE_34
+
+L_THEN_33:
+    !tmp_138
+    panic(31031)
+
+L_ELSE_34:
+    !tmp_138
+    jmp L_MERGE_35
+
+L_MERGE_35:
+    tmp_141 = load p+8 as u64
+    tmp_142 = 22
+    tmp_143 = ne tmp_141, tmp_142
+    !tmp_141
+    !tmp_142
+    br tmp_143 -> L_THEN_36, L_ELSE_37
+
+L_THEN_36:
+    !tmp_143
+    panic(31032)
+
+L_ELSE_37:
+    !tmp_143
+    jmp L_MERGE_38
+
+L_MERGE_38:
+    tmp_146 = load p+16 as u64
+    tmp_147 = 33
+    tmp_148 = ne tmp_146, tmp_147
+    !tmp_146
+    !tmp_147
+    br tmp_148 -> L_THEN_39, L_ELSE_40
+
+L_THEN_39:
+    !tmp_148
+    panic(31033)
+
+L_ELSE_40:
+    !tmp_148
+    jmp L_MERGE_41
+
+L_MERGE_41:
+    tmp_151 = add p, 0
+    call @sa_mem_free(^tmp_151)
+    !p
+    jmp L_OPTION_MATCH_MERGE_30
+
+L_OPTION_MATCH_CHECK_1_32:
+    !tmp_135
+    EXPAND RESULT_IS_OK tmp_152, tmp_134
+    br tmp_152 -> L_OPTION_MATCH_NO_MATCH_31, L_OPTION_MATCH_CASE_1_32
+
+L_OPTION_MATCH_CASE_1_32:
+    EXPAND RESULT_GET_ERR e, tmp_134
+    !tmp_152
+    panic(31030)
+
+L_OPTION_MATCH_NO_MATCH_31:
+    !tmp_152
+    panic(1)
+
+L_OPTION_MATCH_MERGE_30:
+    !tmp_134
+    return
+
+@test "def-acl generic enum struct payload keeps every field"():
+L_TEST_ENTRY_42:
+    tmp_155 = call @sla__acl_mk_wrap()
+    jmp L_MATCH_CHECK_0_45
+
+L_MATCH_CHECK_0_45:
+    tmp_156 = load tmp_155+0 as i64
+    tmp_157 = 0
+    tmp_158 = eq tmp_156, tmp_157
+    !tmp_156
+    !tmp_157
+    br tmp_158 -> L_MATCH_CASE_0_45, L_MATCH_CHECK_1_45
+
+L_MATCH_CASE_0_45:
+    p = load tmp_155+8 as ptr
+    !tmp_158
+    tmp_159 = load p+0 as u64
+    tmp_160 = 11
+    tmp_161 = ne tmp_159, tmp_160
+    !tmp_159
+    !tmp_160
+    br tmp_161 -> L_THEN_46, L_ELSE_47
+
+L_THEN_46:
+    !tmp_161
+    panic(31041)
+
+L_ELSE_47:
+    !tmp_161
+    jmp L_MERGE_48
+
+L_MERGE_48:
+    tmp_164 = load p+8 as u64
+    tmp_165 = 22
+    tmp_166 = ne tmp_164, tmp_165
+    !tmp_164
+    !tmp_165
+    br tmp_166 -> L_THEN_49, L_ELSE_50
+
+L_THEN_49:
+    !tmp_166
+    panic(31042)
+
+L_ELSE_50:
+    !tmp_166
+    jmp L_MERGE_51
+
+L_MERGE_51:
+    tmp_169 = load p+16 as u64
+    tmp_170 = 33
+    tmp_171 = ne tmp_169, tmp_170
+    !tmp_169
+    !tmp_170
+    br tmp_171 -> L_THEN_52, L_ELSE_53
+
+L_THEN_52:
+    !tmp_171
+    panic(31043)
+
+L_ELSE_53:
+    !tmp_171
+    jmp L_MERGE_54
+
+L_MERGE_54:
+    tmp_174 = add p, 0
+    call @sa_mem_free(^tmp_174)
+    !p
+    jmp L_MATCH_MERGE_43
+
+L_MATCH_CHECK_1_45:
+    !tmp_158
+    tmp_175 = load tmp_155+0 as i64
+    tmp_176 = 1
+    tmp_177 = eq tmp_175, tmp_176
+    !tmp_175
+    !tmp_176
+    br tmp_177 -> L_MATCH_CASE_1_45, L_MATCH_NO_MATCH_44
+
+L_MATCH_CASE_1_45:
+    !tmp_177
+    panic(31040)
+
+L_MATCH_NO_MATCH_44:
+    !tmp_177
+    panic(1)
+
+L_MATCH_MERGE_43:
+    !tmp_155
+    return
+
+@test "def-acl tuple struct element keeps every field"():
+L_TEST_ENTRY_55:
+    tmp_180 = call @sla__acl_mk_tuple()
+    t = tmp_180
+    t__agg_home = stack_alloc 8
+    store t__agg_home+0, t as ptr
+    tmp_181 = load t+8 as u64
+    tmp_182 = 7
+    tmp_183 = ne tmp_181, tmp_182
+    !tmp_181
+    !tmp_182
+    br tmp_183 -> L_THEN_56, L_ELSE_57
+
+L_THEN_56:
+    !tmp_183
+    panic(31057)
+
+L_ELSE_57:
+    !tmp_183
+    jmp L_MERGE_58
+
+L_MERGE_58:
+    tmp_186 = load t+0 as ptr
+    tmp_187 = load tmp_186+0 as u64
+    !tmp_186
+    tmp_188 = 11
+    tmp_189 = ne tmp_187, tmp_188
+    !tmp_187
+    !tmp_188
+    br tmp_189 -> L_THEN_59, L_ELSE_60
+
+L_THEN_59:
+    !tmp_189
+    panic(31051)
+
+L_ELSE_60:
+    !tmp_189
+    jmp L_MERGE_61
+
+L_MERGE_61:
+    tmp_192 = load t+0 as ptr
+    tmp_193 = load tmp_192+8 as u64
+    !tmp_192
+    tmp_194 = 22
+    tmp_195 = ne tmp_193, tmp_194
+    !tmp_193
+    !tmp_194
+    br tmp_195 -> L_THEN_62, L_ELSE_63
+
+L_THEN_62:
+    !tmp_195
+    panic(31052)
+
+L_ELSE_63:
+    !tmp_195
+    jmp L_MERGE_64
+
+L_MERGE_64:
+    tmp_198 = load t+0 as ptr
+    tmp_199 = load tmp_198+16 as u64
+    !tmp_198
+    tmp_200 = 33
+    tmp_201 = ne tmp_199, tmp_200
+    !tmp_199
+    !tmp_200
+    br tmp_201 -> L_THEN_65, L_ELSE_66
+
+L_THEN_65:
+    !tmp_201
+    panic(31053)
+
+L_ELSE_66:
+    !tmp_201
+    jmp L_MERGE_67
+
+L_MERGE_67:
+    tmp_204 = add t, 0
+    call @sa_mem_free(^tmp_204)
+    !t
+    return
+
+@test "def-acl array of struct literals keeps every field"():
+L_TEST_ENTRY_68:
+    tmp_205 = call @sla__acl_mk_array()
+    arr = tmp_205
+    tmp_206 = 0
+    tmp_207 = 2
+    tmp_208 = ult tmp_206, tmp_207
+    br tmp_208 -> L_INDEX_OK_69, L_INDEX_OOB_70
+
+L_INDEX_OOB_70:
+    panic(32)
+
+L_INDEX_OK_69:
+    !tmp_208
+    tmp_209 = mul tmp_206, 8
+    tmp_210 = ptr_add arr, tmp_209
+    !tmp_209
+    !tmp_206
+    !tmp_207
+    tmp_211 = load tmp_210+0 as ptr
+    tmp_212 = alloc 24
+    tmp_213 = load tmp_211+0 as u64
+    store tmp_212+0, tmp_213 as u64
+    !tmp_213
+    tmp_214 = load tmp_211+8 as u64
+    store tmp_212+8, tmp_214 as u64
+    !tmp_214
+    tmp_215 = load tmp_211+16 as u64
+    store tmp_212+16, tmp_215 as u64
+    !tmp_215
+    ^tmp_211
+    !tmp_210
+    tmp_216 = load tmp_212+0 as u64
+    !tmp_212
+    tmp_217 = 11
+    tmp_218 = ne tmp_216, tmp_217
+    !tmp_216
+    !tmp_217
+    br tmp_218 -> L_THEN_71, L_ELSE_72
+
+L_THEN_71:
+    !tmp_218
+    panic(31061)
+
+L_ELSE_72:
+    !tmp_218
+    jmp L_MERGE_73
+
+L_MERGE_73:
+    tmp_221 = 0
+    tmp_222 = 2
+    tmp_223 = ult tmp_221, tmp_222
+    br tmp_223 -> L_INDEX_OK_74, L_INDEX_OOB_75
+
+L_INDEX_OOB_75:
+    panic(32)
+
+L_INDEX_OK_74:
+    !tmp_223
+    tmp_224 = mul tmp_221, 8
+    tmp_225 = ptr_add arr, tmp_224
+    !tmp_224
+    !tmp_221
+    !tmp_222
+    tmp_226 = load tmp_225+0 as ptr
+    tmp_227 = alloc 24
+    tmp_228 = load tmp_226+0 as u64
+    store tmp_227+0, tmp_228 as u64
+    !tmp_228
+    tmp_229 = load tmp_226+8 as u64
+    store tmp_227+8, tmp_229 as u64
+    !tmp_229
+    tmp_230 = load tmp_226+16 as u64
+    store tmp_227+16, tmp_230 as u64
+    !tmp_230
+    ^tmp_226
+    !tmp_225
+    tmp_231 = load tmp_227+16 as u64
+    !tmp_227
+    tmp_232 = 33
+    tmp_233 = ne tmp_231, tmp_232
+    !tmp_231
+    !tmp_232
+    br tmp_233 -> L_THEN_76, L_ELSE_77
+
+L_THEN_76:
+    !tmp_233
+    panic(31063)
+
+L_ELSE_77:
+    !tmp_233
+    jmp L_MERGE_78
+
+L_MERGE_78:
+    tmp_236 = 1
+    tmp_237 = 2
+    tmp_238 = ult tmp_236, tmp_237
+    br tmp_238 -> L_INDEX_OK_79, L_INDEX_OOB_80
+
+L_INDEX_OOB_80:
+    panic(32)
+
+L_INDEX_OK_79:
+    !tmp_238
+    tmp_239 = mul tmp_236, 8
+    tmp_240 = ptr_add arr, tmp_239
+    !tmp_239
+    !tmp_236
+    !tmp_237
+    tmp_241 = load tmp_240+0 as ptr
+    tmp_242 = alloc 24
+    tmp_243 = load tmp_241+0 as u64
+    store tmp_242+0, tmp_243 as u64
+    !tmp_243
+    tmp_244 = load tmp_241+8 as u64
+    store tmp_242+8, tmp_244 as u64
+    !tmp_244
+    tmp_245 = load tmp_241+16 as u64
+    store tmp_242+16, tmp_245 as u64
+    !tmp_245
+    ^tmp_241
+    !tmp_240
+    tmp_246 = load tmp_242+0 as u64
+    !tmp_242
+    tmp_247 = 44
+    tmp_248 = ne tmp_246, tmp_247
+    !tmp_246
+    !tmp_247
+    br tmp_248 -> L_THEN_81, L_ELSE_82
+
+L_THEN_81:
+    !tmp_248
+    panic(31064)
+
+L_ELSE_82:
+    !tmp_248
+    jmp L_MERGE_83
+
+L_MERGE_83:
+    tmp_251 = 1
+    tmp_252 = 2
+    tmp_253 = ult tmp_251, tmp_252
+    br tmp_253 -> L_INDEX_OK_84, L_INDEX_OOB_85
+
+L_INDEX_OOB_85:
+    panic(32)
+
+L_INDEX_OK_84:
+    !tmp_253
+    tmp_254 = mul tmp_251, 8
+    tmp_255 = ptr_add arr, tmp_254
+    !tmp_254
+    !tmp_251
+    !tmp_252
+    tmp_256 = load tmp_255+0 as ptr
+    tmp_257 = alloc 24
+    tmp_258 = load tmp_256+0 as u64
+    store tmp_257+0, tmp_258 as u64
+    !tmp_258
+    tmp_259 = load tmp_256+8 as u64
+    store tmp_257+8, tmp_259 as u64
+    !tmp_259
+    tmp_260 = load tmp_256+16 as u64
+    store tmp_257+16, tmp_260 as u64
+    !tmp_260
+    ^tmp_256
+    !tmp_255
+    tmp_261 = load tmp_257+16 as u64
+    !tmp_257
+    tmp_262 = 66
+    tmp_263 = ne tmp_261, tmp_262
+    !tmp_261
+    !tmp_262
+    br tmp_263 -> L_THEN_86, L_ELSE_87
+
+L_THEN_86:
+    !tmp_263
+    panic(31066)
+
+L_ELSE_87:
+    !tmp_263
+    jmp L_MERGE_88
+
+L_MERGE_88:
+    !arr
+    return
+
+@test "def-acl repeat array of struct keeps every field"():
+L_TEST_ENTRY_89:
+    tmp_266 = call @sla__acl_mk_repeat()
+    arr = tmp_266
+    tmp_267 = 0
+    tmp_268 = 2
+    tmp_269 = ult tmp_267, tmp_268
+    br tmp_269 -> L_INDEX_OK_90, L_INDEX_OOB_91
+
+L_INDEX_OOB_91:
+    panic(32)
+
+L_INDEX_OK_90:
+    !tmp_269
+    tmp_270 = mul tmp_267, 8
+    tmp_271 = ptr_add arr, tmp_270
+    !tmp_270
+    !tmp_267
+    !tmp_268
+    tmp_272 = load tmp_271+0 as ptr
+    tmp_273 = alloc 24
+    tmp_274 = load tmp_272+0 as u64
+    store tmp_273+0, tmp_274 as u64
+    !tmp_274
+    tmp_275 = load tmp_272+8 as u64
+    store tmp_273+8, tmp_275 as u64
+    !tmp_275
+    tmp_276 = load tmp_272+16 as u64
+    store tmp_273+16, tmp_276 as u64
+    !tmp_276
+    ^tmp_272
+    !tmp_271
+    tmp_277 = load tmp_273+0 as u64
+    !tmp_273
+    tmp_278 = 11
+    tmp_279 = ne tmp_277, tmp_278
+    !tmp_277
+    !tmp_278
+    br tmp_279 -> L_THEN_92, L_ELSE_93
+
+L_THEN_92:
+    !tmp_279
+    panic(31071)
+
+L_ELSE_93:
+    !tmp_279
+    jmp L_MERGE_94
+
+L_MERGE_94:
+    tmp_282 = 1
+    tmp_283 = 2
+    tmp_284 = ult tmp_282, tmp_283
+    br tmp_284 -> L_INDEX_OK_95, L_INDEX_OOB_96
+
+L_INDEX_OOB_96:
+    panic(32)
+
+L_INDEX_OK_95:
+    !tmp_284
+    tmp_285 = mul tmp_282, 8
+    tmp_286 = ptr_add arr, tmp_285
+    !tmp_285
+    !tmp_282
+    !tmp_283
+    tmp_287 = load tmp_286+0 as ptr
+    tmp_288 = alloc 24
+    tmp_289 = load tmp_287+0 as u64
+    store tmp_288+0, tmp_289 as u64
+    !tmp_289
+    tmp_290 = load tmp_287+8 as u64
+    store tmp_288+8, tmp_290 as u64
+    !tmp_290
+    tmp_291 = load tmp_287+16 as u64
+    store tmp_288+16, tmp_291 as u64
+    !tmp_291
+    ^tmp_287
+    !tmp_286
+    tmp_292 = load tmp_288+16 as u64
+    !tmp_288
+    tmp_293 = 33
+    tmp_294 = ne tmp_292, tmp_293
+    !tmp_292
+    !tmp_293
+    br tmp_294 -> L_THEN_97, L_ELSE_98
+
+L_THEN_97:
+    !tmp_294
+    panic(31073)
+
+L_ELSE_98:
+    !tmp_294
+    jmp L_MERGE_99
+
+L_MERGE_99:
+    !arr
+    return
+
+@test "def-acl struct field from call keeps every field"():
+L_TEST_ENTRY_100:
+    tmp_297 = call @sla__acl_mk_outer()
+    v = tmp_297
+    v__agg_home = stack_alloc 8
+    store v__agg_home+0, v as ptr
+    tmp_298 = load v+0 as ptr
+    tmp_299 = load tmp_298+0 as u64
+    !tmp_298
+    tmp_300 = 4
+    tmp_301 = ne tmp_299, tmp_300
+    !tmp_299
+    !tmp_300
+    br tmp_301 -> L_THEN_101, L_ELSE_102
+
+L_THEN_101:
+    !tmp_301
+    panic(31081)
+
+L_ELSE_102:
+    !tmp_301
+    jmp L_MERGE_103
+
+L_MERGE_103:
+    tmp_304 = load v+0 as ptr
+    tmp_305 = load tmp_304+8 as u64
+    !tmp_304
+    tmp_306 = 167772160
+    tmp_307 = ne tmp_305, tmp_306
+    !tmp_305
+    !tmp_306
+    br tmp_307 -> L_THEN_104, L_ELSE_105
+
+L_THEN_104:
+    !tmp_307
+    panic(31082)
+
+L_ELSE_105:
+    !tmp_307
+    jmp L_MERGE_106
+
+L_MERGE_106:
+    tmp_310 = load v+0 as ptr
+    tmp_311 = load tmp_310+16 as u64
+    !tmp_310
+    tmp_312 = 0
+    tmp_313 = ne tmp_311, tmp_312
+    !tmp_311
+    !tmp_312
+    br tmp_313 -> L_THEN_107, L_ELSE_108
+
+L_THEN_107:
+    !tmp_313
+    panic(31083)
+
+L_ELSE_108:
+    !tmp_313
+    jmp L_MERGE_109
+
+L_MERGE_109:
+    tmp_316 = load v+8 as u32
+    tmp_317 = 8
+    tmp_318 = ne tmp_316, tmp_317
+    !tmp_316
+    !tmp_317
+    br tmp_318 -> L_THEN_110, L_ELSE_111
+
+L_THEN_110:
+    !tmp_318
+    panic(31084)
+
+L_ELSE_111:
+    !tmp_318
+    jmp L_MERGE_112
+
+L_MERGE_112:
+    tmp_321 = add v, 0
+    call @sa_mem_free(^tmp_321)
+    !v
+    return
+
+@test "def-acl option of call result keeps every field"():
+L_TEST_ENTRY_113:
+    tmp_322 = call @sla__acl_mk_opt_call()
+    o = tmp_322
+    jmp L_OPTION_MATCH_CHECK_0_116
+
+L_OPTION_MATCH_CHECK_0_116:
+    EXPAND OPTION_IS_SOME tmp_323, o
+    br tmp_323 -> L_OPTION_MATCH_CASE_0_116, L_OPTION_MATCH_CHECK_1_116
+
+L_OPTION_MATCH_CASE_0_116:
+    EXPAND OPTION_GET p, o
+    !tmp_323
+    tmp_324 = load p+0 as u64
+    tmp_325 = 11
+    tmp_326 = ne tmp_324, tmp_325
+    !tmp_324
+    !tmp_325
+    br tmp_326 -> L_THEN_117, L_ELSE_118
+
+L_THEN_117:
+    !tmp_326
+    panic(31091)
+
+L_ELSE_118:
+    !tmp_326
+    jmp L_MERGE_119
+
+L_MERGE_119:
+    tmp_329 = load p+8 as u64
+    tmp_330 = 22
+    tmp_331 = ne tmp_329, tmp_330
+    !tmp_329
+    !tmp_330
+    br tmp_331 -> L_THEN_120, L_ELSE_121
+
+L_THEN_120:
+    !tmp_331
+    panic(31092)
+
+L_ELSE_121:
+    !tmp_331
+    jmp L_MERGE_122
+
+L_MERGE_122:
+    tmp_334 = load p+16 as u64
+    tmp_335 = 33
+    tmp_336 = ne tmp_334, tmp_335
+    !tmp_334
+    !tmp_335
+    br tmp_336 -> L_THEN_123, L_ELSE_124
+
+L_THEN_123:
+    !tmp_336
+    panic(31093)
+
+L_ELSE_124:
+    !tmp_336
+    jmp L_MERGE_125
+
+L_MERGE_125:
+    tmp_339 = add p, 0
+    call @sa_mem_free(^tmp_339)
+    !p
+    jmp L_OPTION_MATCH_MERGE_114
+
+L_OPTION_MATCH_CHECK_1_116:
+    !tmp_323
+    EXPAND OPTION_IS_SOME tmp_340, o
+    br tmp_340 -> L_OPTION_MATCH_NO_MATCH_115, L_OPTION_MATCH_CASE_1_116
+
+L_OPTION_MATCH_CASE_1_116:
+    !tmp_340
+    panic(31090)
+
+L_OPTION_MATCH_NO_MATCH_115:
+    !tmp_340
+    panic(1)
+
+L_OPTION_MATCH_MERGE_114:
+    !o
+    return
+
+@test "def-result-struct-return result of pod struct identifier keeps every field"():
+L_TEST_ENTRY_126:
+    tmp_343 = call @sla__acl_mk_result_ident()
+    jmp L_OPTION_MATCH_CHECK_0_129
+
+L_OPTION_MATCH_CHECK_0_129:
+    EXPAND RESULT_IS_OK tmp_344, tmp_343
+    br tmp_344 -> L_OPTION_MATCH_CASE_0_129, L_OPTION_MATCH_CHECK_1_129
+
+L_OPTION_MATCH_CASE_0_129:
+    EXPAND RESULT_GET_OK p, tmp_343
+    !tmp_344
+    tmp_345 = load p+0 as u64
+    tmp_346 = 11
+    tmp_347 = ne tmp_345, tmp_346
+    !tmp_345
+    !tmp_346
+    br tmp_347 -> L_THEN_130, L_ELSE_131
+
+L_THEN_130:
+    !tmp_347
+    panic(31101)
+
+L_ELSE_131:
+    !tmp_347
+    jmp L_MERGE_132
+
+L_MERGE_132:
+    tmp_350 = load p+8 as u64
+    tmp_351 = 22
+    tmp_352 = ne tmp_350, tmp_351
+    !tmp_350
+    !tmp_351
+    br tmp_352 -> L_THEN_133, L_ELSE_134
+
+L_THEN_133:
+    !tmp_352
+    panic(31102)
+
+L_ELSE_134:
+    !tmp_352
+    jmp L_MERGE_135
+
+L_MERGE_135:
+    tmp_355 = load p+16 as u64
+    tmp_356 = 33
+    tmp_357 = ne tmp_355, tmp_356
+    !tmp_355
+    !tmp_356
+    br tmp_357 -> L_THEN_136, L_ELSE_137
+
+L_THEN_136:
+    !tmp_357
+    panic(31103)
+
+L_ELSE_137:
+    !tmp_357
+    jmp L_MERGE_138
+
+L_MERGE_138:
+    tmp_360 = add p, 0
+    call @sa_mem_free(^tmp_360)
+    !p
+    jmp L_OPTION_MATCH_MERGE_127
+
+L_OPTION_MATCH_CHECK_1_129:
+    !tmp_344
+    EXPAND RESULT_IS_OK tmp_361, tmp_343
+    br tmp_361 -> L_OPTION_MATCH_NO_MATCH_128, L_OPTION_MATCH_CASE_1_129
+
+L_OPTION_MATCH_CASE_1_129:
+    EXPAND RESULT_GET_ERR e, tmp_343
+    !tmp_361
+    panic(31100)
+
+L_OPTION_MATCH_NO_MATCH_128:
+    !tmp_361
+    panic(1)
+
+L_OPTION_MATCH_MERGE_127:
+    !tmp_343
+    return
+
+@test "def-result-struct-return option of pod struct identifier keeps every field"():
+L_TEST_ENTRY_139:
+    tmp_364 = call @sla__acl_mk_opt_ident()
+    jmp L_OPTION_MATCH_CHECK_0_142
+
+L_OPTION_MATCH_CHECK_0_142:
+    EXPAND OPTION_IS_SOME tmp_365, tmp_364
+    br tmp_365 -> L_OPTION_MATCH_CASE_0_142, L_OPTION_MATCH_CHECK_1_142
+
+L_OPTION_MATCH_CASE_0_142:
+    EXPAND OPTION_GET p, tmp_364
+    !tmp_365
+    tmp_366 = load p+0 as u64
+    tmp_367 = 11
+    tmp_368 = ne tmp_366, tmp_367
+    !tmp_366
+    !tmp_367
+    br tmp_368 -> L_THEN_143, L_ELSE_144
+
+L_THEN_143:
+    !tmp_368
+    panic(31111)
+
+L_ELSE_144:
+    !tmp_368
+    jmp L_MERGE_145
+
+L_MERGE_145:
+    tmp_371 = load p+8 as u64
+    tmp_372 = 22
+    tmp_373 = ne tmp_371, tmp_372
+    !tmp_371
+    !tmp_372
+    br tmp_373 -> L_THEN_146, L_ELSE_147
+
+L_THEN_146:
+    !tmp_373
+    panic(31112)
+
+L_ELSE_147:
+    !tmp_373
+    jmp L_MERGE_148
+
+L_MERGE_148:
+    tmp_376 = load p+16 as u64
+    tmp_377 = 33
+    tmp_378 = ne tmp_376, tmp_377
+    !tmp_376
+    !tmp_377
+    br tmp_378 -> L_THEN_149, L_ELSE_150
+
+L_THEN_149:
+    !tmp_378
+    panic(31113)
+
+L_ELSE_150:
+    !tmp_378
+    jmp L_MERGE_151
+
+L_MERGE_151:
+    tmp_381 = add p, 0
+    call @sa_mem_free(^tmp_381)
+    !p
+    jmp L_OPTION_MATCH_MERGE_140
+
+L_OPTION_MATCH_CHECK_1_142:
+    !tmp_365
+    EXPAND OPTION_IS_SOME tmp_382, tmp_364
+    br tmp_382 -> L_OPTION_MATCH_NO_MATCH_141, L_OPTION_MATCH_CASE_1_142
+
+L_OPTION_MATCH_CASE_1_142:
+    !tmp_382
+    panic(31110)
+
+L_OPTION_MATCH_NO_MATCH_141:
+    !tmp_382
+    panic(1)
+
+L_OPTION_MATCH_MERGE_140:
+    !tmp_364
+    return
+
+@test "def-result-struct-return err of pod struct identifier keeps every field"():
+L_TEST_ENTRY_152:
+    tmp_385 = call @sla__acl_mk_err_ident()
+    jmp L_OPTION_MATCH_CHECK_0_155
+
+L_OPTION_MATCH_CHECK_0_155:
+    EXPAND RESULT_IS_OK tmp_386, tmp_385
+    br tmp_386 -> L_OPTION_MATCH_CASE_0_155, L_OPTION_MATCH_CHECK_1_155
+
+L_OPTION_MATCH_CASE_0_155:
+    EXPAND RESULT_GET_OK v, tmp_385
+    !tmp_386
+    panic(31130)
+
+L_OPTION_MATCH_CHECK_1_155:
+    !tmp_386
+    EXPAND RESULT_IS_OK tmp_388, tmp_385
+    br tmp_388 -> L_OPTION_MATCH_NO_MATCH_154, L_OPTION_MATCH_CASE_1_155
+
+L_OPTION_MATCH_CASE_1_155:
+    EXPAND RESULT_GET_ERR p, tmp_385
+    !tmp_388
+    tmp_389 = load p+0 as u64
+    tmp_390 = 11
+    tmp_391 = ne tmp_389, tmp_390
+    !tmp_389
+    !tmp_390
+    br tmp_391 -> L_THEN_156, L_ELSE_157
+
+L_THEN_156:
+    !tmp_391
+    panic(31131)
+
+L_ELSE_157:
+    !tmp_391
+    jmp L_MERGE_158
+
+L_MERGE_158:
+    tmp_394 = load p+8 as u64
+    tmp_395 = 22
+    tmp_396 = ne tmp_394, tmp_395
+    !tmp_394
+    !tmp_395
+    br tmp_396 -> L_THEN_159, L_ELSE_160
+
+L_THEN_159:
+    !tmp_396
+    panic(31132)
+
+L_ELSE_160:
+    !tmp_396
+    jmp L_MERGE_161
+
+L_MERGE_161:
+    tmp_399 = load p+16 as u64
+    tmp_400 = 33
+    tmp_401 = ne tmp_399, tmp_400
+    !tmp_399
+    !tmp_400
+    br tmp_401 -> L_THEN_162, L_ELSE_163
+
+L_THEN_162:
+    !tmp_401
+    panic(31133)
+
+L_ELSE_163:
+    !tmp_401
+    jmp L_MERGE_164
+
+L_MERGE_164:
+    tmp_404 = add p, 0
+    call @sa_mem_free(^tmp_404)
+    !p
+    jmp L_OPTION_MATCH_MERGE_153
+
+L_OPTION_MATCH_NO_MATCH_154:
+    !tmp_388
+    panic(1)
+
+L_OPTION_MATCH_MERGE_153:
+    !tmp_385
+    return
+
+@test "def-result-struct-return local ok wrap of pod struct identifier keeps every field"():
+L_TEST_ENTRY_165:
+    p = alloc 24
+    tmp_406 = 11
+    store p+0, tmp_406 as u64
+    !tmp_406
+    tmp_407 = 22
+    store p+8, tmp_407 as u64
+    !tmp_407
+    tmp_408 = 33
+    store p+16, tmp_408 as u64
+    !tmp_408
+    p__agg_home = stack_alloc 8
+    store p__agg_home+0, p as ptr
+    EXPAND RESULT_NEW_OK tmp_409, p
+    ^p
+    r = tmp_409
+    jmp L_OPTION_MATCH_CHECK_0_168
+
+L_OPTION_MATCH_CHECK_0_168:
+    EXPAND RESULT_IS_OK tmp_410, r
+    br tmp_410 -> L_OPTION_MATCH_CASE_0_168, L_OPTION_MATCH_CHECK_1_168
+
+L_OPTION_MATCH_CASE_0_168:
+    EXPAND RESULT_GET_OK q, r
+    !tmp_410
+    tmp_411 = load q+0 as u64
+    tmp_412 = 11
+    tmp_413 = ne tmp_411, tmp_412
+    !tmp_411
+    !tmp_412
+    br tmp_413 -> L_THEN_169, L_ELSE_170
+
+L_THEN_169:
+    !tmp_413
+    panic(31121)
+
+L_ELSE_170:
+    !tmp_413
+    jmp L_MERGE_171
+
+L_MERGE_171:
+    tmp_416 = load q+8 as u64
+    tmp_417 = 22
+    tmp_418 = ne tmp_416, tmp_417
+    !tmp_416
+    !tmp_417
+    br tmp_418 -> L_THEN_172, L_ELSE_173
+
+L_THEN_172:
+    !tmp_418
+    panic(31122)
+
+L_ELSE_173:
+    !tmp_418
+    jmp L_MERGE_174
+
+L_MERGE_174:
+    tmp_421 = load q+16 as u64
+    tmp_422 = 33
+    tmp_423 = ne tmp_421, tmp_422
+    !tmp_421
+    !tmp_422
+    br tmp_423 -> L_THEN_175, L_ELSE_176
+
+L_THEN_175:
+    !tmp_423
+    panic(31123)
+
+L_ELSE_176:
+    !tmp_423
+    jmp L_MERGE_177
+
+L_MERGE_177:
+    tmp_426 = add q, 0
+    call @sa_mem_free(^tmp_426)
+    !q
+    jmp L_OPTION_MATCH_MERGE_166
+
+L_OPTION_MATCH_CHECK_1_168:
+    !tmp_410
+    EXPAND RESULT_IS_OK tmp_427, r
+    br tmp_427 -> L_OPTION_MATCH_NO_MATCH_167, L_OPTION_MATCH_CASE_1_168
+
+L_OPTION_MATCH_CASE_1_168:
+    EXPAND RESULT_GET_ERR e, r
+    !tmp_427
+    panic(31120)
+
+L_OPTION_MATCH_NO_MATCH_167:
+    !tmp_427
+    panic(1)
+
+L_OPTION_MATCH_MERGE_166:
+    !r
+    return
+

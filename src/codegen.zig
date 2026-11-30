@@ -2280,10 +2280,28 @@ pub const Codegen = struct {
                 return;
             }
             if (lowering_rules.isHeapHandleType(value_ty)) {
-                if (arg.* != .identifier) {
+                const ident_payload = arg.* == .identifier or
+                    (arg.* == .move_expr and arg.move_expr.expr.* == .identifier);
+                if (!ident_payload) {
                     try self.markConsumedBinding(value_reg);
                     // STD-HYGIENE F5: same inline forget for Copy
                     // aggregate payload temps (e.g. Some(Struct { .. })).
+                    try self.emitForgetMovedValue(value_reg);
+                } else {
+                    // DEF-RESULT-STRUCT-RETURN: a Copy aggregate payload
+                    // passed as a bare identifier (e.g. `return Ok(best)`
+                    // with best: IpAddr) stores the source CELL HANDLE
+                    // into the enum (RESULT_NEW_OK keeps one u64 word) --
+                    // it is a transfer exactly like the temp case, not a
+                    // copy. The old carve-out left the binding live, so
+                    // the function-exit cleanup freed the cell the enum
+                    // still pointed at (corrupted payload reads; double
+                    // free when the enum payload was freed too -- ni25
+                    // minim 9 A/B, minim 11). Mark the binding moved (as
+                    // the non-Copy branch does) and retire its register
+                    // inline, matching the checker's consuming model for
+                    // constructor payloads (TEXT-RESIDUAL-109 S3).
+                    try self.markConstructorMovedBinding(arg, value_reg);
                     try self.emitForgetMovedValue(value_reg);
                 }
                 return;

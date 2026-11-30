@@ -163,3 +163,71 @@ fn acl_mk_inner() -> AclInner {
 fn acl_mk_opt_call() -> Option<AclPod3> {
     return Some(acl_mk_pod3());
 }
+
+// DEF-RESULT-STRUCT-RETURN regression: the DEF-ACL corpus only ever
+// wrapped struct LITERALS (temps) in Ok()/Some(). A Copy aggregate passed
+// as a bare IDENTIFIER stored the source cell handle into the enum
+// without transferring ownership, so the exit cleanup freed the cell the
+// enum still pointed at (ni25 minim 9 A/B: corrupted fields; minim 11:
+// double free, signal 6). These tests cover the identifier shape for
+// Ok / Some / Err and the local-wrap (no return) shape.
+fn acl_mk_result_ident() -> Result<AclPod3, u32> {
+    let p: AclPod3 = AclPod3 { a: 11, b: 22, c: 33 };
+    return Ok(p);
+}
+
+fn acl_mk_opt_ident() -> Option<AclPod3> {
+    let p: AclPod3 = AclPod3 { a: 11, b: 22, c: 33 };
+    return Some(p);
+}
+
+fn acl_mk_err_ident() -> Result<u32, AclPod3> {
+    let p: AclPod3 = AclPod3 { a: 11, b: 22, c: 33 };
+    return Err(p);
+}
+
+@test "def-result-struct-return result of pod struct identifier keeps every field"() {
+    match acl_mk_result_ident() {
+        Ok(p) => {
+            if p.a != 11 { panic(31101); };
+            if p.b != 22 { panic(31102); };
+            if p.c != 33 { panic(31103); };
+        },
+        Err(e) => { panic(31100); },
+    };
+}
+
+@test "def-result-struct-return option of pod struct identifier keeps every field"() {
+    match acl_mk_opt_ident() {
+        Some(p) => {
+            if p.a != 11 { panic(31111); };
+            if p.b != 22 { panic(31112); };
+            if p.c != 33 { panic(31113); };
+        },
+        None => { panic(31110); },
+    };
+}
+
+@test "def-result-struct-return err of pod struct identifier keeps every field"() {
+    match acl_mk_err_ident() {
+        Ok(v) => { panic(31130); },
+        Err(p) => {
+            if p.a != 11 { panic(31131); };
+            if p.b != 22 { panic(31132); };
+            if p.c != 33 { panic(31133); };
+        },
+    };
+}
+
+@test "def-result-struct-return local ok wrap of pod struct identifier keeps every field"() {
+    let p: AclPod3 = AclPod3 { a: 11, b: 22, c: 33 };
+    let r: Result<AclPod3, u32> = Ok(p);
+    match r {
+        Ok(q) => {
+            if q.a != 11 { panic(31121); };
+            if q.b != 22 { panic(31122); };
+            if q.c != 33 { panic(31123); };
+        },
+        Err(e) => { panic(31120); },
+    };
+}

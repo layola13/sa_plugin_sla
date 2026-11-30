@@ -560,6 +560,10 @@ pub fn runSlaCommandImpl(
             .parse_test_bodies = false,
         });
         const prog = p.parseProgram() catch |err| {
+            if (p.prescan_import_failure) |failed_import| {
+                try stderr.print("Import Error: failed to resolve @import modules: FileNotFound: {s}\n", .{failed_import});
+                return 1;
+            }
             try p.printDiagnostic(stderr, file, err);
             return 1;
         };

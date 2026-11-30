@@ -1,0 +1,16 @@
+// Positive control for the BigInt literal regression: a struct
+// literal of a type defined in an imported sla_std module, in an
+// unannotated let position. With the std tree reachable this must
+// check clean (rc=0); the unreachable case lives in
+// tests/neg_import_unreachable_std_literal.sla.
+@import "sla_std/bigint.sla"
+
+@derive(copy)
+struct PsaVal { tag: i64, ipay: i64, fpay: f64 }
+
+fn __psa_big_unbox(v: PsaVal) -> BigInt {
+    let b = unsafe { Box::from_raw(v.ipay as *BigInt) };
+    let out = BigInt { sign: (*b).sign, mag: clone_mag(&(*b).mag) };
+    let rp: i64 = Box::into_raw(b) as i64;
+    return out;
+}

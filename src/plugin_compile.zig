@@ -102,6 +102,10 @@ pub fn testFilterSelectsNoTests(
         .parse_test_bodies = true,
     });
     const prog = p.parseProgram() catch |err| {
+        if (p.prescan_import_failure) |failed_import| {
+            try stderr.print("Import Error: failed to resolve @import modules: FileNotFound: {s}\n", .{failed_import});
+            return null;
+        }
         try p.printDiagnostic(stderr, file, err);
         return null;
     };
@@ -689,6 +693,10 @@ fn runSlaFrontend(
         .parse_test_bodies = parse_test_bodies,
     });
     const prog = p.parseProgram() catch |err| {
+        if (p.prescan_import_failure) |failed_import| {
+            try stderr.print("Import Error: failed to resolve @import modules: FileNotFound: {s}\n", .{failed_import});
+            return null;
+        }
         try p.printDiagnostic(stderr, file, err);
         return null;
     };

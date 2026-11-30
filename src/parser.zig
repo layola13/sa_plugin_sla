@@ -62,6 +62,14 @@ pub const Parser = struct {
     /// parent, so diamond imports and cycles are scanned once per root Parser.
     import_type_scan_cache: ImportTypeScanCache,
     import_type_scan_cache_hits: usize,
+    /// First `.sla` import the type prescan could not resolve or
+    /// read (raw path as written in the source), if any. While one
+    /// is outstanding the seeded name surface is incomplete, so a
+    /// parse failure may be a provoked SyntaxError (an imported
+    /// struct literal read as a bare identifier, dying at `{`)
+    /// rather than the real diagnosis; frontends report this
+    /// failure instead of the parse diagnostic.
+    prescan_import_failure: ?[]const u8 = null,
     options: Options,
     /// J-1: declaration kinds registered for this file by
     /// `@sublanguage <kind>;` declarations seen so far. A bare
@@ -134,6 +142,12 @@ pub const Parser = struct {
     pub fn seedKnownTypeNames(self: *Parser, type_names: []const []const u8, enum_names: []const []const u8) !void {
         try self.known_types.appendSlice(type_names);
         try self.known_enums.appendSlice(enum_names);
+    }
+
+    fn recordPrescanImportFailure(self: *Parser, import_path: []const u8) void {
+        if (self.prescan_import_failure == null) {
+            self.prescan_import_failure = import_path;
+        }
     }
 
     pub fn functionBodySpanFor(self: *const Parser, node: *ast.Node) ?[]const u8 {
@@ -1509,7 +1523,10 @@ pub const Parser = struct {
 
             const dir_path = std.fs.path.dirname(pattern_path) orelse ".";
             const pattern_name = std.fs.path.basename(pattern_path);
-            var dir = sio.cwd().openDir(dir_path, .{ .iterate = true }) catch return;
+            var dir = sio.cwd().openDir(dir_path, .{ .iterate = true }) catch {
+                self.recordPrescanImportFailure(import_path);
+                return;
+            };
             defer dir.close();
 
             var matches = std.array_list.Managed([]const u8).init(self.allocator);
@@ -1522,8 +1539,12 @@ pub const Parser = struct {
                 try matches.append(child_path);
             }
             std.mem.sort([]const u8, matches.items, {}, stringSliceLessThan);
+            if (matches.items.len == 0) {
+                self.recordPrescanImportFailure(import_path);
+                return;
+            }
             for (matches.items) |child_path| {
-                try self.prescanResolvedSlaImportTypes(child_path);
+                try self.prescanResolvedSlaImportTypes(child_path, child_path);
             }
             return;
         }
@@ -1535,10 +1556,10 @@ pub const Parser = struct {
         else
             try std.fs.path.join(self.allocator, &.{ self.base_dir, import_path });
 
-        try self.prescanResolvedSlaImportTypes(resolved_path);
+        try self.prescanResolvedSlaImportTypes(resolved_path, import_path);
     }
 
-    fn prescanResolvedSlaImportTypes(self: *Parser, resolved_path: []const u8) !void {
+    fn prescanResolvedSlaImportTypes(self: *Parser, resolved_path: []const u8, report_path: []const u8) !void {
         const canonical_path = blk: {
             const real = sio.cwd().realpathAlloc(self.allocator, resolved_path) catch break :blk resolved_path;
             const normed = host_paths.normalizePathSlashes(self.allocator, real) catch {
@@ -1562,7 +1583,10 @@ pub const Parser = struct {
             .complete = false,
         });
 
-        const source = sio.cwd().readFileAlloc(self.allocator, canonical_path, 16 * 1024 * 1024) catch return;
+        const source = sio.cwd().readFileAlloc(self.allocator, canonical_path, 16 * 1024 * 1024) catch {
+            self.recordPrescanImportFailure(report_path);
+            return;
+        };
         const expanded_source = source_expand.expand(self.allocator, source) catch return;
 
         const import_dir = std.fs.path.dirname(canonical_path) orelse ".";
@@ -1578,10 +1602,12 @@ pub const Parser = struct {
         const prog = sub.parseProgram() catch {
             self.import_type_scan_cache = sub.import_type_scan_cache;
             self.import_type_scan_cache_hits = sub.import_type_scan_cache_hits;
+            if (sub.prescan_import_failure) |failed| self.recordPrescanImportFailure(failed);
             return;
         };
         self.import_type_scan_cache = sub.import_type_scan_cache;
         self.import_type_scan_cache_hits = sub.import_type_scan_cache_hits;
+        if (sub.prescan_import_failure) |failed| self.recordPrescanImportFailure(failed);
         if (prog.* != .program) return;
 
         const surface = ImportTypeSurface{

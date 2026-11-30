@@ -137,6 +137,15 @@ judge UnsignedZeroComparison-gt-flipped "UnsignedZeroComparison" \
     "$SA" sla check tests/test_error_unsigned_gt_zero_flipped.sla
 judge_ok unsigned-zero-legal "$SA" sla check tests/test_diag_unsigned_zero_legal.sla
 
+# BigInt literal (import prescan): an unreachable sla_std import
+# whose type is used as a struct literal must report the import
+# failure (FileNotFound naming the path), not a SyntaxError at the
+# literal's `{`; with the std tree reachable the same literal
+# shape must check clean.
+judge ImportUnreachableStdLiteral "FileNotFound: sla_std/definitely_missing_zzz.sla" \
+    "$SA" sla check tests/neg_import_unreachable_std_literal.sla
+judge_ok import-bigint-literal "$SA" sla check tests/test_diag_import_bigint_literal.sla
+
 # Positive control: the judging frontends must accept a legal program.
 judge_ok control-check "$SA" sla check tests/test_diag_control_ok.sla
 

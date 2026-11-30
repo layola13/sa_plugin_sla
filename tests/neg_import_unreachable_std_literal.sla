@@ -1,0 +1,9 @@
+// neg: @import of a missing sla_std file whose type is used as a
+// struct literal. The import prescan failure must surface as
+// FileNotFound naming the import path, not as a SyntaxError at the
+// literal's `{` (the prescan used to skip the failed import
+// silently, so the type name was never seeded and the literal
+// misparsed). Regression anchor for the BigInt literal case.
+// expect: FileNotFound
+@import "sla_std/definitely_missing_zzz.sla";
+fn main() -> i32 { let m = MissingZzz { x: 1 }; return 0; }

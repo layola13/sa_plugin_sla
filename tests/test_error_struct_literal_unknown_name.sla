@@ -1,0 +1,12 @@
+// expect: NotAStruct
+// B_expr_only negative control: an expression-position struct literal
+// whose name is declared nowhere must be judged by the checker as
+// NotAStruct naming the unknown struct, not as a parse-time
+// "found '{', expected semicolon" SyntaxError (the pre-fix behaviour,
+// where the parser only accepted `Name { ... }` for registry-known
+// type names). Judged by `sla check` via tools/run_diag_checks.sh,
+// not by the test runner.
+fn f() -> i64 {
+    let p = Foo { x: 1 };
+    return p.x;
+}

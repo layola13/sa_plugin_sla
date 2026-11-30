@@ -112,6 +112,10 @@ pub fn testFilterSelectsNoTests(
 
     var primary_decls = std.AutoHashMap(*const ast.Node, void).init(allocator);
     const expanded_prog = expandSlaImports(allocator, prog, file, &primary_decls, .{}) catch |err| {
+        if (p.prescan_import_failure) |failed_import| {
+            try stderr.print("Import Error: failed to resolve @import modules: FileNotFound: {s}\n", .{failed_import});
+            return null;
+        }
         try stderr.print("Import Error: failed to expand @import SLA sources: {}\n", .{err});
         return null;
     };
@@ -729,6 +733,10 @@ fn runSlaFrontend(
         .load_reachable_imported_bodies_from_registry = options.load_reachable_imported_bodies_from_registry,
         .decl_target = options.decl_target,
     }, &import_modules, &root_import_groups, &contract_imports, if (options.prune_for_test_codegen) tc else null) catch |err| {
+        if (p.prescan_import_failure) |failed_import| {
+            try stderr.print("Import Error: failed to resolve @import modules: FileNotFound: {s}\n", .{failed_import});
+            return null;
+        }
         try stderr.print("Import Error: failed to expand @import SLA sources: {}\n", .{err});
         return null;
     };

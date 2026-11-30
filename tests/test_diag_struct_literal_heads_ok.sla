@@ -1,0 +1,27 @@
+// B_expr_only positive control: bare identifiers in head positions
+// (if/while conditions, for-range endpoints, switch scrutinee) must
+// keep parsing as plain identifiers followed by their blocks, while a
+// struct literal in let position in the same function still parses.
+// Judged by `sla check` (judge_ok) via tools/run_diag_checks.sh.
+struct Point { x: i64, y: i64 }
+
+fn f(n: i64) -> i64 {
+    let p = Point { x: 1, y: 2 };
+    let flag = n > 0;
+    let total = p.x + p.y;
+    if flag {
+        total = total + 1;
+    };
+    while n > 100 {
+        total = total + 1;
+        break;
+    }
+    for i in 0..n {
+        total = total + i;
+    }
+    switch n {
+        0 => { total = total + 10; },
+        default => { total = total + 20; },
+    };
+    return total;
+}

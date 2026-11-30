@@ -51,6 +51,13 @@ pub const Parser = struct {
     /// parsed consumed a trailing `!` sugar suffix. parseFuncDecl reads
     /// (and clears) it around parameter and return type parsing.
     type_bang_used: bool = false,
+    /// B_expr_only: while true, `Name { ... }` in expression position is
+    /// parsed as a struct literal only for registry-known type names.
+    /// Set at head positions (if/while conditions, if-let/while-let
+    /// values, switch/match scrutinees, for-range endpoints) where a
+    /// following block would otherwise be ambiguous; expression
+    /// positions accept any name and let the checker judge it.
+    struct_literal_registry_only: bool = false,
     known_types: std.array_list.Managed([]const u8),
     known_enums: std.array_list.Managed([]const u8),
     known_modules: std.array_list.Managed([]const u8),
@@ -2284,8 +2291,16 @@ pub const Parser = struct {
         const var_name = self.lexeme(var_tok.loc);
 
         try self.expect(.keyword_in);
-        const start = try self.parseExpr(0);
-        const end = if (self.match(.range)) try self.parseExpr(0) else null;
+        const range_parts = blk: {
+            const saved_registry_only = self.struct_literal_registry_only;
+            self.struct_literal_registry_only = true;
+            defer self.struct_literal_registry_only = saved_registry_only;
+            const range_start = try self.parseExpr(0);
+            const range_end = if (self.match(.range)) try self.parseExpr(0) else null;
+            break :blk .{ .start = range_start, .end = range_end };
+        };
+        const start = range_parts.start;
+        const end = range_parts.end;
 
         const body = try self.parseBlock();
 
@@ -2386,11 +2401,17 @@ pub const Parser = struct {
     fn parseWhileStmt(self: *Parser) ParserError!*ast.Node {
         try self.expect(.keyword_while);
         var let_pattern: ?ast.EnumPattern = null;
-        const cond = if (self.match(.keyword_let)) blk: {
-            let_pattern = try self.parseLetPattern();
-            try self.expect(.equal);
+        const cond = blk: {
+            const saved_registry_only = self.struct_literal_registry_only;
+            self.struct_literal_registry_only = true;
+            defer self.struct_literal_registry_only = saved_registry_only;
+            if (self.match(.keyword_let)) {
+                let_pattern = try self.parseLetPattern();
+                try self.expect(.equal);
+                break :blk try self.parseExpr(0);
+            }
             break :blk try self.parseExpr(0);
-        } else try self.parseExpr(0);
+        };
         const body = try self.parseBlock();
 
         const node = try self.allocator.create(ast.Node);
@@ -2950,7 +2971,12 @@ pub const Parser = struct {
 
     fn parseMatchExpr(self: *Parser) ParserError!*ast.Node {
         try self.expect(.keyword_match);
-        const val = try self.parseExpr(0);
+        const val = blk: {
+            const saved_registry_only = self.struct_literal_registry_only;
+            self.struct_literal_registry_only = true;
+            defer self.struct_literal_registry_only = saved_registry_only;
+            break :blk try self.parseExpr(0);
+        };
         try self.expect(.l_brace);
 
         var cases = std.array_list.Managed(ast.MatchCase).init(self.allocator);
@@ -3400,7 +3426,7 @@ pub const Parser = struct {
                     }
                     return try self.parseEnumLiteralAfterName(str);
                 }
-                if (self.peek() == .l_brace and self.isKnownTypeName(str)) {
+                if (self.peek() == .l_brace and (self.isKnownTypeName(str) or (!self.struct_literal_registry_only and !std.mem.eql(u8, str, "Self")))) {
                     const lit_ty = if (std.mem.eql(u8, str, "Self"))
                         self.current_impl_target orelse return ParserError.UnexpectedTypeToken
                     else
@@ -3901,11 +3927,17 @@ pub const Parser = struct {
     fn parseIfExpr(self: *Parser) ParserError!*ast.Node {
         try self.expect(.keyword_if);
         var let_chain: ?[]const ast.IfLetCond = null;
-        const cond = if (self.peek() == .keyword_let) blk: {
-            const parsed_chain = try self.parseIfLetChain();
-            let_chain = parsed_chain;
-            break :blk parsed_chain[0].value;
-        } else try self.parseExpr(0);
+        const cond = blk: {
+            const saved_registry_only = self.struct_literal_registry_only;
+            self.struct_literal_registry_only = true;
+            defer self.struct_literal_registry_only = saved_registry_only;
+            if (self.peek() == .keyword_let) {
+                const parsed_chain = try self.parseIfLetChain();
+                let_chain = parsed_chain;
+                break :blk parsed_chain[0].value;
+            }
+            break :blk try self.parseExpr(0);
+        };
         const then_block = try self.parseBlock();
         var else_block: ?[]const *ast.Node = null;
         if (self.match(.keyword_else)) {
@@ -3940,7 +3972,12 @@ pub const Parser = struct {
 
     fn parseSwitchExpr(self: *Parser) ParserError!*ast.Node {
         try self.expect(.keyword_switch);
-        const val = try self.parseExpr(0);
+        const val = blk: {
+            const saved_registry_only = self.struct_literal_registry_only;
+            self.struct_literal_registry_only = true;
+            defer self.struct_literal_registry_only = saved_registry_only;
+            break :blk try self.parseExpr(0);
+        };
         try self.expect(.l_brace);
 
         var cases = std.array_list.Managed(ast.Case).init(self.allocator);

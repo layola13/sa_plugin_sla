@@ -9303,7 +9303,16 @@ pub const TypeChecker = struct {
             .struct_literal => |lit| {
                 if (lit.ty.* != .user_defined) return TypeError.NotAStruct;
                 const ud = lit.ty.user_defined;
-                const decl = self.structDeclForType(lit.ty) orelse return TypeError.NotAStruct;
+                const decl = self.structDeclForType(lit.ty) orelse {
+                    // B_expr_only: the parser now accepts `Name { ... }`
+                    // for any name in expression position, so an entirely
+                    // unknown name must be named here instead of failing
+                    // silently; a declared non-struct keeps the old path.
+                    if (!self.structs.contains(ud.name) and !self.type_aliases.contains(ud.name) and !self.enums.contains(ud.name)) {
+                        self.setError("NotAStruct: unknown struct `{s}`", .{ud.name});
+                    }
+                    return TypeError.NotAStruct;
+                };
                 if (decl.is_opaque) {
                     self.setError("cannot construct opaque type {s}", .{ud.name});
                     return TypeError.NotAStruct;

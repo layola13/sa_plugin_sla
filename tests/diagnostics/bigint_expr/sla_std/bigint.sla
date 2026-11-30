@@ -1,0 +1,15 @@
+// Minimal BigInt stub for the B_expr_only pinned-state judge: only the
+// struct shape and the clone_mag signature the repro file uses. The
+// pinned state resolves @import "sla_std/bigint.sla" to this stub via
+// the fixture directory ancestor; the body is a trivially correct stub.
+struct BigInt { sign: i64, mag: Vec<i64> }
+
+fn clone_mag(m: &Vec<i64>) -> Vec<i64> {
+    let out: Vec<i64> = Vec::new();
+    let i = 0;
+    while i < len(m) {
+        out.push(m[i]);
+        i = i + 1;
+    }
+    return out;
+}

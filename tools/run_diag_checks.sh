@@ -145,6 +145,24 @@ judge_ok unsigned-zero-legal "$SA" sla check tests/test_diag_unsigned_zero_legal
 judge ImportUnreachableStdLiteral "FileNotFound: sla_std/definitely_missing_zzz.sla" \
     "$SA" sla check tests/neg_import_unreachable_std_literal.sla
 judge_ok import-bigint-literal "$SA" sla check tests/test_diag_import_bigint_literal.sla
+# B_expr_only: expression-position `Name { ... }` is accepted for any
+# name and judged by the checker; head positions keep registry
+# disambiguation. An entirely unknown struct name must surface as
+# NotAStruct naming the struct, never as a parse SyntaxError.
+judge StructLiteralUnknownName "unknown struct" \
+    "$SA" sla check tests/test_error_struct_literal_unknown_name.sla
+judge_ok struct-literal-heads "$SA" sla check tests/test_diag_struct_literal_heads_ok.sla
+
+# BigInt two-state (RESULT-BIGINT-LIT repro): with the stub sla_std
+# reachable from the fixture directory the literal must check clean;
+# with no sla_std reachable anywhere the failure must be the import
+# error itself (FileNotFound), never the old parse-time
+# "found {, expected semicolon" misreport.
+judge_ok bigint-literal-pinned "$SA" sla check tests/diagnostics/bigint_expr/repro.sla
+# (Run in a mktemp dir outside the repo: any in-repo cwd has the
+# repo's own sla_std/ as an ancestor, which would pin the import.)
+judge BigIntLiteralUnpinnedImport "FileNotFound" \
+    bash -c 'd=$(mktemp -d) && cp tests/diagnostics/bigint_expr_unpinned/repro.sla "$d/" && cd "$d" && env -u SLA_STD_DIR -u SA_STD_DIR "$1" sla check repro.sla' _ "$SA"
 
 # Positive control: the judging frontends must accept a legal program.
 judge_ok control-check "$SA" sla check tests/test_diag_control_ok.sla

@@ -4775,6 +4775,11 @@ pub const Codegen = struct {
     /// slots (phase 1) take the element's own type, everything else
     /// stores the full word.
     fn vecPushStoreType(self: *Codegen, elem_ty: *const ast.Type) []const u8 {
+        // G2: an f64 element must store as f64 (bit pattern); storing
+        // as u64 numerically converts (1.5 -> 1) while the load reads
+        // the bits back as f64. Only f64 is affected among 8-byte
+        // types (i64/u64/ptr stored as u64 are bit-identical).
+        if (elem_ty.* == .primitive and (elem_ty.primitive == .f64 or elem_ty.primitive == .float)) return "f64";
         return if (self.vecElementSlotSize(elem_ty) < 8) typeString(elem_ty) else "u64";
     }
 
@@ -4829,7 +4834,20 @@ pub const Codegen = struct {
         self.outPrint("    !{s}\n", .{room_reg}) catch return CodegenError.CodegenError;
         self.outPrint("    !{s}\n", .{len_reg}) catch return CodegenError.CodegenError;
         self.outPrint("    !{s}\n", .{cap_reg}) catch return CodegenError.CodegenError;
-        self.outPrint("    EXPAND VEC_PUSH {s}, {s}, {}\n", .{ vec_reg, value_reg, slot_size }) catch return CodegenError.CodegenError;
+        // G2: the growth path funnels through sa_vec_push, whose value
+        // parameter is u64 -- a numeric conversion for f64. Bitcast an
+        // f64 value to its i64 bit pattern first so the store is
+        // bit-exact (idiom from emitFloatSignFlip).
+        var push_val_reg = value_reg;
+        var bits_reg: ?[]const u8 = null;
+        if (std.mem.eql(u8, store_ty, "f64")) {
+            const bits = try self.newTmp();
+            self.outPrint("    {s} = bitcast {s} as i64\n", .{ bits, value_reg }) catch return CodegenError.CodegenError;
+            push_val_reg = bits;
+            bits_reg = bits;
+        }
+        self.outPrint("    EXPAND VEC_PUSH {s}, {s}, {}\n", .{ vec_reg, push_val_reg, slot_size }) catch return CodegenError.CodegenError;
+        if (bits_reg) |bits| try self.emitRelease(bits);
         self.outPrint("{s}:\n", .{done_label}) catch return CodegenError.CodegenError;
     }
 
@@ -19931,7 +19949,10 @@ pub const Codegen = struct {
             if (self.vecElementSlotSize(elem_ty) < 8) {
                 self.outPrint("    store {s}+0, {s} as {s}\n", .{ ptr_reg, store_reg, typeString(elem_ty) }) catch return CodegenError.CodegenError;
             } else {
-                self.outPrint("    store {s}+0, {s} as u64\n", .{ ptr_reg, store_reg }) catch return CodegenError.CodegenError;
+                // G2: an f64 element stores as f64 (bit pattern); other
+                // 8-byte types keep the historical word store. Reuse the
+                // corrected vecPushStoreType so push and index-assign agree.
+                self.outPrint("    store {s}+0, {s} as {s}\n", .{ ptr_reg, store_reg, self.vecPushStoreType(elem_ty) }) catch return CodegenError.CodegenError;
             }
             try self.emitRelease(ptr_reg);
             try self.emitRelease(offset_reg);

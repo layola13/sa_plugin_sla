@@ -17774,6 +17774,18 @@ pub const Codegen = struct {
                     const base_reg = try self.genExpr(field.expr, hoisted_allocs);
                     const target_ty = self.resolvedTypeForExpr(assign.target) orelse return CodegenError.CodegenError;
                     const val_reg = try self.genExpr(assign.value, hoisted_allocs);
+                    // DAG-NI: a field-to-field whole-array assignment
+                    // (`q.bytes = p.bytes`) must copy the array, not
+                    // store the source pointer. An array value is a
+                    // pointer to a heap block; storing the source pointer
+                    // aliases the buffer, and both the source and the
+                    // destination drop it (double free in tcache 2).
+                    // Clone into a fresh block and store the clone.
+                    var stored_reg = val_reg;
+                    if (target_ty.* == .array) {
+                        stored_reg = try self.genArrayCloneValue(val_reg, target_ty.array);
+                        try self.emitForgetMovedValue(val_reg);
+                    }
                     const expr_ty = self.resolvedTypeForExpr(field.expr) orelse return CodegenError.CodegenError;
                     // DEF-CHAIN: store through the loaded object
                     // pointer when the base is a raw pointer (its
@@ -17786,17 +17798,17 @@ pub const Codegen = struct {
                         const index = std.fmt.parseInt(usize, field.field_name, 10) catch return CodegenError.CodegenError;
                         const layout = tupleFieldLayout(curr_ty.tuple, index) orelse return CodegenError.CodegenError;
                         try self.emitOverwrittenPlaceDropText(stmt, assign.target, store_base, layout.offset, target_ty);
-                        self.outPrint("    store {s}+{}, {s} as {s}\n", .{ store_base, layout.offset, val_reg, typeString(target_ty) }) catch return CodegenError.CodegenError;
+                        self.outPrint("    store {s}+{}, {s} as {s}\n", .{ store_base, layout.offset, stored_reg, typeString(target_ty) }) catch return CodegenError.CodegenError;
                     } else {
                         if (curr_ty.* != .user_defined) return CodegenError.CodegenError;
                         const struct_decl = self.tc.structs.get(curr_ty.user_defined.name) orelse return CodegenError.CodegenError;
                         const layout = fieldLayout(struct_decl, field.field_name) orelse return CodegenError.CodegenError;
                         try self.emitOverwrittenPlaceDropText(stmt, assign.target, store_base, layout.offset, target_ty);
-                        self.outPrint("    store {s}+{}, {s} as {s}\n", .{ store_base, layout.offset, val_reg, typeString(target_ty) }) catch return CodegenError.CodegenError;
+                        self.outPrint("    store {s}+{}, {s} as {s}\n", .{ store_base, layout.offset, stored_reg, typeString(target_ty) }) catch return CodegenError.CodegenError;
                     }
                     if (self.fieldBaseResultNeedsRelease(field.expr, base_reg)) try self.emitRelease(base_reg);
                     if (through) |obj| try self.emitRelease(obj);
-                    try self.finishStoredValueAfterSlotStore(assign.value, target_ty, val_reg);
+                    try self.finishStoredValueAfterSlotStore(assign.value, target_ty, stored_reg);
                 } else if (assign.target.* == .identifier) {
                     const target_ty = self.resolvedTypeForExpr(assign.target) orelse return CodegenError.CodegenError;
                     if (assign.value.* == .identifier and self.typeIsCopyStruct(target_ty)) {

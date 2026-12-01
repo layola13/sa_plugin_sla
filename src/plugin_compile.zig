@@ -82,7 +82,7 @@ pub fn testFilterSelectsNoTests(
     const pattern = filter orelse return null;
     if (pattern.len == 0) return null;
 
-    const raw_content = sio.cwd().readFileAlloc(allocator, file, 10 * 1024 * 1024) catch |err| {
+    const raw_content = sio.cwd().readFileAlloc(allocator, file, 16 * 1024 * 1024) catch |err| {
         try stderr.print("Error: failed to read file {s}: {}\n", .{ file, err });
         return null;
     };
@@ -662,7 +662,7 @@ fn runSlaFrontend(
     closure_out: ?*std.array_list.Managed([]const u8),
 ) !?*ast.Node {
     var stage_start = sio.nanoTimestamp();
-    const raw_content = sio.cwd().readFileAlloc(allocator, file, 10 * 1024 * 1024) catch |err| {
+    const raw_content = sio.cwd().readFileAlloc(allocator, file, 16 * 1024 * 1024) catch |err| {
         try stderr.print("Error: failed to read file {s}: {}\n", .{ file, err });
         return null;
     };

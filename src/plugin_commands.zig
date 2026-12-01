@@ -531,7 +531,7 @@ pub fn runSlaCommandImpl(
         const profile = plugin_compile_options.slaProfileEnabled(allocator);
         var stage_start = sio.nanoTimestamp();
 
-        const raw_content = sio.cwd().readFileAlloc(allocator, file, 10 * 1024 * 1024) catch |err| {
+        const raw_content = sio.cwd().readFileAlloc(allocator, file, 16 * 1024 * 1024) catch |err| {
             try stderr.print("Error: failed to read file {s}: {}\n", .{ file, err });
             return 1;
         };

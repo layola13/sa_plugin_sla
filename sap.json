@@ -72,6 +72,7 @@
   "dependencies": {},
   "kind": "language",
   "language_extensions": [
-    ".sla"
+    ".sla",
+    ".gsa"
   ]
 }

@@ -10713,6 +10713,13 @@ pub const Codegen = struct {
             self.outPrint("@import \"sa_std/core/refcell.sa\"\n", .{}) catch return CodegenError.CodegenError;
         }
         if (programNeedsBoxMacros(program)) {
+            // E1007: the Box layout constants (Box_SIZE, Box_value) live in
+            // sa_std/core/memory/box.sal, and the emitted code references
+            // Box_value (genDynBoxCoercionExpr, smart-pointer drop). The
+            // box.sa import alone does not bring them in (memory/box.sa
+            // only imports raw.sa), so emit the .sal first, then the .sa —
+            // the same sal-before-sa order as sa_core.sa:23 / rust_core.sa:8.
+            self.outPrint("@import \"sa_std/core/memory/box.sal\"\n", .{}) catch return CodegenError.CodegenError;
             self.outPrint("@import \"sa_std/core/box.sa\"\n", .{}) catch return CodegenError.CodegenError;
         }
         if (self.programNeedsVecMacros(program)) {

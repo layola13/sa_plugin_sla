@@ -1,0 +1,98 @@
+// Str -- source-level string surface for gosla-emitted code (task 170, Str batch).
+//
+// Authority: Muse ruling 26676 (both layers mine: SLA-layer Str surface first,
+// then the gosla emitter, .gsa declaration fix in the same batch) + Muse direct
+// order 26870 (start now, land an INTERIM / first product, report after).
+//
+// Scope of THIS file (22/23/p5 half): byte read, concat, len, print. The p6
+// half (slicing, string ==, []string + append, rune-literal compare) comes
+// later and is deliberately NOT in this file.
+//
+// Design (proven by first-hand probes on box 25027, 2026-12-01, reported in
+// the DONE report; probe sources wave2/str-prep/b*.sla, c*.sla, str_canary.sla):
+//   - SLA string literals are a primitive type; there is NO `Str` type name
+//     at source level. A Go string becomes this struct: ptr + len as u64s.
+//   - A Str is constructed AT THE LITERAL SITE as a struct literal:
+//         Str { ptr: STR_PTR("hello") as u64, len: STR_LEN("hello") }
+//     (proven by b2b/c1: byte_at returns 104). There is deliberately NO
+//     str_from(s: String) helper: STR_PTR/STR_LEN on a String FUNCTION
+//     PARAMETER yield the slice-slot address, not the data pointer (b2
+//     returned 203 instead of 104; same class as the e3ae57cc str_eq fix
+//     for struct fields). Macros on literals and on locals are fine (c1).
+//   - str_byte_at goes through sa_string_code_point_at; print through
+//     sa_print_bytes. All library level, NO checker change.
+//   - str_concat goes through sa_string_concat, which returns an OWNED
+//     BUFFER HANDLE (u64), not a data pointer (runtime/src/sa_std/string.zig:
+//     openOwnedBuffer). The handle MUST be resolved with
+//     sa_fmt_buffer_data / sa_fmt_buffer_len (fmt.sai) -- the STR_CONCAT
+//     macro in sa_std/string/string/string.sa does exactly this. Storing
+//     the raw handle as the ptr segfaults on first read (c3: rc=139).
+//   - STR_PTR/STR_LEN are macros in sa_std/string/string/string.sa (import
+//     "sa_std/string.sa" to get them). u64 <-> ptr casts both pass.
+//   - This file is HAND-WRITTEN. sla_std/wrap/string.sla is GENERATED
+//     (sai-wrap-pilot/gen_wrap.py) -- never hand-edit that file.
+//   - `sa check` alone is NOT a sufficient gate for this surface:
+//     build-exe type-checks strictly where check does not (struct-literal
+//     field raw_ptr -> u64 needs an explicit `as u64` cast; check passed
+//     without it, build-exe failed). The canary runs BOTH check and
+//     build-exe + executes the binary.
+//
+// Known deviations (documented, not hidden):
+//   - str_byte_at returns a Unicode CODE POINT (sa_string_code_point_at),
+//     not a raw byte. For ASCII text code point == byte, which is what
+//     demos 22/23 and cross p5 use. Go s[i] on multi-byte UTF-8 returns a
+//     byte; this helper does not -- non-ASCII indexing is a follow-up.
+//   - Every str_concat allocates a fresh owned buffer; the handle is never
+//     freed (sa_fmt_buffer_free exists but the Str must outlive the call).
+//     Same leak profile as the std STR_CONCAT macro. A str_free helper is
+//     a follow-up if the emitter ever wants it.
+//   - str_byte_at takes i: u64 (the extern's type). Callers with an i64
+//     index (gosla's Go-int index) pass `i as u64`.
+//
+// Landing: sa_plugin_sla/sla_std/str.sla (imported as "sla_std/str.sla",
+// resolved via SLA_STD_DIR). NOT a wrap/ file, NOT sci sa_std.
+@import "sa_std/string.sa"
+@import "sa_std/string/string/string.sai"
+@import "sa_std/io/io.sai"
+@import "sa_std/fmt/fmt.sai"
+
+struct Str {
+    ptr: u64,
+    len: u64,
+}
+
+// Length passthrough (len(s) on the Go side maps here or to s.len directly).
+fn str_len(s: Str) -> u64 {
+    return s.len;
+}
+
+// Byte read: s[i] on the Go side. Returns the code point at byte index i
+// (== the byte for ASCII). See the deviation note in the header.
+fn str_byte_at(s: Str, i: u64) -> i32 {
+    return sa_string_code_point_at(s.ptr as ptr, s.len, i);
+}
+
+// Concatenation: a + b on the Go side. The concat extern returns an owned
+// buffer handle; resolve it to (data pointer, length) before storing.
+fn str_concat(a: Str, b: Str) -> Str {
+    let h = sa_string_concat(a.ptr as ptr, a.len, b.ptr as ptr, b.len);
+    let p = sa_fmt_buffer_data(h);
+    let l = sa_fmt_buffer_len(h);
+    return Str { ptr: p as u64, len: l };
+}
+
+// Print the bytes with no trailing newline. The .sai declares
+// sa_print_bytes(&msg: ptr, ...) but the `&` is a borrow annotation, not
+// a call-site `&`: the Zig ABI takes the pointer VALUE directly
+// (runtime/sa_std/core_export.zig). Passing `&p` prints the bytes OF THE
+// POINTER ITSELF (first canary run printed "PbC...p!"). Pass p bare.
+fn str_print(s: Str) {
+    let p = s.ptr as ptr;
+    sa_print_bytes(p, s.len);
+}
+
+// Print the bytes plus a newline: println(s) on the Go side.
+fn str_println(s: Str) {
+    str_print(s);
+    str_print(Str { ptr: STR_PTR("\n") as u64, len: STR_LEN("\n") });
+}

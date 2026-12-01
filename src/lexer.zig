@@ -177,262 +177,268 @@ pub const Lexer = struct {
     pub fn next(self: *Lexer) Token {
         // Template-literal text is significant whitespace: bypass skipping.
         if (self.in_template) return self.nextTemplate();
-        self.skipWhitespace();
+        // Loop (not recursion) over skipped comments/whitespace: a long run
+        // of `//` comments used to nest one `next()` frame per line and
+        // overflow the stack (~258K lines). Each iteration advances index.
+        while (true) {
+            self.skipWhitespace();
 
-        if (self.index >= self.buffer.len) {
-            return Token{
-                .tag = .eof,
-                .loc = .{ .start = self.index, .end = self.index },
-            };
-        }
+            if (self.index >= self.buffer.len) {
+                return Token{
+                    .tag = .eof,
+                    .loc = .{ .start = self.index, .end = self.index },
+                };
+            }
 
-        const start = self.index;
-        const c = self.buffer[self.index];
-        self.index += 1;
+            const start = self.index;
+            const c = self.buffer[self.index];
+            self.index += 1;
 
-        switch (c) {
-            '@' => return Token{ .tag = .at, .loc = .{ .start = start, .end = self.index } },
-            '?' => {
-                if (self.index < self.buffer.len and self.buffer[self.index] == '?') {
-                    // `??=` (but not `??==`, which is `??` + `==`).
-                    if (self.index + 1 < self.buffer.len and self.buffer[self.index + 1] == '=' and
-                        (self.index + 2 >= self.buffer.len or self.buffer[self.index + 2] != '='))
-                    {
-                        self.index += 2;
-                        return Token{ .tag = .question_question_equal, .loc = .{ .start = start, .end = self.index } };
-                    }
-                    self.index += 1;
-                    return Token{ .tag = .question_question, .loc = .{ .start = start, .end = self.index } };
-                }
-                // `?.` is the optional chain, but NOT when a digit follows
-                // (TS rule: `a?.5:0` stays ternary + number).
-                if (self.index < self.buffer.len and self.buffer[self.index] == '.' and
-                    (self.index + 1 >= self.buffer.len or !std.ascii.isDigit(self.buffer[self.index + 1])))
-                {
-                    self.index += 1;
-                    return Token{ .tag = .question_dot, .loc = .{ .start = start, .end = self.index } };
-                }
-                return Token{ .tag = .question_mark, .loc = .{ .start = start, .end = self.index } };
-            },
-            '+' => {
-                if (self.index < self.buffer.len and self.buffer[self.index] == '=') {
-                    self.index += 1;
-                    return Token{ .tag = .plus_equal, .loc = .{ .start = start, .end = self.index } };
-                }
-                return Token{ .tag = .plus, .loc = .{ .start = start, .end = self.index } };
-            },
-            '-' => {
-                if (self.index < self.buffer.len and self.buffer[self.index] == '>') {
-                    self.index += 1;
-                    return Token{ .tag = .arrow, .loc = .{ .start = start, .end = self.index } };
-                }
-                if (self.index < self.buffer.len and self.buffer[self.index] == '=') {
-                    self.index += 1;
-                    return Token{ .tag = .minus_equal, .loc = .{ .start = start, .end = self.index } };
-                }
-                return Token{ .tag = .minus, .loc = .{ .start = start, .end = self.index } };
-            },
-            '*' => {
-                if (self.index < self.buffer.len and self.buffer[self.index] == '=') {
-                    self.index += 1;
-                    return Token{ .tag = .asterisk_equal, .loc = .{ .start = start, .end = self.index } };
-                }
-                return Token{ .tag = .asterisk, .loc = .{ .start = start, .end = self.index } };
-            },
-            '/' => {
-                if (self.index < self.buffer.len and self.buffer[self.index] == '/') {
-                    // Line comment, skip till newline
-                    self.index += 1;
-                    while (self.index < self.buffer.len and self.buffer[self.index] != '\n') : (self.index += 1) {}
-                    return self.next();
-                }
-                if (self.index < self.buffer.len and self.buffer[self.index] == '=') {
-                    self.index += 1;
-                    return Token{ .tag = .slash_equal, .loc = .{ .start = start, .end = self.index } };
-                }
-                return Token{ .tag = .slash, .loc = .{ .start = start, .end = self.index } };
-            },
-            '%' => {
-                if (self.index < self.buffer.len and self.buffer[self.index] == '=') {
-                    self.index += 1;
-                    return Token{ .tag = .percent_equal, .loc = .{ .start = start, .end = self.index } };
-                }
-                return Token{ .tag = .percent, .loc = .{ .start = start, .end = self.index } };
-            },
-            '=' => {
-                if (self.index < self.buffer.len and self.buffer[self.index] == '>') {
-                    self.index += 1;
-                    return Token{ .tag = .fat_arrow, .loc = .{ .start = start, .end = self.index } };
-                }
-                if (self.index < self.buffer.len and self.buffer[self.index] == '=') {
-                    self.index += 1;
-                    return Token{ .tag = .equal_equal, .loc = .{ .start = start, .end = self.index } };
-                }
-                return Token{ .tag = .equal, .loc = .{ .start = start, .end = self.index } };
-            },
-            '&' => {
-                if (self.index < self.buffer.len and self.buffer[self.index] == '=') {
-                    self.index += 1;
-                    return Token{ .tag = .ampersand_equal, .loc = .{ .start = start, .end = self.index } };
-                }
-                if (self.index < self.buffer.len and self.buffer[self.index] == '&') {
-                    self.index += 1;
-                    return Token{ .tag = .amp_amp, .loc = .{ .start = start, .end = self.index } };
-                }
-                return Token{ .tag = .ampersand, .loc = .{ .start = start, .end = self.index } };
-            },
-            '^' => return Token{ .tag = .caret, .loc = .{ .start = start, .end = self.index } },
-            '|' => {
-                if (self.index < self.buffer.len and self.buffer[self.index] == '|') {
-                    self.index += 1;
-                    return Token{ .tag = .pipe_pipe, .loc = .{ .start = start, .end = self.index } };
-                }
-                if (self.index < self.buffer.len and self.buffer[self.index] == '=') {
-                    self.index += 1;
-                    return Token{ .tag = .pipe_equal, .loc = .{ .start = start, .end = self.index } };
-                }
-                return Token{ .tag = .pipe, .loc = .{ .start = start, .end = self.index } };
-            },
-            '!' => {
-                if (self.index < self.buffer.len and self.buffer[self.index] == '=') {
-                    self.index += 1;
-                    return Token{ .tag = .bang_equal, .loc = .{ .start = start, .end = self.index } };
-                }
-                return Token{ .tag = .bang, .loc = .{ .start = start, .end = self.index } };
-            },
-            '.' => {
-                if (self.index < self.buffer.len and self.buffer[self.index] == '.') {
-                    self.index += 1;
-                    return Token{ .tag = .range, .loc = .{ .start = start, .end = self.index } };
-                }
-                return Token{ .tag = .dot, .loc = .{ .start = start, .end = self.index } };
-            },
-            ',' => return Token{ .tag = .comma, .loc = .{ .start = start, .end = self.index } },
-            ';' => return Token{ .tag = .semicolon, .loc = .{ .start = start, .end = self.index } },
-            ':' => {
-                if (self.index < self.buffer.len and self.buffer[self.index] == ':') {
-                    self.index += 1;
-                    return Token{ .tag = .double_colon, .loc = .{ .start = start, .end = self.index } };
-                }
-                return Token{ .tag = .colon, .loc = .{ .start = start, .end = self.index } };
-            },
-            '(' => return Token{ .tag = .l_paren, .loc = .{ .start = start, .end = self.index } },
-            ')' => return Token{ .tag = .r_paren, .loc = .{ .start = start, .end = self.index } },
-            '{' => {
-                if (self.interp_depth > 0) self.interp_depth += 1;
-                return Token{ .tag = .l_brace, .loc = .{ .start = start, .end = self.index } };
-            },
-            '}' => {
-                if (self.interp_depth > 0) {
-                    self.interp_depth -= 1;
-                    if (self.interp_depth == 0) self.in_template = true;
-                }
-                return Token{ .tag = .r_brace, .loc = .{ .start = start, .end = self.index } };
-            },
-            '[' => return Token{ .tag = .l_bracket, .loc = .{ .start = start, .end = self.index } },
-            ']' => return Token{ .tag = .r_bracket, .loc = .{ .start = start, .end = self.index } },
-            '<' => {
-                if (self.index < self.buffer.len and self.buffer[self.index] == '<') {
-                    self.index += 1;
-                    return Token{ .tag = .less_less, .loc = .{ .start = start, .end = self.index } };
-                }
-                if (self.index + 1 < self.buffer.len and self.buffer[self.index] == '=' and self.buffer[self.index + 1] == '>') {
-                    self.index += 2;
-                    return Token{ .tag = .spaceship, .loc = .{ .start = start, .end = self.index } };
-                }
-                if (self.index < self.buffer.len and self.buffer[self.index] == '=') {
-                    self.index += 1;
-                    return Token{ .tag = .less_equal, .loc = .{ .start = start, .end = self.index } };
-                }
-                return Token{ .tag = .less_than, .loc = .{ .start = start, .end = self.index } };
-            },
-            '>' => {
-                if (self.index < self.buffer.len and self.buffer[self.index] == '>') {
-                    self.index += 1;
-                    return Token{ .tag = .greater_greater, .loc = .{ .start = start, .end = self.index } };
-                }
-                if (self.index < self.buffer.len and self.buffer[self.index] == '=') {
-                    self.index += 1;
-                    return Token{ .tag = .greater_equal, .loc = .{ .start = start, .end = self.index } };
-                }
-                return Token{ .tag = .greater_than, .loc = .{ .start = start, .end = self.index } };
-            },
-            '"' => {
-                while (self.index < self.buffer.len and self.buffer[self.index] != '"') : (self.index += 1) {
-                    if (self.buffer[self.index] == '\\') {
+            switch (c) {
+                '@' => return Token{ .tag = .at, .loc = .{ .start = start, .end = self.index } },
+                '?' => {
+                    if (self.index < self.buffer.len and self.buffer[self.index] == '?') {
+                        // `??=` (but not `??==`, which is `??` + `==`).
+                        if (self.index + 1 < self.buffer.len and self.buffer[self.index + 1] == '=' and
+                            (self.index + 2 >= self.buffer.len or self.buffer[self.index + 2] != '='))
+                        {
+                            self.index += 2;
+                            return Token{ .tag = .question_question_equal, .loc = .{ .start = start, .end = self.index } };
+                        }
                         self.index += 1;
+                        return Token{ .tag = .question_question, .loc = .{ .start = start, .end = self.index } };
                     }
-                }
-                if (self.index < self.buffer.len) {
-                    self.index += 1; // skip closing quote
-                    return Token{ .tag = .string_literal, .loc = .{ .start = start, .end = self.index } };
-                }
-                return Token{ .tag = .invalid, .loc = .{ .start = start, .end = self.index } };
-            },
-            'a'...'z', 'A'...'Z', '_' => {
-                while (self.index < self.buffer.len) : (self.index += 1) {
-                    const next_c = self.buffer[self.index];
-                    if (!std.ascii.isAlphanumeric(next_c) and next_c != '_') break;
-                }
-                const ident_str = self.buffer[start..self.index];
-                const tag = checkKeyword(ident_str);
-                return Token{ .tag = tag, .loc = .{ .start = start, .end = self.index } };
-            },
-            '0'...'9' => {
-                if (c == '0' and self.index < self.buffer.len and (self.buffer[self.index] == 'x' or self.buffer[self.index] == 'X')) {
-                    self.index += 1;
-                    // #11: `_` separators allowed between hex digits (`0xFF_FF`).
-                    while (self.index < self.buffer.len) : (self.index += 1) {
-                        const hex_c = self.buffer[self.index];
-                        if (std.ascii.isHex(hex_c)) continue;
-                        if (hex_c == '_' and self.index + 1 < self.buffer.len and std.ascii.isHex(self.buffer[self.index + 1])) continue;
-                        break;
+                    // `?.` is the optional chain, but NOT when a digit follows
+                    // (TS rule: `a?.5:0` stays ternary + number).
+                    if (self.index < self.buffer.len and self.buffer[self.index] == '.' and
+                        (self.index + 1 >= self.buffer.len or !std.ascii.isDigit(self.buffer[self.index + 1])))
+                    {
+                        self.index += 1;
+                        return Token{ .tag = .question_dot, .loc = .{ .start = start, .end = self.index } };
                     }
-                    while (self.index < self.buffer.len and std.ascii.isAlphabetic(self.buffer[self.index])) : (self.index += 1) {}
-                    while (self.index < self.buffer.len and std.ascii.isDigit(self.buffer[self.index])) : (self.index += 1) {}
-                    return Token{ .tag = .int_literal, .loc = .{ .start = start, .end = self.index } };
-                }
-                var is_float = false;
-                while (self.index < self.buffer.len) : (self.index += 1) {
-                    const next_c = self.buffer[self.index];
-                    if (next_c == '.') {
-                        // Check if it is a range operator '..' or a float dot '.'
-                        if (self.index + 1 < self.buffer.len and self.buffer[self.index + 1] == '.') {
-                            break; // Range operator, stop parsing number
-                        }
-                        if (self.index + 1 >= self.buffer.len or !std.ascii.isDigit(self.buffer[self.index + 1])) {
-                            break;
-                        }
-                        is_float = true;
-                    } else if (next_c == '_') {
-                        // #11: `_` separators allowed between digits (`1_000`,
-                        // `1_000.5`, `1.5_0`); a trailing/lone `_` keeps the
-                        // historical split (`1` + identifier) behavior.
-                        if (self.index + 1 >= self.buffer.len or !std.ascii.isDigit(self.buffer[self.index + 1])) {
-                            break;
-                        }
-                    } else if (!std.ascii.isDigit(next_c)) {
-                        break;
+                    return Token{ .tag = .question_mark, .loc = .{ .start = start, .end = self.index } };
+                },
+                '+' => {
+                    if (self.index < self.buffer.len and self.buffer[self.index] == '=') {
+                        self.index += 1;
+                        return Token{ .tag = .plus_equal, .loc = .{ .start = start, .end = self.index } };
                     }
-                }
-                if (!is_float) {
-                    while (self.index < self.buffer.len and std.ascii.isAlphanumeric(self.buffer[self.index])) : (self.index += 1) {}
-                }
-                const tag: Token.Tag = if (is_float) .float_literal else .int_literal;
-                return Token{ .tag = tag, .loc = .{ .start = start, .end = self.index } };
-            },
-            '`' => {
-                // Template open (possibly nested inside an interpolation).
-                if (self.tmpl_sp >= self.tmpl_stack.len) {
+                    return Token{ .tag = .plus, .loc = .{ .start = start, .end = self.index } };
+                },
+                '-' => {
+                    if (self.index < self.buffer.len and self.buffer[self.index] == '>') {
+                        self.index += 1;
+                        return Token{ .tag = .arrow, .loc = .{ .start = start, .end = self.index } };
+                    }
+                    if (self.index < self.buffer.len and self.buffer[self.index] == '=') {
+                        self.index += 1;
+                        return Token{ .tag = .minus_equal, .loc = .{ .start = start, .end = self.index } };
+                    }
+                    return Token{ .tag = .minus, .loc = .{ .start = start, .end = self.index } };
+                },
+                '*' => {
+                    if (self.index < self.buffer.len and self.buffer[self.index] == '=') {
+                        self.index += 1;
+                        return Token{ .tag = .asterisk_equal, .loc = .{ .start = start, .end = self.index } };
+                    }
+                    return Token{ .tag = .asterisk, .loc = .{ .start = start, .end = self.index } };
+                },
+                '/' => {
+                    if (self.index < self.buffer.len and self.buffer[self.index] == '/') {
+                        // Line comment, skip till newline, then loop for the
+                        // next token instead of recursing (see `next` header).
+                        self.index += 1;
+                        while (self.index < self.buffer.len and self.buffer[self.index] != '\n') : (self.index += 1) {}
+                        continue;
+                    }
+                    if (self.index < self.buffer.len and self.buffer[self.index] == '=') {
+                        self.index += 1;
+                        return Token{ .tag = .slash_equal, .loc = .{ .start = start, .end = self.index } };
+                    }
+                    return Token{ .tag = .slash, .loc = .{ .start = start, .end = self.index } };
+                },
+                '%' => {
+                    if (self.index < self.buffer.len and self.buffer[self.index] == '=') {
+                        self.index += 1;
+                        return Token{ .tag = .percent_equal, .loc = .{ .start = start, .end = self.index } };
+                    }
+                    return Token{ .tag = .percent, .loc = .{ .start = start, .end = self.index } };
+                },
+                '=' => {
+                    if (self.index < self.buffer.len and self.buffer[self.index] == '>') {
+                        self.index += 1;
+                        return Token{ .tag = .fat_arrow, .loc = .{ .start = start, .end = self.index } };
+                    }
+                    if (self.index < self.buffer.len and self.buffer[self.index] == '=') {
+                        self.index += 1;
+                        return Token{ .tag = .equal_equal, .loc = .{ .start = start, .end = self.index } };
+                    }
+                    return Token{ .tag = .equal, .loc = .{ .start = start, .end = self.index } };
+                },
+                '&' => {
+                    if (self.index < self.buffer.len and self.buffer[self.index] == '=') {
+                        self.index += 1;
+                        return Token{ .tag = .ampersand_equal, .loc = .{ .start = start, .end = self.index } };
+                    }
+                    if (self.index < self.buffer.len and self.buffer[self.index] == '&') {
+                        self.index += 1;
+                        return Token{ .tag = .amp_amp, .loc = .{ .start = start, .end = self.index } };
+                    }
+                    return Token{ .tag = .ampersand, .loc = .{ .start = start, .end = self.index } };
+                },
+                '^' => return Token{ .tag = .caret, .loc = .{ .start = start, .end = self.index } },
+                '|' => {
+                    if (self.index < self.buffer.len and self.buffer[self.index] == '|') {
+                        self.index += 1;
+                        return Token{ .tag = .pipe_pipe, .loc = .{ .start = start, .end = self.index } };
+                    }
+                    if (self.index < self.buffer.len and self.buffer[self.index] == '=') {
+                        self.index += 1;
+                        return Token{ .tag = .pipe_equal, .loc = .{ .start = start, .end = self.index } };
+                    }
+                    return Token{ .tag = .pipe, .loc = .{ .start = start, .end = self.index } };
+                },
+                '!' => {
+                    if (self.index < self.buffer.len and self.buffer[self.index] == '=') {
+                        self.index += 1;
+                        return Token{ .tag = .bang_equal, .loc = .{ .start = start, .end = self.index } };
+                    }
+                    return Token{ .tag = .bang, .loc = .{ .start = start, .end = self.index } };
+                },
+                '.' => {
+                    if (self.index < self.buffer.len and self.buffer[self.index] == '.') {
+                        self.index += 1;
+                        return Token{ .tag = .range, .loc = .{ .start = start, .end = self.index } };
+                    }
+                    return Token{ .tag = .dot, .loc = .{ .start = start, .end = self.index } };
+                },
+                ',' => return Token{ .tag = .comma, .loc = .{ .start = start, .end = self.index } },
+                ';' => return Token{ .tag = .semicolon, .loc = .{ .start = start, .end = self.index } },
+                ':' => {
+                    if (self.index < self.buffer.len and self.buffer[self.index] == ':') {
+                        self.index += 1;
+                        return Token{ .tag = .double_colon, .loc = .{ .start = start, .end = self.index } };
+                    }
+                    return Token{ .tag = .colon, .loc = .{ .start = start, .end = self.index } };
+                },
+                '(' => return Token{ .tag = .l_paren, .loc = .{ .start = start, .end = self.index } },
+                ')' => return Token{ .tag = .r_paren, .loc = .{ .start = start, .end = self.index } },
+                '{' => {
+                    if (self.interp_depth > 0) self.interp_depth += 1;
+                    return Token{ .tag = .l_brace, .loc = .{ .start = start, .end = self.index } };
+                },
+                '}' => {
+                    if (self.interp_depth > 0) {
+                        self.interp_depth -= 1;
+                        if (self.interp_depth == 0) self.in_template = true;
+                    }
+                    return Token{ .tag = .r_brace, .loc = .{ .start = start, .end = self.index } };
+                },
+                '[' => return Token{ .tag = .l_bracket, .loc = .{ .start = start, .end = self.index } },
+                ']' => return Token{ .tag = .r_bracket, .loc = .{ .start = start, .end = self.index } },
+                '<' => {
+                    if (self.index < self.buffer.len and self.buffer[self.index] == '<') {
+                        self.index += 1;
+                        return Token{ .tag = .less_less, .loc = .{ .start = start, .end = self.index } };
+                    }
+                    if (self.index + 1 < self.buffer.len and self.buffer[self.index] == '=' and self.buffer[self.index + 1] == '>') {
+                        self.index += 2;
+                        return Token{ .tag = .spaceship, .loc = .{ .start = start, .end = self.index } };
+                    }
+                    if (self.index < self.buffer.len and self.buffer[self.index] == '=') {
+                        self.index += 1;
+                        return Token{ .tag = .less_equal, .loc = .{ .start = start, .end = self.index } };
+                    }
+                    return Token{ .tag = .less_than, .loc = .{ .start = start, .end = self.index } };
+                },
+                '>' => {
+                    if (self.index < self.buffer.len and self.buffer[self.index] == '>') {
+                        self.index += 1;
+                        return Token{ .tag = .greater_greater, .loc = .{ .start = start, .end = self.index } };
+                    }
+                    if (self.index < self.buffer.len and self.buffer[self.index] == '=') {
+                        self.index += 1;
+                        return Token{ .tag = .greater_equal, .loc = .{ .start = start, .end = self.index } };
+                    }
+                    return Token{ .tag = .greater_than, .loc = .{ .start = start, .end = self.index } };
+                },
+                '"' => {
+                    while (self.index < self.buffer.len and self.buffer[self.index] != '"') : (self.index += 1) {
+                        if (self.buffer[self.index] == '\\') {
+                            self.index += 1;
+                        }
+                    }
+                    if (self.index < self.buffer.len) {
+                        self.index += 1; // skip closing quote
+                        return Token{ .tag = .string_literal, .loc = .{ .start = start, .end = self.index } };
+                    }
                     return Token{ .tag = .invalid, .loc = .{ .start = start, .end = self.index } };
-                }
-                self.tmpl_stack[self.tmpl_sp] = self.interp_depth;
-                self.tmpl_sp += 1;
-                self.interp_depth = 0;
-                self.in_template = true;
-                return Token{ .tag = .template_start, .loc = .{ .start = start, .end = self.index } };
-            },
-            else => return Token{ .tag = .invalid, .loc = .{ .start = start, .end = self.index } },
+                },
+                'a'...'z', 'A'...'Z', '_' => {
+                    while (self.index < self.buffer.len) : (self.index += 1) {
+                        const next_c = self.buffer[self.index];
+                        if (!std.ascii.isAlphanumeric(next_c) and next_c != '_') break;
+                    }
+                    const ident_str = self.buffer[start..self.index];
+                    const tag = checkKeyword(ident_str);
+                    return Token{ .tag = tag, .loc = .{ .start = start, .end = self.index } };
+                },
+                '0'...'9' => {
+                    if (c == '0' and self.index < self.buffer.len and (self.buffer[self.index] == 'x' or self.buffer[self.index] == 'X')) {
+                        self.index += 1;
+                        // #11: `_` separators allowed between hex digits (`0xFF_FF`).
+                        while (self.index < self.buffer.len) : (self.index += 1) {
+                            const hex_c = self.buffer[self.index];
+                            if (std.ascii.isHex(hex_c)) continue;
+                            if (hex_c == '_' and self.index + 1 < self.buffer.len and std.ascii.isHex(self.buffer[self.index + 1])) continue;
+                            break;
+                        }
+                        while (self.index < self.buffer.len and std.ascii.isAlphabetic(self.buffer[self.index])) : (self.index += 1) {}
+                        while (self.index < self.buffer.len and std.ascii.isDigit(self.buffer[self.index])) : (self.index += 1) {}
+                        return Token{ .tag = .int_literal, .loc = .{ .start = start, .end = self.index } };
+                    }
+                    var is_float = false;
+                    while (self.index < self.buffer.len) : (self.index += 1) {
+                        const next_c = self.buffer[self.index];
+                        if (next_c == '.') {
+                            // Check if it is a range operator '..' or a float dot '.'
+                            if (self.index + 1 < self.buffer.len and self.buffer[self.index + 1] == '.') {
+                                break; // Range operator, stop parsing number
+                            }
+                            if (self.index + 1 >= self.buffer.len or !std.ascii.isDigit(self.buffer[self.index + 1])) {
+                                break;
+                            }
+                            is_float = true;
+                        } else if (next_c == '_') {
+                            // #11: `_` separators allowed between digits (`1_000`,
+                            // `1_000.5`, `1.5_0`); a trailing/lone `_` keeps the
+                            // historical split (`1` + identifier) behavior.
+                            if (self.index + 1 >= self.buffer.len or !std.ascii.isDigit(self.buffer[self.index + 1])) {
+                                break;
+                            }
+                        } else if (!std.ascii.isDigit(next_c)) {
+                            break;
+                        }
+                    }
+                    if (!is_float) {
+                        while (self.index < self.buffer.len and std.ascii.isAlphanumeric(self.buffer[self.index])) : (self.index += 1) {}
+                    }
+                    const tag: Token.Tag = if (is_float) .float_literal else .int_literal;
+                    return Token{ .tag = tag, .loc = .{ .start = start, .end = self.index } };
+                },
+                '`' => {
+                    // Template open (possibly nested inside an interpolation).
+                    if (self.tmpl_sp >= self.tmpl_stack.len) {
+                        return Token{ .tag = .invalid, .loc = .{ .start = start, .end = self.index } };
+                    }
+                    self.tmpl_stack[self.tmpl_sp] = self.interp_depth;
+                    self.tmpl_sp += 1;
+                    self.interp_depth = 0;
+                    self.in_template = true;
+                    return Token{ .tag = .template_start, .loc = .{ .start = start, .end = self.index } };
+                },
+                else => return Token{ .tag = .invalid, .loc = .{ .start = start, .end = self.index } },
+            }
         }
     }
 

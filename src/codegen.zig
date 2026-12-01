@@ -311,7 +311,6 @@ pub const Codegen = struct {
     mpsc_sender_dummy_bindings: std.StringHashMap(void),
     string_buf_bindings: std.StringHashMap(void),
     inferred_string_slice_locals: std.StringHashMap(void),
-    struct_literal_bound_locals: std.StringHashMap(void),
     vec_buf_bindings: std.StringHashMap(void),
     growvec_buf_bindings: std.StringHashMap(void),
     hashmap_bindings: std.StringHashMap(void),
@@ -457,7 +456,6 @@ pub const Codegen = struct {
             .mpsc_sender_dummy_bindings = std.StringHashMap(void).init(allocator),
             .string_buf_bindings = std.StringHashMap(void).init(allocator),
             .inferred_string_slice_locals = std.StringHashMap(void).init(allocator),
-            .struct_literal_bound_locals = std.StringHashMap(void).init(allocator),
             .vec_buf_bindings = std.StringHashMap(void).init(allocator),
             .growvec_buf_bindings = std.StringHashMap(void).init(allocator),
             .hashmap_bindings = std.StringHashMap(void).init(allocator),
@@ -556,7 +554,6 @@ pub const Codegen = struct {
         self.mpsc_sender_dummy_bindings.deinit();
         self.string_buf_bindings.deinit();
         self.inferred_string_slice_locals.deinit();
-        self.struct_literal_bound_locals.deinit();
         self.vec_buf_bindings.deinit();
         self.hashmap_bindings.deinit();
         self.btree_map_bindings.deinit();
@@ -7133,34 +7130,27 @@ pub const Codegen = struct {
 
     /// CLOSING-COMBINED2: a raw_ptr operand holds a Slice record
     /// (slot address) only when it is a string literal (genExpr
-    /// materializes it as a record), an inferred-slice local, or a
-    /// field read on a struct-literal-bound local (genStructLiteralInto
-    /// stores slot addresses into ptr fields). Other raw_ptr operands
-    /// hold C-string data pointers.
+    /// materializes it as a record) or an inferred-slice local.
+    /// CLOSING-77: a struct `ptr` field no longer holds a Slice record
+    /// (genExprWithExpectedTy stores the C-string data pointer for a
+    /// string literal into a raw_ptr slot), so a field read is a
+    /// C-string data pointer like any other raw_ptr operand.
     fn rawPtrOperandHoldsSliceRecord(self: *Codegen, arg: *const ast.Node) bool {
         if (arg.* == .literal and arg.literal == .string_val) return true;
         if (arg.* == .identifier and self.inferred_string_slice_locals.contains(arg.identifier)) return true;
-        if (arg.* == .field_expr and arg.field_expr.expr.* == .identifier and self.struct_literal_bound_locals.contains(arg.field_expr.expr.identifier)) return true;
         return false;
     }
 
     fn materializeStrEqSliceFromReg(self: *Codegen, orig_reg: []const u8, arg: *const ast.Node, ty: ?*const ast.Type) CodegenError!StrEqSliceArg {
-        // A struct `ptr` field initialized from a string literal holds the
-        // slice-slot address, not the data pointer (genStructLiteralInto
-        // stores the literal's slice slot into the field); scanning it as
-        // a C string reads pointer bytes and breaks previously-passing
-        // basic/132. The store convention is its own defect (struct-
-        // literal site, follow-up).
-        // CLOSING-COMBINED2 (diagnosed adjustment): the passthrough is
-        // only sound when the field's base is a local bound directly to
-        // a struct literal in this function (the basic/132 shape). A
-        // field read on any other base holds whatever the last store
-        // put there -- for ptr params assigned into fields (the
-        // rosetta/55 Builder shape) that is a genuine C-string data
-        // pointer, and passing it through makes STR_EQ read string
-        // bytes as a Slice header. Such operands fall through to the
-        // normal classification below and are wrapped as C strings.
-        if (arg.* == .field_expr and arg.field_expr.expr.* == .identifier and self.struct_literal_bound_locals.contains(arg.field_expr.expr.identifier)) return .{ .reg = orig_reg, .needs_release = false };
+        // CLOSING-77: a struct `ptr` field initialized from a string
+        // literal now holds the C-string data pointer
+        // (genExprWithExpectedTy routes string literal + raw_ptr to
+        // genRawPointerStringLiteralArg), so every raw_ptr operand falls
+        // through to the normal classification below and is wrapped as a
+        // C string. The old struct_literal_bound_locals passthrough
+        // (CLOSING-COMBINED2) treated the field as a Slice record, which
+        // was only sound same-function and broke once the struct crossed
+        // a function boundary (rosetta/77_http_route POST /jobs -> 404).
         const arg_ty = ty orelse return .{ .reg = orig_reg, .needs_release = false };
         if (isFormatStringType(arg_ty)) {
             const view = try self.newTmp();
@@ -11122,7 +11112,6 @@ pub const Codegen = struct {
         self.mpsc_receiver_alias_channels.clearRetainingCapacity();
         self.string_buf_bindings.clearRetainingCapacity();
         self.inferred_string_slice_locals.clearRetainingCapacity();
-        self.struct_literal_bound_locals.clearRetainingCapacity();
         self.vec_buf_bindings.clearRetainingCapacity();
         self.hashmap_bindings.clearRetainingCapacity();
         self.btree_map_bindings.clearRetainingCapacity();
@@ -11523,7 +11512,6 @@ pub const Codegen = struct {
         self.mpsc_receiver_alias_channels.clearRetainingCapacity();
         self.string_buf_bindings.clearRetainingCapacity();
         self.inferred_string_slice_locals.clearRetainingCapacity();
-        self.struct_literal_bound_locals.clearRetainingCapacity();
         self.vec_buf_bindings.clearRetainingCapacity();
         self.hashmap_bindings.clearRetainingCapacity();
         self.btree_map_bindings.clearRetainingCapacity();
@@ -14106,7 +14094,6 @@ pub const Codegen = struct {
             self.mpsc_receiver_alias_channels.clearRetainingCapacity();
             self.string_buf_bindings.clearRetainingCapacity();
             self.inferred_string_slice_locals.clearRetainingCapacity();
-            self.struct_literal_bound_locals.clearRetainingCapacity();
             self.vec_buf_bindings.clearRetainingCapacity();
             self.hashmap_bindings.clearRetainingCapacity();
             self.btree_map_bindings.clearRetainingCapacity();
@@ -16999,21 +16986,6 @@ pub const Codegen = struct {
                         _ = self.inferred_string_slice_locals.remove(let.name);
                     }
                 }
-                if (let.value.* == .struct_literal) {
-                    // CLOSING-COMBINED2: genStructLiteralInto stores a
-                    // string literal's Slice-slot address (not the data
-                    // pointer) into ptr fields, so a field read on a
-                    // literal-bound local still holds a Slice record
-                    // address. Record the binding so the str_eq
-                    // materializer can tell it apart from a field
-                    // holding a genuine C-string pointer (e.g. a
-                    // builder result whose fields came from ptr
-                    // params). Mirrors the inferred_string_slice_locals
-                    // bookkeeping above.
-                    self.struct_literal_bound_locals.put(let.name, {}) catch return CodegenError.OutOfMemory;
-                } else {
-                    _ = self.struct_literal_bound_locals.remove(let.name);
-                }
                 try self.markOwnedCollectionBinding(let.name, let_ty);
                 if (is_hoisted) {
                     self.outPrint("    // Hoisted stack slot {s} initialized\n", .{let.name}) catch return CodegenError.CodegenError;
@@ -19054,6 +19026,22 @@ pub const Codegen = struct {
     /// today (their layout must follow the declared tuple type);
     /// everything else delegates to genExpr unchanged.
     fn genExprWithExpectedTy(self: *Codegen, expr: *ast.Node, expected_ty: ?*const ast.Type, hoisted_allocs: *const std.array_list.Managed([]const u8)) CodegenError![]const u8 {
+        // CLOSING-77 (str_eq lowering inconsistency, rosetta/77_http_route):
+        // a string literal materializes as a Slice record, but a raw_ptr
+        // slot must hold the C-string data pointer. Same class as CLOSING-E
+        // (rosetta/35 array elements) and the SAB backend's
+        // structLiteralDirectFieldUsesConstStringSymbol: without this, a
+        // struct `ptr` field stores the Slice slot address, and str_eq on
+        // the field CSTR-scans record bytes once the struct crosses a
+        // function boundary (the struct_literal_bound_locals passthrough
+        // only covers same-function reads), so POST /jobs returns 404.
+        if (expr.* == .literal and expr.literal == .string_val) {
+            if (expected_ty) |ty| {
+                if (lowering_rules.typeIsPointerScalarValue(ty)) {
+                    return try self.genRawPointerStringLiteralArg(expr.literal.string_val);
+                }
+            }
+        }
         if (expr.* == .tuple_literal) {
             if (expected_ty) |ty| {
                 if (ty.* == .tuple and ty.tuple.elems.len == expr.tuple_literal.elements.len) {

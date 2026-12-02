@@ -1,0 +1,35 @@
+// DEF-D13-D14 (D13 + D14) regression: the Str string surface must
+// work end-to-end on the current toolchain -- str_concat (D13, Go
+// a + b) and str_byte_at (D14, Go s[i]) -- imported as
+// "sla_std/str.sla" (SLA_STD_DIR). NOTE: "sa_std/str.sla" is a
+// DIFFERENT file (the sci shim re-exporting sa_std/string/str.sla,
+// which has no str_concat/str_byte_at); importing that path yields
+// "Undefined call" / "unknown struct `Str`". The surface itself
+// lives only in sla_std/str.sla (task 170 Str batch, p5/p6).
+
+@import "sla_std/str.sla";
+
+@test "D14 str_byte_at reads raw bytes"() {
+    let a = Str { ptr: STR_PTR("hello") as u64, len: STR_LEN("hello") };
+    if str_byte_at(a, 0) != 104 { panic(44701); };
+    if str_byte_at(a, 1) != 101 { panic(44702); };
+    if str_byte_at(a, 4) != 111 { panic(44703); };
+}
+
+@test "D13 str_concat joins two Str values"() {
+    let a = Str { ptr: STR_PTR("hello") as u64, len: STR_LEN("hello") };
+    let b = Str { ptr: STR_PTR(" world") as u64, len: STR_LEN(" world") };
+    let c = str_concat(a, b);
+    if c.len != 11 { panic(44704); };
+    if str_byte_at(c, 0) != 104 { panic(44705); };
+    if str_byte_at(c, 5) != 32 { panic(44706); };
+    if str_byte_at(c, 10) != 100 { panic(44707); };
+}
+
+@test "D13+D14 str_concat with empty operand"() {
+    let a = Str { ptr: STR_PTR("hello") as u64, len: STR_LEN("hello") };
+    let e = Str { ptr: 0, len: 0 };
+    let c = str_concat(a, e);
+    if c.len != 5 { panic(44708); };
+    if str_byte_at(c, 0) != 104 { panic(44709); };
+}

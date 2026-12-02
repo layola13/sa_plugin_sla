@@ -8612,6 +8612,22 @@ pub const TypeChecker = struct {
                     }
                     return TypeError.TypeMismatch;
                 }
+                // DEF-D1-ASSIGN: a plain assignment can concretize an
+                // inferred binding (e.g. `let out = Vec::new();` then
+                // `out = next;` where `next: Vec<MiniRec>`). Without
+                // this, uses of the binding recorded before the
+                // assignment (e.g. `out[j].key` inside the loop) keep a
+                // stale `infer` element type and codegen fails on the
+                // field access with a bare CodegenError (defect 1,
+                // minim_tar_sort). Mirror the D23 collection-mutation
+                // refresh: concretize the binding and re-resolve its
+                // inferred place types.
+                if (assign.target.* == .identifier and typeContainsInfer(target_ty) and !typeContainsInfer(val_ty)) {
+                    const sym = scope.lookup(assign.target.identifier) orelse return TypeError.UndefinedVariable;
+                    sym.ty = val_ty;
+                    self.expr_types.put(assign.target, val_ty) catch return TypeError.OutOfMemory;
+                    try self.refreshInferredPlaceTypes(assign.target.identifier, scope);
+                }
                 // F2-A C1: cross-domain deep-value flow (R2/R3/R6)
                 // and the domain-pair record for the replace
                 // conjunction (see arenaReplaceConjunction).

@@ -16980,7 +16980,20 @@ pub const Codegen = struct {
                         .has_explicit_ty = let.ty != null,
                         .explicit_ty_is_pointer_scalar = if (let.ty) |explicit_ty| lowering_rules.typeIsPointerScalarValue(explicit_ty) else false,
                     });
-                    if (materialization == .inferred_slice) {
+                    // D5 (cstr_len, DM 27505; .sa backend ONLY): the .sa
+                    // let path materializes a string literal with plain
+                    // genExpr — a Slice slot address {dataptr, len} —
+                    // even for an explicit `: ptr` annotation, so the
+                    // shared classifier's .explicit_c_string does not
+                    // apply here; treat it as a Slice so cstr_len /
+                    // str_eq / len / println read the Slice header
+                    // instead of NUL-scanning the header bytes. The
+                    // shared classifier stays unchanged: the SAB backend
+                    // materializes an explicit `: ptr` let binding as a
+                    // genuine data pointer (genRawPointerStringLiteralArg)
+                    // and needs .explicit_c_string there.
+                    const sa_materialization = if (materialization == .explicit_c_string) .inferred_slice else materialization;
+                    if (sa_materialization == .inferred_slice) {
                         self.inferred_string_slice_locals.put(let.name, {}) catch return CodegenError.OutOfMemory;
                     } else {
                         _ = self.inferred_string_slice_locals.remove(let.name);

@@ -5,9 +5,11 @@
 // order 26870 (start now, land an INTERIM / first product, report after).
 //
 // Scope of THIS file: byte read, concat, len, print (22/23/p5 half) PLUS
-// slicing and string equality (p6 half, added 2026-12-02): str_slice and
-// str_equal. Rune-literal compare and []string + append need no new SLA
-// surface (rune literals fold to ints in the emitter; Vec<Str> is native).
+// slicing and string equality (p6 half, added 2026-12-02) PLUS the
+// string(x) conversion constructors (I3c, added 2026-12-02): str_from_rune
+// and str_from_bytes. Rune-literal compare and []string + append need no
+// new SLA surface (rune literals fold to ints in the emitter; Vec<Str> is
+// native).
 //
 // Design (proven by first-hand probes on box 25027, 2026-12-01, reported in
 // the DONE report; probe sources wave2/str-prep/b*.sla, c*.sla, str_canary.sla):
@@ -80,6 +82,52 @@ fn str_concat(a: Str, b: Str) -> Str {
     let p = sa_fmt_buffer_data(h);
     let l = sa_fmt_buffer_len(h);
     return Str { ptr: p as u64, len: l };
+}
+
+// Rune conversion: string(r) on the Go side (r is a rune / i32 code
+// point). The from_code_point extern returns an owned buffer handle;
+// resolve it the same way as str_concat. Out-of-range and surrogate code
+// points become U+FFFD (the runtime's rule, matching Go's string(r)
+// replacement for invalid runes).
+fn str_from_rune(code: i32) -> Str {
+    let h = sa_string_from_code_point(code);
+    let p = sa_fmt_buffer_data(h);
+    let l = sa_fmt_buffer_len(h);
+    return Str { ptr: p as u64, len: l };
+}
+
+// Byte-slice conversion: string(b) on the Go side (b is []byte / Vec<u8>).
+// COPY semantics (Muse 28027 option A, I3b): the runtime export copies the
+// bytes into a fresh owned buffer, so the Str does not alias the source
+// slice -- later mutation of b cannot change the string. The caller
+// passes the data pointer as u64 + length: Vec is opaque at source level
+// (no .ptr field -- probe vec_ptr_probe.sla, NotAStruct), so the emitter
+// supplies `&b[0] as u64` + `len(b) as u64` and guards empty slices at the
+// call site (&b[0] on an empty Vec is out of bounds; sa_string_from_bytes
+// itself accepts len 0 and returns a valid empty handle). The pointer is
+// u64, not ptr, because a `&b[0]` borrow is a capability: passing it to a
+// plain ptr parameter is a TypeMismatch, while `&b[0] as u64` strips the
+// capability (probe cap_probe.sla); the cast back to ptr happens here.
+fn str_from_bytes(p: u64, n: u64) -> Str {
+    let h = sa_string_from_bytes(p as ptr, n);
+    let d = sa_fmt_buffer_data(h);
+    let l = sa_fmt_buffer_len(h);
+    return Str { ptr: d as u64, len: l };
+}
+
+// Byte-slice conversion, Vec form: string(b) on the Go side, the form
+// the gosla emitter calls. The borrow of v[0] lives INSIDE this helper
+// so the caller's later mutations of the Vec never conflict with it:
+// borrow lifetimes are lexical, so an inline `&v[0]` temp in the
+// caller's scope would forbid a later `v[i] = ...` (BorrowConflict,
+// probed first-hand). Empty input returns an empty Str without touching
+// &v[0]. By-value Vec<u8> passing is proven safe by the corpus (every
+// []byte function parameter is one).
+fn str_from_bytes_v(v: Vec<u8>) -> Str {
+    if len(v) == 0 { return Str { ptr: 0, len: 0 }; };
+    let q = &v[0];
+    let bp = q as u64;
+    return str_from_bytes(bp, len(v) as u64);
 }
 
 // Print the bytes with no trailing newline. The .sai declares

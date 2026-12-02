@@ -16105,10 +16105,24 @@ pub const Codegen = struct {
             release_regs.append(passed_release) catch return CodegenError.OutOfMemory;
         }
 
+        // D21: PTR_BYTE_AT assumes a data pointer, but a `ptr` holding a
+        // string literal in the .sa backend is a Slice slot address (DM 27505:
+        // string ptr = Slice struct {dataptr, len}). When the ptr argument
+        // holds a Slice record (string literal, or a let binding recorded in
+        // inferred_string_slice_locals), route through the Slice header by
+        // emitting SLICE_GET_U8 instead -- same (out, base, index) shape as
+        // PTR_BYTE_AT (out, ptr, offset). Genuine data pointers (struct
+        // `ptr` fields from genRawPointerStringLiteralArg, etc.) keep the
+        // raw EXPAND PTR_BYTE_AT. The literal materialization itself is
+        // correct and untouched (DM 27505 forbids moving it); only this
+        // macro's lowering is made Slice-aware. (62834: `let m: ptr =
+        // "POST"; PTR_BYTE_AT(m, 0)` read the Slice header's first byte
+        // instead of 'P'.)
+        const expand_macro_name: []const u8 = if (plan.expression_output and std.mem.eql(u8, plan.macro_name, "PTR_BYTE_AT") and call.args.len >= 1 and self.rawPtrOperandHoldsSliceRecord(call.args[0])) "SLICE_GET_U8" else plan.macro_name;
         if (bridge) |b| {
             try self.emitMapMacroBridge(call, b, reg, &arg_regs, &release_regs, bridge_value_temp);
         } else {
-            self.outPrint("    EXPAND {s}", .{plan.macro_name}) catch return CodegenError.CodegenError;
+            self.outPrint("    EXPAND {s}", .{expand_macro_name}) catch return CodegenError.CodegenError;
             if (plan.expression_output) {
                 self.outPrint(" {s}", .{reg}) catch return CodegenError.CodegenError;
             }

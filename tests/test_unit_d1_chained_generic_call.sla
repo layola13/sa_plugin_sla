@@ -1,0 +1,44 @@
+// DEF-D1 (D1) regression: chained generic calls -- a generic call
+// used as an argument to another generic call must resolve by
+// inferring the inner call's type arguments and substituting them
+// into its return type. On the pre-fix compiler the outer call was
+// left unrewritten (inferNodeType returned null for a template
+// call, so the outer call's type argument stayed unbound) and check
+// reported "Undefined call: <outer>". The fix teaches inferNodeType
+// to type a template call by recursive inference + substitution
+// (monomorphizer.zig, .call_expr case).
+
+fn d1_id<T>(x: T) -> T {
+    return x;
+}
+
+fn d1_len_vec<T>(v: &Vec<T>) -> i64 {
+    return len(v);
+}
+
+fn d1_first<T>(v: &Vec<T>) -> T {
+    return v[0];
+}
+
+@test "chained generic call: len of id(v)"() {
+    let v = Vec::new();
+    v.push(3);
+    v.push(1);
+    let n = d1_len_vec(&d1_id(v));
+    if n != 2 { panic(44601); };
+}
+
+@test "chained generic call: first of id(v)"() {
+    let v = Vec::new();
+    v.push(3);
+    v.push(1);
+    let x = d1_first(&d1_id(v));
+    if x != 3 { panic(44602); };
+}
+
+@test "double-chained generic call"() {
+    let v = Vec::new();
+    v.push(3);
+    let n = d1_len_vec(&d1_id(d1_id(v)));
+    if n != 1 { panic(44603); };
+}

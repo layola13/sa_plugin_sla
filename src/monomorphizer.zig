@@ -1241,12 +1241,34 @@ pub const Monomorphizer = struct {
                     }
                 }
                 // A call to a known concrete function has its declared
-                // return type. Generic templates are not in
-                // concrete_funcs, so this never recurses into
-                // inference for a template call.
+                // return type.
                 if (call.associated_target == null) {
                     if (self.concrete_funcs.get(call.func_name)) |decl| {
                         return try self.specializeType(decl.ret_ty);
+                    }
+                    // (D1) A call to a generic function template: infer
+                    // its type arguments from this call's arguments and
+                    // substitute them into the template's return type.
+                    // Without this, a generic call used as an argument
+                    // to another generic call (chained inference, e.g.
+                    // `len_vec(&id(v))`) yields null, the outer call
+                    // is left unrewritten, the template is dropped,
+                    // and check reports "Undefined call". The recursion
+                    // is into strictly smaller sub-expressions (the
+                    // call's arguments), so it terminates; a
+                    // self-recursive call whose args cannot be typed
+                    // (e.g. a binary op) still yields null via the
+                    // (lxvi) skip in inferGenericArgsForCall.
+                    if (self.func_templates.get(call.func_name)) |template| {
+                        if (call.generics.len > 0) {
+                            if (call.generics.len == template.generics.len) {
+                                const ret_ty = try self.substituteType(template.ret_ty, template.generics, call.generics);
+                                return try self.specializeType(ret_ty);
+                            }
+                        } else if (try self.inferGenericArgsForCall(template, call.args)) |inferred_args| {
+                            const ret_ty = try self.substituteType(template.ret_ty, template.generics, inferred_args);
+                            return try self.specializeType(ret_ty);
+                        }
                     }
                 }
                 return null;

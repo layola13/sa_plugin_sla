@@ -28,27 +28,56 @@ pub const UnresolvedCallable = struct {
     resolved: bool = false,
 };
 
+fn optionalStringEqual(a: ?[]const u8, b: ?[]const u8) bool {
+    if (a == null or b == null) return a == null and b == null;
+    return std.mem.eql(u8, a.?, b.?);
+}
+
+/// Composite key for O(1) dedup in UnresolvedCallableSet.record.
+/// Covers exactly the fields the old linear bucket scan compared
+/// (kind, name, caller_name, receiver_type_name); wider, never narrower.
+const RecordKey = struct {
+    kind: UnresolvedCallableKind,
+    name: []const u8,
+    caller_name: ?[]const u8,
+    receiver_type_name: ?[]const u8,
+};
+
+const RecordKeyContext = struct {
+    pub fn hash(_: @This(), key: RecordKey) u64 {
+        var h = std.hash.Wyhash.init(0);
+        h.update(&[_]u8{@intFromEnum(key.kind)});
+        h.update(key.name);
+        h.update(&[_]u8{if (key.caller_name == null) 0 else 1});
+        if (key.caller_name) |s| h.update(s);
+        h.update(&[_]u8{if (key.receiver_type_name == null) 0 else 1});
+        if (key.receiver_type_name) |s| h.update(s);
+        return h.final();
+    }
+
+    pub fn eql(_: @This(), a: RecordKey, b: RecordKey) bool {
+        if (a.kind != b.kind) return false;
+        if (!std.mem.eql(u8, a.name, b.name)) return false;
+        if (!optionalStringEqual(a.caller_name, b.caller_name)) return false;
+        if (!optionalStringEqual(a.receiver_type_name, b.receiver_type_name)) return false;
+        return true;
+    }
+};
+
 pub const UnresolvedCallableSet = struct {
     records: std.array_list.Managed(UnresolvedCallable),
-    record_indices_by_name: std.StringHashMap(std.array_list.Managed(usize)),
+    seen: std.HashMap(RecordKey, void, RecordKeyContext, std.hash_map.default_max_load_percentage),
 
     pub fn init(allocator: std.mem.Allocator) UnresolvedCallableSet {
         return .{
             .records = std.array_list.Managed(UnresolvedCallable).init(allocator),
-            .record_indices_by_name = std.StringHashMap(std.array_list.Managed(usize)).init(allocator),
+            .seen = std.HashMap(RecordKey, void, RecordKeyContext, std.hash_map.default_max_load_percentage).init(allocator),
         };
     }
 
     pub fn deinit(self: *UnresolvedCallableSet) void {
-        var indices_iter = self.record_indices_by_name.valueIterator();
-        while (indices_iter.next()) |indices| indices.deinit();
-        self.record_indices_by_name.deinit();
+        self.seen.deinit();
         self.records.deinit();
-    }
-
-    fn optionalStringEqual(a: ?[]const u8, b: ?[]const u8) bool {
-        if (a == null or b == null) return a == null and b == null;
-        return std.mem.eql(u8, a.?, b.?);
     }
 
     pub fn record(
@@ -58,23 +87,21 @@ pub const UnresolvedCallableSet = struct {
         caller_name: ?[]const u8,
         receiver_type_name: ?[]const u8,
     ) !void {
-        const entry = try self.record_indices_by_name.getOrPut(name);
-        if (!entry.found_existing) entry.value_ptr.* = std.array_list.Managed(usize).init(self.records.allocator);
-        for (entry.value_ptr.items) |record_index| {
-            const recorded = self.records.items[record_index];
-            if (recorded.kind != kind) continue;
-            if (!optionalStringEqual(recorded.caller_name, caller_name)) continue;
-            if (!optionalStringEqual(recorded.receiver_type_name, receiver_type_name)) continue;
-            return;
-        }
-        const record_index = self.records.items.len;
+        const key = RecordKey{
+            .kind = kind,
+            .name = name,
+            .caller_name = caller_name,
+            .receiver_type_name = receiver_type_name,
+        };
+        const entry = try self.seen.getOrPut(key);
+        if (entry.found_existing) return;
+        entry.value_ptr.* = {};
         try self.records.append(.{
             .kind = kind,
             .name = name,
             .caller_name = caller_name,
             .receiver_type_name = receiver_type_name,
         });
-        try entry.value_ptr.append(record_index);
     }
 };
 

@@ -22143,6 +22143,20 @@ pub const Codegen = struct {
                 const base = through orelse inner;
                 const curr_ty = lowering_rules.peelBorrowPointerType(expr_ty);
 
+                // DEF-D23: String.len — the builtin String is an owned
+                // handle, not a declared struct, so there is no field
+                // layout to load. Convert to a Slice and read its
+                // length (mirrors len(s) on a String).
+                if (std.mem.eql(u8, field.field_name, "len") and isFormatStringType(curr_ty)) {
+                    const slice_reg = try self.newTmp();
+                    self.outPrint("    EXPAND STRING_BUF_AS_STR {s}, {s}\n", .{ slice_reg, inner }) catch return CodegenError.CodegenError;
+                    self.outPrint("    EXPAND STRING_LEN {s}, {s}\n", .{ reg, slice_reg }) catch return CodegenError.CodegenError;
+                    try self.emitRelease(slice_reg);
+                    try self.retireFieldBaseResult(field.expr, inner);
+                    if (through) |obj| try self.emitRelease(obj);
+                    return reg;
+                }
+
                 if (curr_ty.* == .tuple) {
                     const index = std.fmt.parseInt(usize, field.field_name, 10) catch return CodegenError.CodegenError;
                     const layout = tupleFieldLayout(curr_ty.tuple, index) orelse return CodegenError.CodegenError;

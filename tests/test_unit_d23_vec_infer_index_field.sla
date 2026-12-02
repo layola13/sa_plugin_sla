@@ -1,0 +1,68 @@
+// DEF-D23 (D23) regression: field access on an index into an
+// inferred Vec -- `v[0].len` where `v` is `Vec::new()` with no
+// annotation -- must compile. The checker records `v[0]` and
+// `v[0].len` as `infer` when they are checked before the push that
+// refines `v` to `Vec<Str>`, and the refinement used to leave those
+// expr_types entries stale, so codegen failed with a bare
+// `CodegenError` (field lookup on infer returns null). The fix
+// re-checks stale pure-place exprs at each collection refinement
+// (type_checker.zig, refreshInferredPlaceTypes).
+//
+// The indexed field access sits in a never-taken branch: it must be
+// CHECKED (and codegen'd) before the push, but must not EXECUTE
+// before the push (the Vec is still empty there, so a live `v[0]`
+// would panic with the empty-index trap, which is correct runtime
+// behaviour, not this defect).
+//
+// NOTE: the Str values are built with str_concat, not a struct
+// literal: a bare `Str { ... }.len` on a struct literal hits an
+// unrelated STR_PTR macro-resolution quirk in this test context.
+
+@import "sla_std/str.sla";
+
+fn d23_hello() -> Str {
+    let a = Str { ptr: STR_PTR("hello") as u64, len: STR_LEN("hello") };
+    let b = Str { ptr: STR_PTR(" world") as u64, len: STR_LEN(" world") };
+    return str_concat(a, b);
+}
+
+@test "D23 direct field access v[0].len before push"() {
+    let v = Vec::new();
+    let flag = false;
+    if flag {
+        let _x: u64 = v[0].len;
+    };
+    v.push(d23_hello());
+    let m: u64 = v[0].len;
+    if m != 11 { panic(44801); };
+}
+
+@test "D23 indirect field access let s = v[0]; s.len before push"() {
+    let v = Vec::new();
+    let flag = false;
+    if flag {
+        let s = v[0];
+        let _x: u64 = s.len;
+    };
+    v.push(d23_hello());
+    let s = v[0];
+    if s.len != 11 { panic(44802); };
+}
+
+@test "D23 push before index stays green"() {
+    let v = Vec::new();
+    v.push(d23_hello());
+    let m: u64 = v[0].len;
+    if m != 11 { panic(44803); };
+}
+
+@test "D23 annotated Vec<Str> stays green"() {
+    let v: Vec<Str> = Vec::new();
+    let flag = false;
+    if flag {
+        let _x: u64 = v[0].len;
+    };
+    v.push(d23_hello());
+    let m: u64 = v[0].len;
+    if m != 11 { panic(44804); };
+}

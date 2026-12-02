@@ -6725,6 +6725,108 @@ pub const TypeChecker = struct {
         };
     }
 
+    /// DEF-D23: does this type contain an unresolved `.infer`
+    /// anywhere (itself, or nested in a generic/element/field
+    /// position)? Used to find expr_types entries left stale by a
+    /// collection refinement.
+    fn typeContainsInfer(ty: *const ast.Type) bool {
+        switch (ty.*) {
+            .infer => return true,
+            .primitive => return false,
+            .pointer, .borrow, .future => |inner| return typeContainsInfer(inner),
+            .array => |arr| return typeContainsInfer(arr.elem),
+            .tuple => |tuple| {
+                for (tuple.elems) |elem| {
+                    if (typeContainsInfer(elem)) return true;
+                }
+                return false;
+            },
+            .closure => |cl| {
+                for (cl.params) |param| {
+                    if (typeContainsInfer(param)) return true;
+                }
+                return typeContainsInfer(cl.ret);
+            },
+            .fn_ptr => |fp| {
+                for (fp.params) |param| {
+                    if (typeContainsInfer(param)) return true;
+                }
+                return typeContainsInfer(fp.ret);
+            },
+            .user_defined => |ud| {
+                for (ud.generics) |generic| {
+                    if (typeContainsInfer(generic)) return true;
+                }
+                return false;
+            },
+        }
+    }
+
+    /// DEF-D23: does every identifier mentioned by this
+    /// (sub)expression resolve from `scope`? Guards the re-check
+    /// in refreshInferredPlaceTypes against scope mismatches.
+    fn identifiersResolve(self: *TypeChecker, node: *const ast.Node, scope: *Scope) bool {
+        return switch (node.*) {
+            .identifier => |ident| scope.lookup(ident) != null,
+            .literal => true,
+            .field_expr => |field| self.identifiersResolve(field.expr, scope),
+            .index_expr => |idx| self.identifiersResolve(idx.target, scope) and self.identifiersResolve(idx.index, scope),
+            .deref_expr => |deref| self.identifiersResolve(deref.expr, scope),
+            .slice_expr => |slc| self.identifiersResolve(slc.target, scope) and self.identifiersResolve(slc.start, scope) and self.identifiersResolve(slc.end, scope),
+            .cast_expr => |cast| self.identifiersResolve(cast.expr, scope),
+            .binary_expr => |bin| self.identifiersResolve(bin.left, scope) and self.identifiersResolve(bin.right, scope),
+            .borrow_expr => |borrow| self.identifiersResolve(borrow.expr, scope),
+            .move_expr => |mv| self.identifiersResolve(mv.expr, scope),
+            else => false,
+        };
+    }
+
+    /// DEF-D23: is this node a pure place rooted at `name` — an
+    /// identifier, field, index, deref or slice chain over places
+    /// and literals only (no calls, no operators) — with every
+    /// identifier it mentions resolvable from `scope`? Such a node
+    /// can be safely re-checked after a refinement: no call is
+    /// re-executed, no consume is double-counted, and the re-check
+    /// cannot fail on scope.
+    fn isPurePlaceRootedAt(self: *TypeChecker, node: *const ast.Node, name: []const u8, scope: *Scope) bool {
+        return switch (node.*) {
+            .identifier => |ident| std.mem.eql(u8, ident, name) and scope.lookup(ident) != null,
+            .field_expr => |field| self.isPurePlaceRootedAt(field.expr, name, scope),
+            .index_expr => |idx| self.isPurePlaceRootedAt(idx.target, name, scope) and self.identifiersResolve(idx.index, scope),
+            .deref_expr => |deref| self.isPurePlaceRootedAt(deref.expr, name, scope),
+            .slice_expr => |slc| self.isPurePlaceRootedAt(slc.target, name, scope) and self.identifiersResolve(slc.start, scope) and self.identifiersResolve(slc.end, scope),
+            else => false,
+        };
+    }
+
+    /// DEF-D23: refresh stale expr_types after a collection
+    /// refinement. A push/insert that refines a binding (e.g.
+    /// `Vec<infer>` to `Vec<Str>`) updates the binding's symbol
+    /// type and the refining call's receiver, but expr_types
+    /// entries recorded BEFORE the refining call still hold the
+    /// infer type (e.g. `v[0]` and `v[0].len` checked before
+    /// `v.push(...)`). Codegen reads expr_types and fails with a
+    /// bare CodegenError when it cannot resolve the field.
+    /// Re-run checkExpr on the stale pure-place nodes so they pick
+    /// up the refined binding type.
+    fn refreshInferredPlaceTypes(self: *TypeChecker, binding_name: []const u8, scope: *Scope) TypeError!void {
+        var stale = std.array_list.Managed(*const ast.Node).init(self.allocator);
+        defer stale.deinit();
+        var it = self.expr_types.iterator();
+        while (it.next()) |entry| {
+            const node = entry.key_ptr.*;
+            if (!typeContainsInfer(entry.value_ptr.*)) continue;
+            if (!self.isPurePlaceRootedAt(node, binding_name, scope)) continue;
+            try stale.append(node);
+        }
+        for (stale.items) |node| {
+            // checkExpr takes *ast.Node but does not mutate the node
+            // itself (it only reads it and records its type in
+            // expr_types, which is keyed by *const ast.Node).
+            _ = try self.checkExpr(@constCast(node), scope);
+        }
+    }
+
     fn exprUsesIdentifierValue(expr: *const ast.Node, name: []const u8) bool {
         return switch (expr.*) {
             .identifier => |ident| std.mem.eql(u8, ident, name),
@@ -10840,6 +10942,7 @@ pub const TypeChecker = struct {
                                         const concrete_ty = try self.makeVecDequeType(value_ty);
                                         sym.ty = concrete_ty;
                                         self.expr_types.put(call.args[0], concrete_ty) catch return TypeError.OutOfMemory;
+                                        try self.refreshInferredPlaceTypes(recv_name, scope);
                                     }
                                 }
                             }
@@ -10916,6 +11019,7 @@ pub const TypeChecker = struct {
                                         const concrete_ty = try self.makeHashMapType(key_ty, value_ty);
                                         sym.ty = concrete_ty;
                                         self.expr_types.put(call.args[0], concrete_ty) catch return TypeError.OutOfMemory;
+                                        try self.refreshInferredPlaceTypes(recv_name, scope);
                                     }
                                 }
                             }
@@ -10974,6 +11078,7 @@ pub const TypeChecker = struct {
                                         const concrete_ty = try self.makeHashSetType(key_ty);
                                         sym.ty = concrete_ty;
                                         self.expr_types.put(call.args[0], concrete_ty) catch return TypeError.OutOfMemory;
+                                        try self.refreshInferredPlaceTypes(recv_name, scope);
                                     }
                                 }
                             }
@@ -11020,6 +11125,7 @@ pub const TypeChecker = struct {
                                         const concrete_ty = try self.makeBTreeMapType(key_ty, value_ty);
                                         sym.ty = concrete_ty;
                                         self.expr_types.put(call.args[0], concrete_ty) catch return TypeError.OutOfMemory;
+                                        try self.refreshInferredPlaceTypes(recv_name, scope);
                                     }
                                 }
                             }
@@ -11067,6 +11173,7 @@ pub const TypeChecker = struct {
                                         const concrete_ty = try self.makeBTreeSetType(key_ty);
                                         sym.ty = concrete_ty;
                                         self.expr_types.put(call.args[0], concrete_ty) catch return TypeError.OutOfMemory;
+                                        try self.refreshInferredPlaceTypes(recv_name, scope);
                                     }
                                 }
                             }
@@ -11156,6 +11263,7 @@ pub const TypeChecker = struct {
                                     try self.makeVecType(arg_ty);
                                 sym.ty = concrete_ty;
                                 self.expr_types.put(call.args[0], concrete_ty) catch return TypeError.OutOfMemory;
+                                try self.refreshInferredPlaceTypes(recv_name, scope);
                             }
                         }
                     }

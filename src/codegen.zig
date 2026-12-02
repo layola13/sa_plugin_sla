@@ -14802,10 +14802,13 @@ pub const Codegen = struct {
                 // DEF-DF-INDEX-COPY: an index-read source is likewise
                 // a fresh caller-owned temp (inline-POD element) —
                 // retire it once.
+                // DEF-D4-FIELD-COPY: a field-read source is likewise
+                // a fresh caller-owned temp (the loaded field
+                // pointer) — retire it once.
                 break :blk .{
                     .reg = copied,
-                    .release_after_call = arg.* == .struct_literal or arg.* == .index_expr,
-                    .release_reg = if (arg.* == .struct_literal or arg.* == .index_expr) source_reg else null,
+                    .release_after_call = arg.* == .struct_literal or arg.* == .index_expr or arg.* == .field_expr,
+                    .release_reg = if (arg.* == .struct_literal or arg.* == .index_expr or arg.* == .field_expr) source_reg else null,
                     .consume_reg = copied,
                 };
             };
@@ -15114,7 +15117,25 @@ pub const Codegen = struct {
             // is exact; a borrowed slot handle must never take this
             // path.
             (options.include_copy_struct_value and arg.* == .index_expr and
-                if (options.param) |param| !param.is_borrow and !param.is_move and self.typeIsCopyStruct(param.ty) and self.indexExprIsInlinePodElement(arg) else false);
+                if (options.param) |param| !param.is_borrow and !param.is_move and self.typeIsCopyStruct(param.ty) and self.indexExprIsInlinePodElement(arg) else false) or
+            // DEF-D4-FIELD-COPY (D4): the field-read analog of
+            // callArgIsCopyStructValue / DEF-DF-INDEX-COPY, text-local
+            // only (the shared rule stays identifier-only so the SAB
+            // emitter never sees this classification): a Copy struct
+            // read from a struct field (`b.addr`) passed by value is
+            // copied at the boundary — the callee receives a fresh
+            // copy and frees it, the caller's field-load temp is
+            // released once after the call. Without the copy the
+            // callee frees the field's own cell at fn exit while the
+            // caller still owns it (double free in tcache 2 on every
+            // contains(a, b.addr) shape; the callee frees `addr` on
+            // every return path, then the second call re-reads and
+            // re-frees the same cell). The gate requires a Copy
+            // struct parameter; genCopyValueInto deep-copies the field
+            // value (allocating fresh storage), so the caller's field
+            // stays live.
+            (options.include_copy_struct_value and arg.* == .field_expr and
+                if (options.param) |param| !param.is_borrow and !param.is_move and self.typeIsCopyStruct(param.ty) else false);
         const arg_ty = self.resolvedTypeForExpr(arg);
         // Shallow-copy materialization has struct-layout support only. Pure
         // enums still participate in copy analysis for nested struct fields,

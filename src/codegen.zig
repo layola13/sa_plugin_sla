@@ -14772,8 +14772,16 @@ pub const Codegen = struct {
             return blk: {
                 const target_param = param orelse return CodegenError.CodegenError;
                 const source_reg = try self.genExpr(arg, hoisted_allocs);
-                const copied = try self.newTmp();
-                if (target_param.ty.* == .tuple) {
+                // DEF-VECSTR-INDEX-COPY: a by-value struct parameter
+                // that lacks @derive(copy) (e.g. Str) cannot use
+                // genCopyValueInto (it requires the copy derive); a
+                // shallow record copy (genShallowCopyCallArgValue) is
+                // the correct materialization — it allocates a fresh
+                // record and copies the fields, cloning any
+                // heap-handle fields, so the callee owns the copy and
+                // the caller's source stays live.
+                const copied = if (target_param.ty.* == .tuple) tuple_copy: {
+                    const c = try self.newTmp();
                     // DEF-TEXT-TUPLE-PROJ-SUBWORD-OFFSET (xlvii): a Copy
                     // tuple identifier argument is copied at the
                     // boundary with the packed tuple layout
@@ -14781,10 +14789,29 @@ pub const Codegen = struct {
                     // (genCopyValueInto is struct only). The callee
                     // owns and frees the copy; the caller's binding
                     // stays live.
-                    try self.genTupleCopyValueInto(copied, source_reg, target_param.ty);
-                } else {
-                    try self.genCopyValueInto(copied, source_reg, target_param.ty);
-                }
+                    try self.genTupleCopyValueInto(c, source_reg, target_param.ty);
+                    break :tuple_copy c;
+                } else if (self.typeIsCopyStruct(target_param.ty)) copy_copy: {
+                    const c = try self.newTmp();
+                    try self.genCopyValueInto(c, source_reg, target_param.ty);
+                    break :copy_copy c;
+                } else shallow_copy: {
+                    break :shallow_copy try self.genShallowCopyCallArgValue(source_reg, target_param.ty);
+                };
+                // DEF-VECSTR-INDEX-COPY: a non-copy struct parameter
+                // (e.g. Str) carries the move capability (^) in the
+                // callee contract (sharedAbiParamPrefix returns "^"
+                // when the type is neither a copy value nor
+                // borrow-like), so the fresh record must be
+                // move-passed; a @derive(copy) parameter takes a plain
+                // pointer and stays unprefixed. The move marker is
+                // applied to the returned register (the caller keeps
+                // no alias), matching the shallow_copy_preserved_value
+                // arm.
+                const reg = if (self.typeIsCopyStruct(target_param.ty) or target_param.ty.* == .tuple)
+                    copied
+                else
+                    try std.fmt.allocPrint(self.allocator, "^{s}", .{copied});
                 // The Copy-struct parameter's SA contract is a plain
                 // pointer (no ^ capability), so the copy cannot be
                 // move-passed; but the callee owns the by-value
@@ -14805,11 +14832,19 @@ pub const Codegen = struct {
                 // DEF-D4-FIELD-COPY: a field-read source is likewise
                 // a fresh caller-owned temp (the loaded field
                 // pointer) — retire it once.
+                // DEF-VECSTR-INDEX-COPY: a move-passed copy (^)
+                // is already consumed by the call itself, so it must
+                // not also carry a post-call consume marker (that
+                // re-consumes the moved value and traps UseAfterMove
+                // 1009); a plain copy keeps the existing consume
+                // marker (DEF-R8PIN: ownership moved out through the
+                // call).
+                const is_move_passed = !std.mem.eql(u8, reg, copied);
                 break :blk .{
-                    .reg = copied,
+                    .reg = reg,
                     .release_after_call = arg.* == .struct_literal or arg.* == .index_expr or arg.* == .field_expr,
                     .release_reg = if (arg.* == .struct_literal or arg.* == .index_expr or arg.* == .field_expr) source_reg else null,
-                    .consume_reg = copied,
+                    .consume_reg = if (is_move_passed) null else copied,
                 };
             };
         } else if (materialization.isShallowCopyPreservedValue()) {
@@ -15118,6 +15153,25 @@ pub const Codegen = struct {
             // path.
             (options.include_copy_struct_value and arg.* == .index_expr and
                 if (options.param) |param| !param.is_borrow and !param.is_move and self.typeIsCopyStruct(param.ty) and self.indexExprIsInlinePodElement(arg) else false) or
+            // DEF-VECSTR-INDEX-COPY: the index-read analog for a
+            // by-value struct parameter that is a shallow-copy value
+            // but carries no @derive(copy) (e.g. Str) — the callee
+            // frees its by-value parameter on every return path, so
+            // the caller must hand it a fresh record copy, not the
+            // Vec element itself. The gate uses the parameter type
+            // (resolved from the callee signature) because the element
+            // type may be an unresolved inference variable: when the
+            // Vec was built from a loop-local push, the checker
+            // records Vec<infer> for the index node (the push
+            // refinement runs after the index is checked) and the
+            // codegen never re-resolves it, so genLoadSlotValue
+            // returns the raw element pointer. Unlike
+            // DEF-DF-INDEX-COPY this does not require an inline-POD
+            // element; the copy is a shallow record copy
+            // (genShallowCopyCallArgValue) via the copy_struct_value
+            // plan, which dispatches on the parameter type.
+            (options.include_copy_struct_value and arg.* == .index_expr and
+                if (options.param) |param| !param.is_borrow and !param.is_move and param.ty.* == .user_defined and self.typeIsShallowCopyCallArgValue(param.ty, 0) else false) or
             // DEF-D4-FIELD-COPY (D4): the field-read analog of
             // callArgIsCopyStructValue / DEF-DF-INDEX-COPY, text-local
             // only (the shared rule stays identifier-only so the SAB

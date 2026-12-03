@@ -1231,7 +1231,14 @@ pub const Codegen = struct {
     }
 
     fn emitFloatConst(self: *Codegen, target: []const u8, value: f64) CodegenError!void {
-        if (std.math.isFinite(value) and @floor(value) == value) {
+        // DEF-1007: defense in depth. The text backend has no `inf`/`nan`
+        // literal: emitting one produces `tmp_N = inf`, which the sa
+        // backend rejects as UnknownRegister (trap 1007). Out-of-range
+        // literals are rejected at parse time and the folder never folds
+        // to a non-finite value, so reaching here with one is a bug;
+        // fail loudly instead of emitting invalid .sa.
+        if (!std.math.isFinite(value)) return CodegenError.CodegenError;
+        if (@floor(value) == value) {
             self.outPrint("    {s} = {d}.0\n", .{ target, value }) catch return CodegenError.CodegenError;
             return;
         }
@@ -5426,6 +5433,12 @@ pub const Codegen = struct {
                     .div => if (rf == 0.0) (return null) else lf / rf,
                     else => unreachable,
                 };
+                // DEF-1007: do not fold to a non-finite value. The text
+                // backend has no `inf`/`nan` literal, so a folded inf
+                // would be emitted as `tmp_N = inf` and rejected by the
+                // sa backend (trap 1007). Leave the operation as a runtime
+                // instruction instead, where f64 inf is a valid value.
+                if (!std.math.isFinite(rf_val)) return null;
                 folded.* = .{ .literal = .{ .float_val = rf_val } };
             },
             .bool_val => |lb| {

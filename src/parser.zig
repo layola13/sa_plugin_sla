@@ -3373,6 +3373,12 @@ pub const Parser = struct {
                 // #11: drop `_` separators before parsing.
                 const clean = try stripNumericSeparators(self.allocator, str);
                 const val = std.fmt.parseFloat(f64, clean) catch return ParserError.InvalidCharacter;
+                // DEF-1007 (trap 1007): parseFloat returns inf on overflow
+                // instead of erroring, and the text backend has no `inf`
+                // literal: codegen would emit `tmp_N = inf`, which the sa
+                // backend rejects as UnknownRegister (trap 1007). Reject
+                // an out-of-range float literal loudly at parse time.
+                if (!std.math.isFinite(val)) return ParserError.Overflow;
                 const node = try self.allocator.create(ast.Node);
                 node.* = .{ .literal = .{ .float_val = val } };
                 return node;

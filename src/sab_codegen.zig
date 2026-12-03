@@ -1016,6 +1016,11 @@ pub const Codegen = struct {
                     .div => if (rf == 0.0) return null else lf / rf,
                     else => return null,
                 };
+                // DEF-1007: do not fold to a non-finite value (mirror of
+                // codegen.zig). A folded inf would be emitted as a float
+                // constant the text backend cannot spell; leave the
+                // operation as a runtime instruction instead.
+                if (!std.math.isFinite(value)) return null;
                 folded.* = .{ .literal = .{ .float_val = value } };
             },
             .bool_val => |lb| {

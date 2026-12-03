@@ -1,0 +1,35 @@
+// DEF-VECNEW (positive control): the annotated form and the empty-Vec
+// form must keep checking clean.
+// - An explicitly annotated Vec<u8> built from bare literals is fine:
+//   the literals adapt to u8 and the Vec is built at u8 stride.
+// - An empty, never-pushed Vec::new() passed where Vec<u8> is expected
+//   is fine: there are no elements to misread.
+// Judged by tools/run_diag_checks.sh (judge_ok): must exit 0.
+
+fn build(s: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = Vec::new();
+    out.push(s[1]);
+    out.push(s[2]);
+    out.push(s[3]);
+    return out;
+}
+
+fn len_only(s: Vec<u8>) -> i64 {
+    return len(s);
+}
+
+fn main() -> i32 {
+    let s: Vec<u8> = Vec::new();
+    s.push(34);
+    s.push(104);
+    s.push(101);
+    s.push(108);
+    s.push(108);
+    s.push(111);
+    s.push(34);
+    let r = build(s);
+    if len(r) != 3 { return 1; };
+    let e = Vec::new();
+    if len_only(e) != 0 { return 2; };
+    return 0;
+}

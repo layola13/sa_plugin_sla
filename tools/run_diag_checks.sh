@@ -124,6 +124,14 @@ judge FnValueBorrowPlainArg "TypeMismatch" \
     "$SA" sla check tests/test_error_def_lvi_fn_value_plain_arg.sla
 judge_ok lvi-fn-value-borrow-shapes "$SA" sla check tests/test_diag_def_lvi_fn_value_borrow_ok.sla
 
+# DEF-VECNEW: an unannotated Vec concretizes its element type on first
+# push (i64 for bare integer literals); passing it where Vec<u8> is
+# expected must fail loudly with TypeMismatch, while the annotated
+# form and the empty-Vec form stay clean.
+judge VecNewMixedWidth "TypeMismatch" \
+    "$SA" sla check tests/test_error_def_vecnew_mixed_width.sla
+judge_ok vecnew-annotated-and-empty "$SA" sla check tests/test_diag_def_vecnew_ok.sla
+
 # D5 (dag): unsigned comparison against literal 0 whose result is
 # constant (`u >= 0` always true, `u < 0` always false, and the
 # flipped `0 <= u` / `0 > u`) is rejected by the checker.

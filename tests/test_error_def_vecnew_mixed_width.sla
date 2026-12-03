@@ -1,0 +1,28 @@
+// DEF-VECNEW (negative): an unannotated Vec concretizes its element
+// type on first push (i64 for bare integer literals), so passing it
+// where Vec<u8> is expected must fail loudly at check time.
+// On the pre-fix compiler this checked clean and miscompiled at
+// runtime (b0=0 b1=0 b2=0 instead of 104/101/108): the Vec was built
+// at i64 stride (8) but read back at u8 stride (1).
+// Judged by tools/run_diag_checks.sh: must fail with TypeMismatch.
+
+fn build(s: Vec<u8>) -> Vec<u8> {
+    let out = Vec::new();
+    out.push(s[1]);
+    out.push(s[2]);
+    out.push(s[3]);
+    return out;
+}
+
+fn main() -> i32 {
+    let s = Vec::new();
+    s.push(34);
+    s.push(104);
+    s.push(101);
+    s.push(108);
+    s.push(108);
+    s.push(111);
+    s.push(34);
+    let r = build(s);
+    return 0;
+}

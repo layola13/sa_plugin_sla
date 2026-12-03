@@ -5065,7 +5065,9 @@ pub const TypeChecker = struct {
                         continue;
                     }
                 }
-                if (!self.typesEqual(param.ty, effective_ty)) return TypeError.TypeMismatch;
+                // DEF-VECNEW: same Vec element strictness as the other
+                // call-arg branches.
+                if (!self.typesEqual(param.ty, effective_ty) or !self.vecTypesStrictMatch(param.ty, effective_ty)) return TypeError.TypeMismatch;
                 continue;
             }
             if (param.ty.* == .borrow) {
@@ -5074,12 +5076,12 @@ pub const TypeChecker = struct {
                     self.array_to_slice_borrow_args.put(arg, {}) catch return TypeError.OutOfMemory;
                     continue;
                 }
-                if (arg_ty.* != .borrow or !self.typesEqual(param.ty.borrow, arg_ty.borrow)) return TypeError.TypeMismatch;
+                if (arg_ty.* != .borrow or !self.typesEqual(param.ty.borrow, arg_ty.borrow) or !self.vecTypesStrictMatch(param.ty.borrow, arg_ty.borrow)) return TypeError.TypeMismatch;
                 continue;
             }
             if (param.is_borrow and arg.* != .borrow_expr) {
                 const arg_ty = try self.checkExpr(arg, scope);
-                if (arg_ty.* != .borrow or !self.typesEqual(param.ty, arg_ty.borrow)) return TypeError.TypeMismatch;
+                if (arg_ty.* != .borrow or !self.typesEqual(param.ty, arg_ty.borrow) or !self.vecTypesStrictMatch(param.ty, arg_ty.borrow)) return TypeError.TypeMismatch;
                 continue;
             }
             if (!param.is_move and !param.is_borrow and
@@ -5172,7 +5174,13 @@ pub const TypeChecker = struct {
     }
 
     fn plainCallArgMatches(self: *TypeChecker, param_ty: *const ast.Type, arg: *const ast.Node, arg_ty: *ast.Type) bool {
-        if (self.typesEqual(@constCast(param_ty), unwrapBorrowForCallArg(arg, arg_ty))) return true;
+        if (self.typesEqual(@constCast(param_ty), unwrapBorrowForCallArg(arg, arg_ty))) {
+            // DEF-VECNEW: a loose typesEqual match is not enough for
+            // Vec/GrowVec — the element types must also agree strictly,
+            // or a Vec<i64> built from bare literals silently flows
+            // into a Vec<u8> parameter and reads misalign.
+            return self.vecTypesStrictMatch(param_ty, unwrapBorrowForCallArg(arg, arg_ty));
+        }
         if (arg.* == .literal and arg.literal == .string_val and isStringType(param_ty)) return true;
         if (arg.* == .borrow_expr and arg_ty.* == .borrow and canCoerceBorrowArrayToBorrowSlice(self, @constCast(param_ty), arg_ty)) {
             self.array_to_slice_borrow_args.put(@constCast(arg), {}) catch return false;
@@ -5241,6 +5249,28 @@ pub const TypeChecker = struct {
         const a_arr = if (arg_ty.* == .array) arg_ty.array else return true;
         if (p_arr.len != a_arr.len) return false;
         return self.arrayElemStrictEqual(p_arr.elem, a_arr.elem);
+    }
+
+    /// DEF-VECNEW: Vec/GrowVec element types must match strictly at
+    /// value-flow boundaries (call args, let bindings, assignments,
+    /// returns). An unannotated Vec concretizes its element type on
+    /// first push (i64 for bare integer literals), so a Vec<i64> built
+    /// that way must not flow into a Vec<u8> slot — the strides differ
+    /// (8 vs 1) and reads go wrong silently (b0=0 b1=0 b2=0 instead of
+    /// 104/101/108). Mirrors arrayCallArgStrictMatches. `.infer`
+    /// (empty, never pushed) and literal element types (.integer /
+    /// .float) still adapt via the arrayElemStrictEqual fallback, so
+    /// only concrete width mismatches are rejected. (A one-sided
+    /// `.infer` rejection was tried and reverted: it breaks the
+    /// annotation pattern `let v: Vec<u8> = Vec::new();` and 7
+    /// existing tests. The empty-Vec-passed-to-be-filled case
+    /// — defect 2, callee pushes u8 while the caller reads at the
+    /// default i64 stride — needs call-site unification, a separate
+    /// item, not a rejection here.)
+    fn vecTypesStrictMatch(self: *TypeChecker, expected: *const ast.Type, actual: *const ast.Type) bool {
+        const e_elem = lowering_rules.vecLikeElementType(expected) orelse return true;
+        const a_elem = lowering_rules.vecLikeElementType(actual) orelse return true;
+        return self.arrayElemStrictEqual(e_elem, a_elem);
     }
 
     /// F2+F10 (X_checker_unified): width-exact structural equality.
@@ -5424,7 +5454,14 @@ pub const TypeChecker = struct {
     }
 
     fn valueAssignableTo(self: *TypeChecker, expected: *ast.Type, actual: *ast.Type) bool {
-        if (self.typesEqual(expected, actual)) return true;
+        if (self.typesEqual(expected, actual)) {
+            // DEF-VECNEW: same strictness as the call-arg path — a
+            // Vec<i64> must not be assigned into a Vec<u8> slot (let,
+            // assignment, return); only concrete element-width
+            // mismatches are rejected, .infer and literal element
+            // types still adapt.
+            return self.vecTypesStrictMatch(expected, actual);
+        }
         return isRawPtrAliasType(expected) and actual.* == .pointer;
     }
 

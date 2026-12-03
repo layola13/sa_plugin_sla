@@ -275,6 +275,15 @@ pub const Codegen = struct {
     // them in AST-pointer hash order and make the SA text depend on
     // allocator addresses (FB-016 text-backend twin).
     thread_spawn_helpers: std.AutoArrayHashMapUnmanaged(*const ast.Node, ThreadSpawnHelper),
+    /// DEF-D4: depth of `&` borrow expressions currently being walked by
+    /// collectThreadClosureCapturesInExpr. A capture found while this is
+    /// > 0 is a borrow capture (the closure stores a pointer, not the
+    /// value), so it must NOT set is_noncopy_payload — otherwise the env
+    /// store emits `^name` and consumes a binding the caller still uses
+    /// (e.g. `return t` after `thread::spawn(^|| __body(&t, ...))`).
+    /// A by-value use of the same name still sets the flag (once true it
+    /// stays true), so mixed uses correctly consume.
+    capture_borrow_depth: u32 = 0,
     /// REG3-DEF-2: per-type deep-clone helper functions for user struct
     /// types that transitively contain themselves (e.g. a struct with a
     /// Vec<self> field). Inline clone generation for such a type recurses
@@ -3663,7 +3672,11 @@ pub const Codegen = struct {
         if (capture_ty) |cty| {
             if (info.ty == null) info.ty = cty;
             if (cty.* == .fn_ptr) info.is_fn_ptr = true;
-            if (!self.typeIsCopyValue(cty) and !lowering_rules.isBorrowLikeType(cty)) {
+            // DEF-D4: a borrow capture (`&t`) stores only the pointer, so
+            // it never moves the value — skip is_noncopy_payload while
+            // inside a borrow (capture_borrow_depth > 0). A by-value use
+            // of the same name still sets the flag.
+            if (self.capture_borrow_depth == 0 and !self.typeIsCopyValue(cty) and !lowering_rules.isBorrowLikeType(cty)) {
                 info.is_noncopy_payload = true;
             }
         }
@@ -3737,7 +3750,16 @@ pub const Codegen = struct {
                 try self.collectThreadClosureCapturesInExpr(bin.left, captures, locals);
                 try self.collectThreadClosureCapturesInExpr(bin.right, captures, locals);
             },
-            .borrow_expr => |borrow| try self.collectThreadClosureCapturesInExpr(borrow.expr, captures, locals),
+            .borrow_expr => |borrow| {
+                // DEF-D4: mark captures under a borrow as borrow captures.
+                // The closure stores the pointer, not the value, so the
+                // source binding stays live (no `^name` consume at the env
+                // store). Depth-counted so nested borrows / field and index
+                // chains under the borrow are all covered.
+                self.capture_borrow_depth += 1;
+                defer self.capture_borrow_depth -= 1;
+                try self.collectThreadClosureCapturesInExpr(borrow.expr, captures, locals);
+            },
             .move_expr => |mv| try self.collectThreadClosureCapturesInExpr(mv.expr, captures, locals),
             .deref_expr => |deref| try self.collectThreadClosureCapturesInExpr(deref.expr, captures, locals),
             .cast_expr => |cast| try self.collectThreadClosureCapturesInExpr(cast.expr, captures, locals),

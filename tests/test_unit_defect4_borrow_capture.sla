@@ -1,0 +1,38 @@
+// DEF-D4 regression: a struct borrowed into a thread closure (`&t`)
+// must not be consumed. The closure env store takes only the pointer,
+// so the caller may still use the binding afterwards (e.g. `return t`).
+// On the pre-fix compiler this failed build-exe with UseAfterMove
+// (trap 1009) at `return t` because the capture walker treated the
+// borrow capture as a by-value move and emitted `^t` after storing
+// the pointer into the env slot.
+//
+// Shape: go_time_new_ticker (prefix15.gsa / tar_parsepax.gsa):
+//   let t = Ticker { ch, stopped };
+//   let ch = t.ch;
+//   let f = ^|| __body(&t, period, ch);
+//   let h = thread::spawn(f);
+//   return t;   // <-- must not trap UseAfterMove
+
+struct D4Ticker {
+    ch: i64,
+    stopped: bool,
+}
+
+fn __d4_body(t: &D4Ticker, period: i64, ch: i64) -> i64 {
+    return t.ch + period + ch;
+}
+
+fn __d4_new_ticker(period: i64) -> D4Ticker {
+    let ch: i64 = 7;
+    let t = D4Ticker { ch: ch, stopped: false };
+    let c = t.ch;
+    let f = ^|| __d4_body(&t, period, c);
+    let h = thread::spawn(f);
+    return t;
+}
+
+@test "defect4 borrow capture does not consume the binding"() {
+    let t = __d4_new_ticker(3);
+    if t.ch != 7 { panic(44001); };
+    if t.stopped { panic(44002); };
+}

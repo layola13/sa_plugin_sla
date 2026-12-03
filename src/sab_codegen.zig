@@ -191,6 +191,9 @@ const EscapedCapture = struct {
     name: []const u8,
     offset: usize,
     ty: *const ast.Type,
+    /// DEF-D4: true when this capture is via a borrow (`&name`) — the
+    /// closure stores only the pointer, so the source must not be moved.
+    is_borrow: bool = false,
 };
 
 const EscapedClosureEntry = struct {
@@ -402,6 +405,11 @@ pub const Codegen = struct {
     // would emit them in AST-pointer hash order and make the SAB
     // bytes depend on allocator addresses (FB-016).
     escaped_closure_entries: std.AutoArrayHashMapUnmanaged(*const ast.Node, EscapedClosureEntry),
+    /// DEF-D4 (SAB twin of the text-side fix): depth of `&` borrow
+    /// expressions currently being walked by collectEscapedCapturesInExpr.
+    /// A capture found while this is > 0 is a borrow capture, so the env
+    /// store must not emitMove its source binding.
+    escaped_capture_borrow_depth: u32 = 0,
     refcell_borrow_values: std.AutoHashMap(u32, RefCellBorrowValue),
     mutex_guard_values: std.AutoHashMap(u32, MutexGuardValue),
     rwlock_guard_values: std.AutoHashMap(u32, RwLockGuardValue),
@@ -4458,7 +4466,9 @@ pub const Codegen = struct {
         if (captures.seen.contains(name)) return;
         const capture_ty = ty orelse self.localType(name) orelse return Error.MissingType;
         const offset = 16 + captures.ordered.items.len * 8;
-        try captures.ordered.append(.{ .name = name, .offset = offset, .ty = capture_ty });
+        // DEF-D4: a borrow capture stores only the pointer; record it so
+        // the env store skips emitMove for this capture.
+        try captures.ordered.append(.{ .name = name, .offset = offset, .ty = capture_ty, .is_borrow = self.escaped_capture_borrow_depth > 0 });
         try captures.seen.put(name, {});
     }
 
@@ -4525,7 +4535,12 @@ pub const Codegen = struct {
                 try self.collectEscapedCapturesInExpr(bin.left, captures, locals);
                 try self.collectEscapedCapturesInExpr(bin.right, captures, locals);
             },
-            .borrow_expr => |borrow| try self.collectEscapedCapturesInExpr(borrow.expr, captures, locals),
+            .borrow_expr => |borrow| {
+                // DEF-D4: mark captures under a borrow as borrow captures.
+                self.escaped_capture_borrow_depth += 1;
+                defer self.escaped_capture_borrow_depth -= 1;
+                try self.collectEscapedCapturesInExpr(borrow.expr, captures, locals);
+            },
             .move_expr => |mv| try self.collectEscapedCapturesInExpr(mv.expr, captures, locals),
             .deref_expr => |deref| try self.collectEscapedCapturesInExpr(deref.expr, captures, locals),
             .cast_expr => |cast| try self.collectEscapedCapturesInExpr(cast.expr, captures, locals),
@@ -15610,6 +15625,9 @@ pub const Codegen = struct {
         for (entry.captures) |capture| {
             const capture_reg = self.localReg(capture.name) orelse return Error.UnsupportedSabDirectFeature;
             const capture_plan = lowering_rules.planEscapedClosureCapture(capture.ty, self.typeIsCopyValue(capture.ty));
+            // DEF-D4: a borrow capture stores only the pointer; never move
+            // its source binding.
+            const consumes_source = capture_plan.consumes_source and !capture.is_borrow;
             if (capture.ty.* == .fn_ptr) {
                 const target = try self.intern(try self.newTmp());
                 try self.emitLoad(target, capture_reg, 0, .ptr);
@@ -15632,7 +15650,7 @@ pub const Codegen = struct {
                 }
                 try self.emitStore(slot, capture.offset, capture_value, try storagePrimType(capture.ty));
                 if (loaded_from_slot) {
-                    if (capture_plan.consumes_source) {
+                    if (consumes_source) {
                         try self.emitMove(capture_value);
                         try self.emitRelease(capture_reg);
                     } else {
@@ -15640,7 +15658,7 @@ pub const Codegen = struct {
                     }
                 }
             }
-            if (capture_plan.consumes_source and !self.stack_alloc_emitted.contains(capture_reg)) try self.emitMove(capture_reg);
+            if (consumes_source and !self.stack_alloc_emitted.contains(capture_reg)) try self.emitMove(capture_reg);
         }
 
         const handle = try self.intern(try self.newTmp());

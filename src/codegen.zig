@@ -14368,7 +14368,18 @@ pub const Codegen = struct {
     /// read-only uses keep the in-place view semantics. Returns the
     /// clone register, or null when the shape does not apply.
     fn cloneBorrowedHandleFieldValue(self: *Codegen, expr: *ast.Node, src: []const u8) CodegenError!?[]const u8 {
-        if (expr.* != .field_expr and !self.isSmartPointerDerefExpr(expr)) return null;
+        // DEF-D5 (defect 5, go_fmt_sprintf + GosVal double-free): the
+        // clone-on-extract rule also covers Vec index extraction
+        // (`arg = args[k]`). An index read is non-consuming — the Vec
+        // stays live and drops the element at scope exit — so extracting
+        // a struct with owning handles (or a Vec) by plain pointer copy
+        // aliases the element; the local's drop then frees the element's
+        // inner buffers and the Vec's later drop frees them again
+        // (minim d5_minim6: `arg = args[k]` + `extra(args)` segfaulted
+        // reading a freed GosVal; the sprintf %s/%d verb path did the
+        // same through dofmt's `arg = args[st.argi]`). Clone at every
+        // ownership-transfer point, same as field extraction.
+        if (expr.* != .field_expr and expr.* != .index_expr and !self.isSmartPointerDerefExpr(expr)) return null;
         const result_ty = self.tc.expr_types.get(expr) orelse return null;
         // DEF-AOF-EXIT69: the clone-on-extract rule is no longer limited
         // to borrow-rooted places. The checker treats field extraction

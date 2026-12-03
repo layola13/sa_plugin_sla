@@ -8716,7 +8716,15 @@ pub const Codegen = struct {
     }
 
     fn cloneBorrowedHandleFieldValue(self: *Codegen, expr: *ast.Node, src: u32) anyerror!?u32 {
-        if (expr.* != .field_expr and !self.isSmartPointerDerefExpr(expr)) return null;
+        // DEF-D5 (defect 5, go_fmt_sprintf + GosVal double-free): the
+        // clone-on-extract rule also covers Vec index extraction
+        // (`arg = args[k]`). An index read is non-consuming — the Vec
+        // stays live and drops the element at scope exit — so extracting
+        // a struct with owning handles (or a Vec) by plain pointer copy
+        // aliases the element; the local's drop then frees the element's
+        // inner buffers and the Vec's later drop frees them again.
+        // (SA-text parity with codegen.zig.)
+        if (expr.* != .field_expr and expr.* != .index_expr and !self.isSmartPointerDerefExpr(expr)) return null;
         const result_ty = self.tc.expr_types.get(expr) orelse return null;
         // DEF-AOF-EXIT69 (SA-text parity): clone-on-extract now applies
         // to owned roots too, not only borrow/deref roots. The checker

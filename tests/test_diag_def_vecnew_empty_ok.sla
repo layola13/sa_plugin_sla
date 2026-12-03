@@ -1,0 +1,24 @@
+// DEF-VECNEW-EMPTY (positive control): a Vec that IS concretized in
+// its own scope before being passed by borrow must keep checking
+// clean. The push in main fixes the element type to u8, so the callee
+// writes and the caller reads at the same stride.
+// Judged by tools/run_diag_checks.sh (judge_ok): must exit 0.
+
+fn __push_const_loop(dst: &Vec<u8>, n: i64) -> void {
+    let i = 0;
+    while i < n {
+        dst.push(81u8);
+        i = i + 1;
+    }
+    return;
+}
+
+fn main() -> i32 {
+    let d2 = Vec::new();
+    d2.push(80u8);
+    __push_const_loop(&d2, 3);
+    if len(d2) != 4 { return 41; };
+    if d2[0] != 80u8 { return 42; };
+    if d2[1] != 81u8 { return 43; };
+    return 0;
+}

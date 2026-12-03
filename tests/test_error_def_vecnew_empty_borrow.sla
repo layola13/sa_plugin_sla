@@ -1,0 +1,26 @@
+// DEF-VECNEW-EMPTY (negative): a Vec<infer> binding that was never
+// concretized in its own scope must not flow into a &Vec<u8> borrow
+// slot. The binding reads at the default i64 stride while the callee
+// writes at u8 stride through the borrow — silent misread at runtime
+// (vals2_b: d2[0] != 81u8, rc=32; vals_v3: dst[0] wrong, rc=262).
+// On the pre-fix compiler this checked clean. Judged by
+// tools/run_diag_checks.sh: must fail with TypeMismatch.
+
+fn __push_const_loop(dst: &Vec<u8>, n: i64) -> void {
+    let i = 0;
+    while i < n {
+        dst.push(81u8);
+        i = i + 1;
+    }
+    return;
+}
+
+fn main() -> i32 {
+    let d2 = Vec::new();
+    __push_const_loop(&d2, 3);
+    if len(d2) != 3 { return 31; };
+    if d2[0] != 81u8 { return 32; };
+    if d2[1] != 81u8 { return 33; };
+    if d2[2] != 81u8 { return 34; };
+    return 0;
+}

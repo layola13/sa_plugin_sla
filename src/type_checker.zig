@@ -5067,6 +5067,9 @@ pub const TypeChecker = struct {
                 }
                 // DEF-VECNEW: same Vec element strictness as the other
                 // call-arg branches.
+                // DEF-VECNEW-EMPTY: a named Vec<infer> never concretized
+                // in its own scope must not flow into a &Vec<T> slot.
+                if (self.namedVecInferIntoConcreteVec(param.ty, arg, arg_ty)) return TypeError.TypeMismatch;
                 if (!self.typesEqual(param.ty, effective_ty) or !self.vecTypesStrictMatch(param.ty, effective_ty)) return TypeError.TypeMismatch;
                 continue;
             }
@@ -5076,11 +5079,16 @@ pub const TypeChecker = struct {
                     self.array_to_slice_borrow_args.put(arg, {}) catch return TypeError.OutOfMemory;
                     continue;
                 }
+                // DEF-VECNEW-EMPTY: a named Vec<infer> never concretized
+                // in its own scope must not flow into a &Vec<T> slot.
+                if (self.namedVecInferIntoConcreteVec(param.ty, arg, arg_ty)) return TypeError.TypeMismatch;
                 if (arg_ty.* != .borrow or !self.typesEqual(param.ty.borrow, arg_ty.borrow) or !self.vecTypesStrictMatch(param.ty.borrow, arg_ty.borrow)) return TypeError.TypeMismatch;
                 continue;
             }
             if (param.is_borrow and arg.* != .borrow_expr) {
                 const arg_ty = try self.checkExpr(arg, scope);
+                // DEF-VECNEW-EMPTY: same rejection for the auto-borrow arm.
+                if (self.namedVecInferIntoConcreteVec(param.ty, arg, arg_ty)) return TypeError.TypeMismatch;
                 if (arg_ty.* != .borrow or !self.typesEqual(param.ty, arg_ty.borrow) or !self.vecTypesStrictMatch(param.ty, arg_ty.borrow)) return TypeError.TypeMismatch;
                 continue;
             }
@@ -5267,6 +5275,39 @@ pub const TypeChecker = struct {
     /// — defect 2, callee pushes u8 while the caller reads at the
     /// default i64 stride — needs call-site unification, a separate
     /// item, not a rejection here.)
+    /// DEF-VECNEW-EMPTY: a named Vec<infer> binding that was never
+    /// concretized in its own scope must not flow into a &Vec<T> borrow
+    /// slot. The binding reads at the default i64 stride while the
+    /// callee writes at the concrete stride through the borrow —
+    /// silent misread (vals2_b/vals_v3). Reject loudly with
+    /// TypeMismatch. Only a named binding (identifier, optionally
+    /// under & or ^) is pinned; a temporary (e.g. a bare `Vec::new()`
+    /// passed directly) adapts to the callee and is not rejected.
+    /// Borrow-only: a by-value Vec<infer> argument is NOT rejected
+    /// here — the callee owns the value and the caller reads back only
+    /// what the callee returns (T8 alone passes; the DEF-VECNEW
+    /// positive control `let e = Vec::new(); len_only(e)` must keep
+    /// checking clean). The let-annotation pattern
+    /// `let v: Vec<u8> = Vec::new();` is a value binding, not a call
+    /// arg, so it is unaffected. A one-sided `.infer` rejection inside
+    /// vecTypesStrictMatch was tried and reverted (it breaks that
+    /// annotation pattern); this check lives only on the borrow
+    /// call-arg paths, where the concrete element type is known.
+    fn namedVecInferIntoConcreteVec(self: *TypeChecker, param_ty: *const ast.Type, arg: *const ast.Node, arg_ty: *ast.Type) bool {
+        _ = self;
+        var inner_arg = arg;
+        while (inner_arg.* == .borrow_expr or inner_arg.* == .move_expr) {
+            inner_arg = if (inner_arg.* == .borrow_expr) inner_arg.borrow_expr.expr else inner_arg.move_expr.expr;
+        }
+        if (inner_arg.* != .identifier) return false;
+        const p_elem = lowering_rules.vecLikeElementType(@constCast(param_ty)) orelse return false;
+        const a_elem = lowering_rules.vecLikeElementType(unwrapBorrowForCallArg(arg, arg_ty)) orelse return false;
+        if (a_elem.* != .infer) return false;
+        if (p_elem.* == .infer) return false;
+        if (p_elem.* == .primitive and (p_elem.primitive == .integer or p_elem.primitive == .float)) return false;
+        return true;
+    }
+
     fn vecTypesStrictMatch(self: *TypeChecker, expected: *const ast.Type, actual: *const ast.Type) bool {
         const e_elem = lowering_rules.vecLikeElementType(expected) orelse return true;
         const a_elem = lowering_rules.vecLikeElementType(actual) orelse return true;

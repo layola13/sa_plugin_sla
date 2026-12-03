@@ -132,6 +132,14 @@ judge VecNewMixedWidth "TypeMismatch" \
     "$SA" sla check tests/test_error_def_vecnew_mixed_width.sla
 judge_ok vecnew-annotated-and-empty "$SA" sla check tests/test_diag_def_vecnew_ok.sla
 
+# DEF-VECNEW-EMPTY: a Vec<infer> binding never concretized in its own
+# scope must not flow into a &Vec<T> borrow slot (the callee writes at
+# the concrete stride, the caller reads back at the default i64 stride);
+# a Vec concretized in its own scope before the borrow stays clean.
+judge VecNewEmptyBorrow "TypeMismatch" \
+    "$SA" sla check tests/test_error_def_vecnew_empty_borrow.sla
+judge_ok vecnew-empty-borrow-ok "$SA" sla check tests/test_diag_def_vecnew_empty_ok.sla
+
 # D5 (dag): unsigned comparison against literal 0 whose result is
 # constant (`u >= 0` always true, `u < 0` always false, and the
 # flipped `0 <= u` / `0 > u`) is rejected by the checker.

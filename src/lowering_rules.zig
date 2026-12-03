@@ -7343,6 +7343,15 @@ pub fn nodeContainsLoopEscape(node: *const ast.Node) bool {
     return switch (node.*) {
         .break_stmt, .continue_stmt => true,
         .block_stmt => |block| blockContainsLoopEscape(block.body),
+        // DEF-1015 (trap 1015): a bare `if`/`match`/`switch` used as a
+        // statement is an expr_stmt-wrapped expression (parser wraps
+        // bare nested if_expr in expr_stmt). Without this arm the
+        // break/continue inside such a statement was invisible to
+        // rebindMoveOutProven, which then proved a move-out for a
+        // binding that the break path never rebinds: the break path
+        // reached the loop exit Consumed while the normal exit had it
+        // Active (PhiStateConflict at the loop-exit merge).
+        .expr_stmt => |expr| nodeContainsLoopEscape(expr),
         .if_expr => |ife| blk: {
             if (blockContainsLoopEscape(ife.then_block)) break :blk true;
             if (ife.else_block) |else_block| {

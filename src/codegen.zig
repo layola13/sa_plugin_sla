@@ -4276,12 +4276,82 @@ pub const Codegen = struct {
         self.outPrint("    call @sa_print_bytes(&{s}, 1)\n", .{nl_label}) catch return CodegenError.CodegenError;
     }
 
+    /// DEF-PV: print one primitive value register (the `sa_fmt_*` + print +
+    /// free sequence the `{}` format path uses). `ty` is the primitive type
+    /// itself (for borrowed/boxed primitives, the inner type). Returns
+    /// CodegenError for a non-primitive type. Used by the bare-argument
+    /// `println(x)` path so a primitive prints instead of being silently
+    /// dropped, while a type without a formatting arm (Vec, struct, ...)
+    /// fails loudly (FB-006).
+    fn emitPrintlnPrimitiveValue(self: *Codegen, val_reg: []const u8, ty: *const ast.Type) CodegenError!void {
+        const p = switch (ty.*) {
+            .primitive => |prim| prim,
+            else => return CodegenError.CodegenError,
+        };
+        switch (p) {
+            .integer, .i8, .i16, .i32, .i64, .isize, .u8, .u16, .u32, .u64, .usize => {
+                const fmt_buf = try self.newTmp();
+                const data_reg = try self.newTmp();
+                const len_reg = try self.newTmp();
+                // DEF-DEMOS-SIGNED-FMT (CLOSING-D): a negative value must
+                // print with a minus sign; @sa_fmt_u64 renders the
+                // two's-complement bit pattern as a huge number.
+                const fmt_fn: []const u8 = switch (p) {
+                    .integer, .i8, .i16, .i32, .i64, .isize => "@sa_fmt_i64",
+                    else => "@sa_fmt_u64",
+                };
+                self.outPrint("    {s} = call {s}({s}, 10)\n", .{ fmt_buf, fmt_fn, val_reg }) catch return CodegenError.CodegenError;
+                self.outPrint("    {s} = call @sa_fmt_buffer_data({s})\n", .{ data_reg, fmt_buf }) catch return CodegenError.CodegenError;
+                self.outPrint("    {s} = call @sa_fmt_buffer_len({s})\n", .{ len_reg, fmt_buf }) catch return CodegenError.CodegenError;
+                const ptr_reg = try self.newTmp();
+                self.outPrint("    {s} = {s}\n", .{ ptr_reg, data_reg }) catch return CodegenError.CodegenError;
+                self.outPrint("    call @sa_print_bytes(&{s}, {s})\n", .{ ptr_reg, len_reg }) catch return CodegenError.CodegenError;
+                self.outPrint("    call @sa_fmt_buffer_free(^{s})\n", .{fmt_buf}) catch return CodegenError.CodegenError;
+                try self.emitRelease(ptr_reg);
+                try self.emitRelease(len_reg);
+            },
+            .f32, .f64, .float => {
+                const fmt_buf = try self.newTmp();
+                const data_reg = try self.newTmp();
+                const len_reg = try self.newTmp();
+                self.outPrint("    {s} = call @sa_fmt_f64_shortest({s})\n", .{ fmt_buf, val_reg }) catch return CodegenError.CodegenError;
+                self.outPrint("    {s} = call @sa_fmt_buffer_data({s})\n", .{ data_reg, fmt_buf }) catch return CodegenError.CodegenError;
+                self.outPrint("    {s} = call @sa_fmt_buffer_len({s})\n", .{ len_reg, fmt_buf }) catch return CodegenError.CodegenError;
+                const ptr_reg = try self.newTmp();
+                self.outPrint("    {s} = {s}\n", .{ ptr_reg, data_reg }) catch return CodegenError.CodegenError;
+                self.outPrint("    call @sa_print_bytes(&{s}, {s})\n", .{ ptr_reg, len_reg }) catch return CodegenError.CodegenError;
+                self.outPrint("    call @sa_fmt_buffer_free(^{s})\n", .{fmt_buf}) catch return CodegenError.CodegenError;
+                try self.emitRelease(ptr_reg);
+                try self.emitRelease(len_reg);
+            },
+            .boolean => {
+                const fmt_buf = try self.newTmp();
+                const data_reg = try self.newTmp();
+                const len_reg = try self.newTmp();
+                self.outPrint("    {s} = call @sa_fmt_bool({s})\n", .{ fmt_buf, val_reg }) catch return CodegenError.CodegenError;
+                self.outPrint("    {s} = call @sa_fmt_buffer_data({s})\n", .{ data_reg, fmt_buf }) catch return CodegenError.CodegenError;
+                self.outPrint("    {s} = call @sa_fmt_buffer_len({s})\n", .{ len_reg, fmt_buf }) catch return CodegenError.CodegenError;
+                const ptr_reg = try self.newTmp();
+                self.outPrint("    {s} = {s}\n", .{ ptr_reg, data_reg }) catch return CodegenError.CodegenError;
+                self.outPrint("    call @sa_print_bytes(&{s}, {s})\n", .{ ptr_reg, len_reg }) catch return CodegenError.CodegenError;
+                self.outPrint("    call @sa_fmt_buffer_free(^{s})\n", .{fmt_buf}) catch return CodegenError.CodegenError;
+                try self.emitRelease(ptr_reg);
+                try self.emitRelease(len_reg);
+            },
+            else => return CodegenError.CodegenError,
+        }
+    }
+
     fn emitPrintln(self: *Codegen, call: *const ast.CallExpr, hoisted_allocs: *const std.array_list.Managed([]const u8)) CodegenError!void {
         if (call.args.len == 0 or call.args[0].* != .literal or call.args[0].literal != .string_val) {
             // #4b: a single string-like/format-string argument (e.g. the
             // `println(format(...))` shape templates desugar to) prints its
-            // value instead of a bare newline; every other arity keeps the
-            // historical behavior.
+            // value instead of a bare newline.
+            // DEF-PV: a single non-string argument must not be silently
+            // dropped (bare newline). Primitives print via the `{}` arms
+            // below; a type without a formatting arm (Vec, struct, ...) or
+            // an untyped argument fails loudly (FB-006), matching the
+            // format-string path. Zero args still print just a newline.
             if (call.args.len == 1) {
                 const arg = call.args[0];
                 if (self.tc.expr_types.get(arg)) |ty| {
@@ -4335,7 +4405,41 @@ pub const Codegen = struct {
                         try self.emitPrintlnNewline();
                         return;
                     }
+                    const plan = lowering_rules.planPrintlnArg(ty);
+                    if (plan.borrowedPrimitive()) |inner_ty| {
+                        const ptr_reg = try self.genExpr(arg, hoisted_allocs);
+                        const val_reg = try self.newTmp();
+                        self.outPrint("    {s} = load {s}+0 as {s}\n", .{ val_reg, ptr_reg, typeString(inner_ty) }) catch return CodegenError.CodegenError;
+                        try self.emitPrintlnPrimitiveValue(val_reg, inner_ty);
+                        try self.emitRelease(val_reg);
+                        if (callArgNeedsRelease(arg)) try self.emitRelease(ptr_reg);
+                        try self.emitPrintlnNewline();
+                        return;
+                    }
+                    if (plan.boxedPrimitive()) |inner_ty| {
+                        const box_reg = try self.genExpr(arg, hoisted_allocs);
+                        const val_reg = try self.newTmp();
+                        self.outPrint("    {s} = load {s}+0 as {s}\n", .{ val_reg, box_reg, typeString(inner_ty) }) catch return CodegenError.CodegenError;
+                        try self.emitPrintlnPrimitiveValue(val_reg, inner_ty);
+                        try self.emitRelease(val_reg);
+                        if (callArgNeedsRelease(arg)) try self.emitRelease(box_reg);
+                        try self.emitPrintlnNewline();
+                        return;
+                    }
+                    if (plan.primitiveFormat() != null) {
+                        const val_reg = try self.genExpr(arg, hoisted_allocs);
+                        try self.emitPrintlnPrimitiveValue(val_reg, ty);
+                        if (callArgNeedsRelease(arg) or (arg.* == .cast_expr and self.exprResultRegNeedsRelease(arg))) try self.emitRelease(val_reg);
+                        try self.emitPrintlnNewline();
+                        return;
+                    }
+                    // DEF-PV: no formatting arm (Vec, struct, enum, tuple,
+                    // ...) -- fail loudly instead of printing a bare newline.
+                    return CodegenError.CodegenError;
                 }
+                // DEF-PV: the checker registered no type for this println
+                // argument; fail loudly instead of printing a bare newline.
+                return CodegenError.CodegenError;
             }
             try self.emitPrintlnNewline();
             return;

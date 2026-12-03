@@ -514,6 +514,11 @@ pub const Codegen = struct {
     current_expr_result_escapes: bool = false,
     current_block: ?[]const *ast.Node = null,
     current_stmt_index: usize = 0,
+    // Nesting depth of genBlock (function body = 1, nested if/loop
+    // bodies = 2+). Lets the by-value-clone liveness gate see that a
+    // binding from an enclosing scope may be used after the current
+    // (nested) block ends, where the current-block scan cannot reach.
+    block_depth: usize = 0,
     // REG-BR-6 move-out claim (mirrors the SA text codegen): the
     // statement whose right-hand tail call already consumed the
     // assignment target itself, so later arguments of the same
@@ -8176,13 +8181,27 @@ pub const Codegen = struct {
 
     fn identifierMustStayLiveForLaterUse(self: *Codegen, name: []const u8) bool {
         if (self.identifierUsedLaterInCurrentBlock(name) or self.identifierUsedLaterInCurrentExpr(name)) return true;
-        if (self.loop_continue_labels.items.len == 0) return false;
-        // Outer/param bindings used by the loop body stay live across back-edges.
+        // A binding defined in this block is provably dead when no later
+        // use is found in this block: it cannot be referenced from an
+        // enclosing scope.
         if (self.identifierDefinedInCurrentBlock(name)) return false;
-        const block = self.current_block orelse return false;
-        for (block) |stmt| {
-            if (nodeUsesIdentifier(stmt, name)) return true;
+        // Loop back-edge: outer/param bindings used by the loop body stay
+        // live across back-edges (scan the whole body, not just later
+        // statements, because the back-edge re-enters from the top).
+        if (self.loop_continue_labels.items.len != 0) {
+            const block = self.current_block orelse return true;
+            for (block) |stmt| {
+                if (nodeUsesIdentifier(stmt, name)) return true;
+            }
+            return false;
         }
+        // Nested block: a binding from an enclosing scope may be used
+        // after this block ends, in code the current-block scan cannot
+        // see — e.g. a Vec built in an outer `if`, passed by value to a
+        // helper inside a nested `if`, then returned by the outer `if`
+        // (minim_uq T16: the callee frees the Vec and the return hands
+        // back a dangling buffer).
+        if (self.block_depth > 1) return true;
         return false;
     }
 
@@ -8842,9 +8861,11 @@ pub const Codegen = struct {
         const prev_block = self.current_block;
         const prev_stmt_index = self.current_stmt_index;
         self.current_block = body;
+        self.block_depth += 1;
         defer {
             self.current_block = prev_block;
             self.current_stmt_index = prev_stmt_index;
+            self.block_depth -= 1;
         }
         for (body, 0..) |stmt, idx| {
             self.current_stmt_index = idx;

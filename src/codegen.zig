@@ -371,6 +371,11 @@ pub const Codegen = struct {
     current_expr_later_nodes: std.array_list.Managed(*const ast.Node),
     current_block: ?[]const *ast.Node = null,
     current_stmt_index: usize = 0,
+    // Nesting depth of genBlockInner (function body = 1, nested if/loop
+    // bodies = 2+). Lets the by-value-clone liveness gate see that a
+    // binding from an enclosing scope may be used after the current
+    // (nested) block ends, where the current-block scan cannot reach.
+    block_depth: usize = 0,
     // REG-BR-6 move-out claim: the statement whose right-hand tail call
     // already consumed the assignment target itself, and the target's
     // name. Set by the call-argument materialization, read by the
@@ -11857,9 +11862,11 @@ pub const Codegen = struct {
         const prev_block = self.current_block;
         const prev_stmt_index = self.current_stmt_index;
         self.current_block = block;
+        self.block_depth += 1;
         defer {
             self.current_block = prev_block;
             self.current_stmt_index = prev_stmt_index;
+            self.block_depth -= 1;
         }
 
         var scoped_aliases = std.array_list.Managed([]const u8).init(self.allocator);
@@ -13766,14 +13773,22 @@ pub const Codegen = struct {
 
     fn identifierMustStayLiveForLaterUse(self: *Codegen, name: []const u8) bool {
         if (self.identifierUsedLaterInCurrentExpr(name) or self.identifierUsedLaterInCurrentBlock(name)) return true;
-        // Loop back-edge: outer/param bindings that the body reads must remain
-        // Active across iterations even when the current statement is the only
-        // textual use in this pass through the body.
-        if (self.loop_continue_labels.items.len == 0) return false;
-        // Loop-local bindings are owned by this iteration and may be consumed.
+        // A binding defined in this block is provably dead when no later
+        // use is found in this block: it cannot be referenced from an
+        // enclosing scope. A binding from an enclosing scope (a parameter
+        // or an outer-block `let`) may be used after this block ends, in
+        // code the current-block scan cannot see — e.g. a Vec built in an
+        // outer `if`, passed by value to a helper inside a nested `if`,
+        // then returned by the outer `if` (minim_uq T16: the callee
+        // frees the Vec and the return hands back a dangling buffer).
+        // The loop back-edge is the same shape: outer/param bindings
+        // that the body reads must remain Active across iterations even
+        // when the current statement is the only textual use in this
+        // pass through the body.
         if (self.identifierDefinedInCurrentBlock(name)) return false;
-        // Outer/param bindings remain live across the while/for back-edge.
-        return true;
+        if (self.loop_continue_labels.items.len != 0) return true;
+        if (self.block_depth > 1) return true;
+        return false;
     }
 
     /// REG-BR-6 self-assignment move-out predicate: `arg` is an

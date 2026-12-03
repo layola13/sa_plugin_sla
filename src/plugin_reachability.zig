@@ -202,6 +202,18 @@ pub const SlaCallableIndex = struct {
     }
 
     pub fn addFlattenedSuffixCandidates(self: *SlaCallableIndex, symbol: []const u8) !void {
+        // DEF-G23: an internal helper (name starting with `__`) is not a
+        // method of any type, so it must never become an associated-call
+        // candidate under its `_`-separated suffixes. That is what let an
+        // unrelated plain `h()` call mark the dead stdlib helper
+        // `__psa_bytes_set_h` reachable (and its namespaced alias
+        // `bytes____psa_bytes_set_h`, which carries `____` from the
+        // namespace separator plus the helper's own leading `__`), and the
+        // emitted body then referenced macros the .sa does not define
+        // (InvalidOperand). Namespaced module functions such as
+        // `child__value` (single `__`, plain function name) are unaffected
+        // and stay candidates, as are `<Type>_<method>` helpers.
+        if (std.mem.startsWith(u8, symbol, "__") or std.mem.indexOf(u8, symbol, "____") != null) return;
         for (symbol, 0..) |ch, index| {
             if (ch != '_' and ch != ':') continue;
             if (index + 1 >= symbol.len) continue;

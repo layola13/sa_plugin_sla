@@ -2,6 +2,7 @@ const std = @import("std");
 const sio = @import("sio");
 const stability_metadata = @import("stability_metadata.zig");
 const plugin_skills = @import("plugin_skills.zig");
+const plugin_file_lint = @import("plugin_file_lint.zig");
 
 pub const TestBackend = enum {
     auto,
@@ -414,6 +415,7 @@ pub fn commandUsage(command: []const u8) []const u8 {
     if (std.mem.eql(u8, command, "sab disasm")) return "usage: sa sla sab disasm <file.sab> [--out <file.sa>]\n       sa slab disasm <file.sab> [--out <file.sa>]\n";
     if (std.mem.eql(u8, command, "check")) return "usage: sa sla check [file] [-p <package>]\n";
     if (std.mem.eql(u8, command, "test")) return "usage: sa sla test [file] [-p <package>] [--test-backend auto|sab|sa] [sa-test-options...]\n";
+    if (std.mem.eql(u8, command, "lint")) return "usage: sa sla lint <file-or-dir>... [--strict] [--max-lines <N>]\n";
     return "usage: sla <command> [options]\n       sa sla <command> [options]\n";
 }
 
@@ -482,6 +484,9 @@ pub fn writeCommandHelp(writer: *std.Io.Writer, command: []const u8) !void {
         try writer.writeAll("\n");
         try writer.writeAll("  -o, --out <file.sa>     Write text SA debug output instead of stdout\n");
         try writer.writeAll("  -h, --help              Show this help message\n");
+    }
+    if (std.mem.eql(u8, command, "lint")) {
+        try plugin_file_lint.writeHelp(writer);
     }
 }
 

@@ -11,6 +11,7 @@ const sci_bridge = @import("sci_bridge");
 const plugin_api = @import("plugin_api");
 
 const plugin_cli = @import("plugin_cli.zig");
+const plugin_file_lint = @import("plugin_file_lint.zig");
 const plugin_sab_paths = @import("plugin_sab_paths.zig");
 const plugin_imports = @import("plugin_imports.zig");
 const host_paths = @import("host_paths.zig");
@@ -339,6 +340,7 @@ pub fn runSlaCommandImpl(
         try stderr.writeAll("  slab build|workspace|disasm ...    Short alias\n");
         try stderr.writeAll("  check      [file] [-p <package>]\n");
         try stderr.writeAll("  test       [file] [-p <package>] [--test-backend auto|sab|sa] [sa-test args]\n");
+        try stderr.writeAll("  lint       <file-or-dir>... [--strict] [--max-lines <N>]\n");
         try stderr.writeAll("\nCaching:\n");
         try stderr.writeAll("  Frontend output is reused from the host frontend cache and .sla-cache,\n");
         try stderr.writeAll("  on by default. Set SLA_NO_FRESHNESS_CACHE=1 to bypass the freshness\n");
@@ -359,6 +361,22 @@ pub fn runSlaCommandImpl(
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer arena.deinit();
         return try runSlaStabilityCommand(arena.allocator(), args, 3, stdout, stderr, ctx.json_mode);
+    }
+    if (std.mem.eql(u8, cmd, "lint")) {
+        // Standalone lint entry point. Never invoked from the compile path.
+        // Use the page allocator (not an arena): large corpus sweeps must
+        // release each file's buffers as they are scanned.
+        const allocator = std.heap.page_allocator;
+        var options = plugin_file_lint.parseArgs(allocator, args[3..], stderr) catch |err| {
+            if (err == error.InvalidLintSpec) return 1;
+            return err;
+        };
+        defer options.deinit(allocator);
+        if (options.help) {
+            try writeCommandHelp(stderr, "lint");
+            return 0;
+        }
+        return try plugin_file_lint.run(allocator, &options, stdout, stderr);
     }
     if (std.mem.eql(u8, cmd, "sab")) {
         return try runSabCommand(args, 3, stdout, stderr);

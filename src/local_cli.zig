@@ -13,7 +13,7 @@ fn isTopLevelSlaCommand(token: []const u8) bool {
     const commands = [_][]const u8{
         "init",      "skills",     "stability", "build",   "build-workspace",
         "build-exe", "build-wasm", "build-js",  "build-c", "sab",
-        "check",     "test",       "help",
+        "check",     "test",       "lint", "help",
     };
     for (commands) |cmd| {
         if (std.mem.eql(u8, token, cmd)) return true;

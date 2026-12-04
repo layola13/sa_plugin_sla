@@ -1,0 +1,9 @@
+@import "sa_std/io/print.sai"
+@import "sa_std/fmt.sai"
+
+// 53c regression: negative exponent `1.5e-3` must stay in one token.
+fn main() -> i32 {
+    let x: f64 = 1.5e-3;
+    println("{}", x);
+    return 0;
+}

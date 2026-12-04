@@ -1,0 +1,9 @@
+@import "sa_std/io/print.sai"
+@import "sa_std/fmt.sai"
+
+// 53c regression: 1.0e10 must lex as one float literal, not `1.0` + `e10`.
+fn main() -> i32 {
+    let x: f64 = 1.0e10;
+    println("{}", x);
+    return 0;
+}

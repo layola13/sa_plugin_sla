@@ -37,6 +37,7 @@ logs/
 
 # debug/work artifacts
 _testlogs/
+tests/lexer_exponent/.work/
 _work/
 
 # local std build artifact
@@ -62,3 +63,4 @@ demos/rosetta/01_hello_world/*.exe.sa.bc
 .opencode/package-lock.json
 demos/rosetta/01_hello_world/.claude/
 demos/rosetta/01_hello_world/.codex/
+tests/lexer_exponent/*.sa

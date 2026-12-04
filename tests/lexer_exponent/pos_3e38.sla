@@ -1,0 +1,9 @@
+@import "sa_std/io/print.sai"
+@import "sa_std/fmt.sai"
+
+// 53c regression: large exponent `3.5e38` must stay in one token.
+fn main() -> i32 {
+    let x: f64 = 3.5e38;
+    println("{}", x);
+    return 0;
+}

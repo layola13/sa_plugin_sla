@@ -1,0 +1,9 @@
+@import "sa_std/io/print.sai"
+@import "sa_std/fmt.sai"
+
+// 53c regression: uppercase `E` exponent must be accepted too.
+fn main() -> i32 {
+    let x: f64 = 1.0E10;
+    println("{}", x);
+    return 0;
+}

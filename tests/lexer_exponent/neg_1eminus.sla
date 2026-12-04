@@ -1,0 +1,9 @@
+@import "sa_std/io/print.sai"
+@import "sa_std/fmt.sai"
+
+// 53c negative: `1e-` has a sign but no exponent digits.
+fn main() -> i32 {
+    let x: f64 = 1e-;
+    println("{}", x);
+    return 0;
+}

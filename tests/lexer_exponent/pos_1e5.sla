@@ -1,0 +1,10 @@
+@import "sa_std/io/print.sai"
+@import "sa_std/fmt.sai"
+
+// 53c regression: integer-mantissa exponent `1e5` must become a float
+// literal (100000.0), not an int token with an `e5` suffix.
+fn main() -> i32 {
+    let x: f64 = 1e5;
+    println("{}", x);
+    return 0;
+}

@@ -416,6 +416,25 @@ pub const Lexer = struct {
                             if (self.index + 1 >= self.buffer.len or !std.ascii.isDigit(self.buffer[self.index + 1])) {
                                 break;
                             }
+                        } else if (next_c == 'e' or next_c == 'E') {
+                            // Scientific notation: fold `[eE][+-]?digits` into the
+                            // number token (integer mantissas become floats too).
+                            // Only consume the marker when at least one exponent
+                            // digit follows the optional sign; otherwise leave
+                            // `e`/`E` for the identifier/suffix path so malformed
+                            // exponents are still rejected loudly.
+                            var exp = self.index + 1;
+                            if (exp < self.buffer.len and (self.buffer[exp] == '+' or self.buffer[exp] == '-')) {
+                                exp += 1;
+                            }
+                            const exp_digits_start = exp;
+                            while (exp < self.buffer.len and std.ascii.isDigit(self.buffer[exp])) : (exp += 1) {}
+                            if (exp == exp_digits_start) break;
+                            // `exp` is one past the last exponent digit; park on
+                            // that digit so the loop increment lands just past the
+                            // whole exponent.
+                            self.index = exp - 1;
+                            is_float = true;
                         } else if (!std.ascii.isDigit(next_c)) {
                             break;
                         }
@@ -533,4 +552,42 @@ test "numeric separators lex as single literal" {
     try std.testing.expectEqualSlices(u8, "1", m.buffer[tok.loc.start..tok.loc.end]);
     tok = m.next();
     try std.testing.expectEqual(Token.Tag.identifier, tok.tag);
+}
+
+test "scientific notation lexes as a single float literal" {
+    const cases = [_][]const u8{
+        "1.0e10", "1e5", "1.5e-3", "1.0E10", "3.5e38", "1e+7",
+    };
+    for (cases) |src| {
+        var l = Lexer.init(src);
+        const tok = l.next();
+        try std.testing.expectEqual(Token.Tag.float_literal, tok.tag);
+        try std.testing.expectEqualSlices(u8, src, l.buffer[tok.loc.start..tok.loc.end]);
+        try std.testing.expectEqual(Token.Tag.eof, l.next().tag);
+    }
+}
+
+test "malformed exponents are not swallowed" {
+    // `1.0e`: no exponent digits -> `1.0` + identifier `e`.
+    var l = Lexer.init("1.0e");
+    var tok = l.next();
+    try std.testing.expectEqual(Token.Tag.float_literal, tok.tag);
+    try std.testing.expectEqualSlices(u8, "1.0", l.buffer[tok.loc.start..tok.loc.end]);
+    try std.testing.expectEqual(Token.Tag.identifier, l.next().tag);
+
+    // `1e+`: sign with no digits -> int `1e` + `+` (parser rejects the suffix).
+    var m = Lexer.init("1e+");
+    tok = m.next();
+    try std.testing.expectEqual(Token.Tag.int_literal, tok.tag);
+    try std.testing.expectEqualSlices(u8, "1e", m.buffer[tok.loc.start..tok.loc.end]);
+    try std.testing.expectEqual(Token.Tag.plus, m.next().tag);
+
+    // `1.0e+ x`: no digits after the sign -> `1.0` + `e` + `+` + `x`.
+    var n = Lexer.init("1.0e+ x");
+    tok = n.next();
+    try std.testing.expectEqual(Token.Tag.float_literal, tok.tag);
+    try std.testing.expectEqualSlices(u8, "1.0", n.buffer[tok.loc.start..tok.loc.end]);
+    try std.testing.expectEqual(Token.Tag.identifier, n.next().tag);
+    try std.testing.expectEqual(Token.Tag.plus, n.next().tag);
+    try std.testing.expectEqual(Token.Tag.identifier, n.next().tag);
 }

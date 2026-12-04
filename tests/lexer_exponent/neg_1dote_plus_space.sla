@@ -1,0 +1,10 @@
+@import "sa_std/io/print.sai"
+@import "sa_std/fmt.sai"
+
+// 53c negative: `1.0e+ x` has no digits after the sign; `e` must stay a
+// separate identifier so the parser rejects it loudly.
+fn main() -> i32 {
+    let x: f64 = 1.0e+ x;
+    println("{}", x);
+    return 0;
+}

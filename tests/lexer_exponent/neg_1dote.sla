@@ -1,0 +1,9 @@
+@import "sa_std/io/print.sai"
+@import "sa_std/fmt.sai"
+
+// 53c negative: exponent marker with no digits must NOT be swallowed.
+fn main() -> i32 {
+    let x: f64 = 1.0e;
+    println("{}", x);
+    return 0;
+}

@@ -312,6 +312,10 @@ pub fn runSlaCommandImpl(
         try stderr.writeAll("  slab build|workspace|disasm ...    Short alias\n");
         try stderr.writeAll("  check      [file] [-p <package>]\n");
         try stderr.writeAll("  test       [file] [-p <package>] [--test-backend auto|sab|sa] [sa-test args]\n");
+        try stderr.writeAll("\nCaching:\n");
+        try stderr.writeAll("  Frontend output is reused from the host frontend cache and .sla-cache,\n");
+        try stderr.writeAll("  on by default. Set SLA_NO_FRESHNESS_CACHE=1 to bypass the freshness\n");
+        try stderr.writeAll("  gate, or delete .sla-cache (or run `sa cache clean --all`) for a cold run.\n");
         return 0;
     }
     if (std.mem.eql(u8, cmd, "init")) {

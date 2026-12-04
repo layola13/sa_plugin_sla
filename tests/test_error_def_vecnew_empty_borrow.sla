@@ -1,8 +1,14 @@
 // DEF-VECNEW-EMPTY (negative): a Vec<infer> binding that was never
-// concretized in its own scope must not flow into a &Vec<u8> borrow
-// slot. The binding reads at the default i64 stride while the callee
-// writes at u8 stride through the borrow — silent misread at runtime
-// (vals2_b: d2[0] != 81u8, rc=32; vals_v3: dst[0] wrong, rc=262).
+// concretized in its own scope must not be READ after flowing into a
+// &Vec<u8> borrow slot. The binding reads at the default i64 stride
+// while the callee writes at u8 stride through the borrow — silent
+// misread at runtime (vals2_b: d2[0] != 81u8, rc=32; vals_v3: dst[0]
+// wrong, rc=262).
+// DEF-VECNEW-EMPTY-REOPEN (Muse DM 31363): the rejection moved from
+// the borrow call site to the read site — this file still rejects
+// because d2[0] is read while d2 is STILL Vec<infer> (never
+// concretized). Borrow-then-concretize-then-read (tar form) now
+// passes; see test_diag_def_vecnew_empty_reopen_ok.sla.
 // On the pre-fix compiler this checked clean. Judged by
 // tools/run_diag_checks.sh: must fail with TypeMismatch.
 

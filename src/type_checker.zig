@@ -94,6 +94,17 @@ pub const Symbol = struct {
     // caller). Only such roots (and globals) may be borrowed out of a
     // function through its return value; see checkReturnedBorrowEscape.
     storage_external: bool = false,
+    // DEF-VECNEW-EMPTY-REOPEN (Muse DM 31363): true when this binding
+    // was passed as a named Vec<infer> to a &Vec<T> borrow parameter
+    // while its element type was still .infer. The borrow callee may
+    // have written at the concrete stride; a later read of this
+    // binding while it is STILL .infer would use the default stride
+    // and misread. The rejection moved from the borrow call site to
+    // the read site (index_expr): only a read while still .infer
+    // rejects. If the binding is concretized between the borrow and
+    // the read (annotation, push/append with a literal, or any form
+    // the checker already recognizes), the read is safe and passes.
+    borrowed_as_infer_vec: bool = false,
 };
 
 pub const InjectedScopeBinding = struct {
@@ -5067,9 +5078,9 @@ pub const TypeChecker = struct {
                 }
                 // DEF-VECNEW: same Vec element strictness as the other
                 // call-arg branches.
-                // DEF-VECNEW-EMPTY: a named Vec<infer> never concretized
-                // in its own scope must not flow into a &Vec<T> slot.
-                if (self.namedVecInferIntoConcreteVec(param.ty, arg, arg_ty)) return TypeError.TypeMismatch;
+                // DEF-VECNEW-EMPTY-REOPEN (Muse DM 31363): record the
+                // borrow; rejection moved to the read site (index_expr).
+                self.markBorrowedInferVec(param.ty, arg, arg_ty, scope);
                 if (!self.typesEqual(param.ty, effective_ty) or !self.vecTypesStrictMatch(param.ty, effective_ty)) return TypeError.TypeMismatch;
                 continue;
             }
@@ -5079,16 +5090,17 @@ pub const TypeChecker = struct {
                     self.array_to_slice_borrow_args.put(arg, {}) catch return TypeError.OutOfMemory;
                     continue;
                 }
-                // DEF-VECNEW-EMPTY: a named Vec<infer> never concretized
-                // in its own scope must not flow into a &Vec<T> slot.
-                if (self.namedVecInferIntoConcreteVec(param.ty, arg, arg_ty)) return TypeError.TypeMismatch;
+                // DEF-VECNEW-EMPTY-REOPEN (Muse DM 31363): record the
+                // borrow; rejection moved to the read site (index_expr).
+                self.markBorrowedInferVec(param.ty, arg, arg_ty, scope);
                 if (arg_ty.* != .borrow or !self.typesEqual(param.ty.borrow, arg_ty.borrow) or !self.vecTypesStrictMatch(param.ty.borrow, arg_ty.borrow)) return TypeError.TypeMismatch;
                 continue;
             }
             if (param.is_borrow and arg.* != .borrow_expr) {
                 const arg_ty = try self.checkExpr(arg, scope);
-                // DEF-VECNEW-EMPTY: same rejection for the auto-borrow arm.
-                if (self.namedVecInferIntoConcreteVec(param.ty, arg, arg_ty)) return TypeError.TypeMismatch;
+                // DEF-VECNEW-EMPTY-REOPEN (Muse DM 31363): record the
+                // borrow; rejection moved to the read site (index_expr).
+                self.markBorrowedInferVec(param.ty, arg, arg_ty, scope);
                 if (arg_ty.* != .borrow or !self.typesEqual(param.ty, arg_ty.borrow) or !self.vecTypesStrictMatch(param.ty, arg_ty.borrow)) return TypeError.TypeMismatch;
                 continue;
             }
@@ -5293,6 +5305,26 @@ pub const TypeChecker = struct {
     /// vecTypesStrictMatch was tried and reverted (it breaks that
     /// annotation pattern); this check lives only on the borrow
     /// call-arg paths, where the concrete element type is known.
+    /// DEF-VECNEW-EMPTY-REOPEN (Muse DM 31363): record that a named
+    /// Vec<infer> binding flowed into a &Vec<T> borrow slot while
+    /// still .infer. The rejection moved from the borrow call site
+    /// to the read site (index_expr): only a read of this binding
+    /// while it is STILL .infer rejects. If the binding is
+    /// concretized between the borrow and the read, the read passes.
+    /// This replaces the old call-site rejection (which false-
+    /// positived on tar's borrow-then-push-then-read shape).
+    fn markBorrowedInferVec(self: *TypeChecker, param_ty: *const ast.Type, arg: *const ast.Node, arg_ty: *ast.Type, scope: *Scope) void {
+        if (!self.namedVecInferIntoConcreteVec(param_ty, arg, arg_ty)) return;
+        var inner_arg = arg;
+        while (inner_arg.* == .borrow_expr or inner_arg.* == .move_expr) {
+            inner_arg = if (inner_arg.* == .borrow_expr) inner_arg.borrow_expr.expr else inner_arg.move_expr.expr;
+        }
+        if (inner_arg.* != .identifier) return;
+        if (scope.lookup(inner_arg.identifier)) |sym| {
+            sym.borrowed_as_infer_vec = true;
+        }
+    }
+
     fn namedVecInferIntoConcreteVec(self: *TypeChecker, param_ty: *const ast.Type, arg: *const ast.Node, arg_ty: *ast.Type) bool {
         _ = self;
         var inner_arg = arg;
@@ -9685,6 +9717,29 @@ pub const TypeChecker = struct {
                 const raw_index_ty = try self.checkExpr(idx.index, scope);
 
                 if (target_ty.* == .infer) return try self.makeInferType();
+
+                // DEF-VECNEW-EMPTY-REOPEN (Muse DM 31363): a read of
+                // a named Vec<infer> that was borrowed into a &Vec<T>
+                // slot while still .infer, and is STILL .infer at
+                // this read, uses the default stride while the callee
+                // wrote at the concrete stride — silent misread
+                // (vals2_b). Reject loudly. If the binding was
+                // concretized between the borrow and this read
+                // (annotation, push/append with a literal, or any
+                // form the checker already recognizes), the element
+                // type is concrete here and the read passes (tar).
+                if (vecElementType(target_ty)) |elem_ty| {
+                    if (elem_ty.* == .infer) {
+                        if (rootIdentifier(idx.target)) |name| {
+                            if (scope.lookup(name)) |sym| {
+                                if (sym.borrowed_as_infer_vec) {
+                                    self.setError("read of Vec<infer> '{s}' borrowed into a concrete &Vec<T> slot while still unconcretized; concretize it before reading (annotate, or push/append a typed literal)", .{name});
+                                    return TypeError.TypeMismatch;
+                                }
+                            }
+                        }
+                    }
+                }
 
                 if (hashMapTypes(target_ty)) |hm| {
                     const index_ty = try self.refineStringLiteralArg(idx.index, raw_index_ty, hm.key);

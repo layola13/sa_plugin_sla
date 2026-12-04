@@ -1,0 +1,25 @@
+// DEF-VECNEW-EMPTY-REOPEN (Muse DM 31363, positive control): the
+// borrow-then-concretize-then-read shape (tar's __go_tar_msg_prefix
+// form) must keep checking clean. The borrow callee writes u8, the
+// caller then pushes a u8 literal (concretizing the binding to
+// Vec<u8>) before reading, so caller and callee agree on stride.
+// The old call-site rejection false-positived on this shape; the
+// rule now rejects only a read while the binding is STILL .infer.
+// Judged by tools/run_diag_checks.sh (judge_ok): must exit 0.
+
+fn __prefix(out: &Vec<u8>) -> void {
+    out.push(97u8);
+    out.push(98u8);
+    return;
+}
+
+fn main() -> i32 {
+    let msg = Vec::new();
+    __prefix(&msg);
+    msg.push(99u8);
+    if len(msg) != 3 { return 1; };
+    if msg[0] != 97u8 { return 2; };
+    if msg[1] != 98u8 { return 3; };
+    if msg[2] != 99u8 { return 4; };
+    return 0;
+}

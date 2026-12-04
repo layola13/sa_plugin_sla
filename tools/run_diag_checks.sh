@@ -136,9 +136,14 @@ judge_ok vecnew-annotated-and-empty "$SA" sla check tests/test_diag_def_vecnew_o
 # scope must not flow into a &Vec<T> borrow slot (the callee writes at
 # the concrete stride, the caller reads back at the default i64 stride);
 # a Vec concretized in its own scope before the borrow stays clean.
+# DEF-VECNEW-EMPTY-REOPEN (Muse DM 31363): the rejection moved from the
+# borrow call site to the read site — only a read while the binding is
+# STILL .infer rejects. Borrow-then-concretize-then-read (tar form)
+# stays clean.
 judge VecNewEmptyBorrow "TypeMismatch" \
     "$SA" sla check tests/test_error_def_vecnew_empty_borrow.sla
 judge_ok vecnew-empty-borrow-ok "$SA" sla check tests/test_diag_def_vecnew_empty_ok.sla
+judge_ok vecnew-empty-reopen-ok "$SA" sla check tests/test_diag_def_vecnew_empty_reopen_ok.sla
 
 # D5 (dag): unsigned comparison against literal 0 whose result is
 # constant (`u >= 0` always true, `u < 0` always false, and the

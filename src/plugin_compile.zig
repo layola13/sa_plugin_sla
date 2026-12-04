@@ -1185,13 +1185,20 @@ pub fn compileSlaSabTestInput(
     stderr: *std.Io.Writer,
     extra_args: []const []const u8,
     emit_sab_file: bool,
+    no_cache: bool,
 ) !?CompiledTestInput {
     const sab_out = try managedSabTestPath(allocator, file, extra_args);
     const sab_bytes = (try compileSlaFileToSabWithOptions(allocator, file, sab_out, stderr, .{
         .test_filter = saTestFilterFromArgs(extra_args),
         .prune_for_test_codegen = true,
         .load_reachable_imported_bodies_from_registry = true,
-        .no_cache = plugin_cli.hasNoCacheArg(extra_args),
+        // `--no-cache` for one invocation: the pre-source parse (the
+        // caller passes noCacheFor) plus any post-source occurrence in
+        // the passthrough. Checking only the passthrough drops a
+        // pre-source flag: `parseSlaCliOptionsFrom` consumes it into
+        // options.no_cache, so it never appears in extra_args (face-B
+        // poison discriminator, DM 32996).
+        .no_cache = no_cache or plugin_cli.hasNoCacheArg(extra_args),
     })) orelse return null;
     if (!try writeSabFile(allocator, sab_out, sab_bytes, stderr)) return null;
     if (emit_sab_file) {
@@ -1209,6 +1216,7 @@ pub fn compileSlaSaTestInput(
     stderr: *std.Io.Writer,
     extra_args: []const []const u8,
     emit_sab_file: bool,
+    no_cache: bool,
 ) !?CompiledTestInput {
     const sa_out = if (std.mem.endsWith(u8, file, ".sla"))
         try std.fmt.allocPrint(allocator, "{s}.test.sa", .{file[0 .. file.len - 4]})
@@ -1219,7 +1227,10 @@ pub fn compileSlaSaTestInput(
         .test_filter = saTestFilterFromArgs(extra_args),
         .prune_for_test_codegen = true,
         .load_reachable_imported_bodies_from_registry = true,
-        .no_cache = plugin_cli.hasNoCacheArg(extra_args),
+        // Same pre-source/post-source combination as the SAB test
+        // input above (DM 32996): a pre-source `--no-cache` is
+        // consumed by the CLI parse and never reaches extra_args.
+        .no_cache = no_cache or plugin_cli.hasNoCacheArg(extra_args),
     })) orelse return null;
 
     sio.cwd().writeFile(.{ .sub_path = sa_out, .data = sa_code }) catch |err| {

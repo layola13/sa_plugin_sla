@@ -1518,7 +1518,7 @@ test "sla test codegen uses registry loaded imported bodies" {
     var sa_stderr = std.array_list.Managed(u8).init(std.testing.allocator);
     defer sa_stderr.deinit();
     var sa_stderr_fw = sio.ForwardWriter(sio.ManagedWriter).init(sio.managedWriter(&sa_stderr));
-    const sa_compiled = try compileSlaSaTestInput(allocator, "main.sla", sa_stderr_fw.writer(), &.{}, false);
+    const sa_compiled = try compileSlaSaTestInput(allocator, "main.sla", sa_stderr_fw.writer(), &.{}, false, false);
     if (sa_compiled) |compiled| {
         defer if (compiled.delete_after) sio.cwd().deleteFile(compiled.path) catch {};
         const sa_code = try sio.cwd().readFileAlloc(allocator, compiled.path, 10 * 1024 * 1024);
@@ -1538,7 +1538,7 @@ test "sla test codegen uses registry loaded imported bodies" {
     var sab_stderr = std.array_list.Managed(u8).init(std.testing.allocator);
     defer sab_stderr.deinit();
     var sab_stderr_fw = sio.ForwardWriter(sio.ManagedWriter).init(sio.managedWriter(&sab_stderr));
-    const sab_compiled = try compileSlaSabTestInput(allocator, "main.sla", sab_stderr_fw.writer(), &.{}, false);
+    const sab_compiled = try compileSlaSabTestInput(allocator, "main.sla", sab_stderr_fw.writer(), &.{}, false, false);
     if (sab_compiled) |compiled| {
         defer if (compiled.delete_after) sio.cwd().deleteFile(compiled.path) catch {};
         const sab_bytes = try sio.cwd().readFileAlloc(allocator, compiled.path, 10 * 1024 * 1024);
@@ -1633,7 +1633,7 @@ test "sla test codegen keeps imported macro direct callee" {
     var stderr_buf = std.array_list.Managed(u8).init(std.testing.allocator);
     defer stderr_buf.deinit();
     var stderr_fw = sio.ForwardWriter(sio.ManagedWriter).init(sio.managedWriter(&stderr_buf));
-    const compiled = try compileSlaSaTestInput(allocator, "main.sla", stderr_fw.writer(), &.{}, false);
+    const compiled = try compileSlaSaTestInput(allocator, "main.sla", stderr_fw.writer(), &.{}, false, false);
     if (compiled) |test_input| {
         defer if (test_input.delete_after) sio.cwd().deleteFile(test_input.path) catch {};
         const sa_code = try sio.cwd().readFileAlloc(allocator, test_input.path, 10 * 1024 * 1024);
@@ -1821,7 +1821,7 @@ test "sla test codegen prunes unreferenced sla macro bodies" {
     var stderr_buf = std.array_list.Managed(u8).init(std.testing.allocator);
     defer stderr_buf.deinit();
     var stderr_fw = sio.ForwardWriter(sio.ManagedWriter).init(sio.managedWriter(&stderr_buf));
-    const compiled = try compileSlaSaTestInput(allocator, "main.sla", stderr_fw.writer(), &.{}, false);
+    const compiled = try compileSlaSaTestInput(allocator, "main.sla", stderr_fw.writer(), &.{}, false, false);
     if (compiled) |test_input| {
         defer if (test_input.delete_after) sio.cwd().deleteFile(test_input.path) catch {};
         const sa_code = try sio.cwd().readFileAlloc(allocator, test_input.path, 10 * 1024 * 1024);
@@ -1878,7 +1878,7 @@ test "sla test codegen does not root imported const initializers" {
     var stderr_buf = std.array_list.Managed(u8).init(std.testing.allocator);
     defer stderr_buf.deinit();
     var stderr_fw = sio.ForwardWriter(sio.ManagedWriter).init(sio.managedWriter(&stderr_buf));
-    const compiled = try compileSlaSaTestInput(allocator, "main.sla", stderr_fw.writer(), &.{}, false);
+    const compiled = try compileSlaSaTestInput(allocator, "main.sla", stderr_fw.writer(), &.{}, false, false);
     if (compiled) |test_input| {
         defer if (test_input.delete_after) sio.cwd().deleteFile(test_input.path) catch {};
         const sa_code = try sio.cwd().readFileAlloc(allocator, test_input.path, 10 * 1024 * 1024);
@@ -3686,7 +3686,7 @@ test "sla test codegen skips contract loading for non contributing imported modu
     var stderr_buf = std.array_list.Managed(u8).init(std.testing.allocator);
     defer stderr_buf.deinit();
     var stderr_fw = sio.ForwardWriter(sio.ManagedWriter).init(sio.managedWriter(&stderr_buf));
-    const compiled = try compileSlaSaTestInput(allocator, "main.sla", stderr_fw.writer(), &.{}, false);
+    const compiled = try compileSlaSaTestInput(allocator, "main.sla", stderr_fw.writer(), &.{}, false, false);
     if (compiled) |test_input| {
         defer if (test_input.delete_after) sio.cwd().deleteFile(test_input.path) catch {};
         const sa_code = try sio.cwd().readFileAlloc(allocator, test_input.path, 10 * 1024 * 1024);
@@ -3750,7 +3750,7 @@ test "sla test codegen loads contract imports for contributing imported modules"
     var stderr_buf = std.array_list.Managed(u8).init(std.testing.allocator);
     defer stderr_buf.deinit();
     var stderr_fw = sio.ForwardWriter(sio.ManagedWriter).init(sio.managedWriter(&stderr_buf));
-    const compiled = try compileSlaSaTestInput(allocator, "main.sla", stderr_fw.writer(), &.{}, false);
+    const compiled = try compileSlaSaTestInput(allocator, "main.sla", stderr_fw.writer(), &.{}, false, false);
     if (compiled) |test_input| {
         defer if (test_input.delete_after) sio.cwd().deleteFile(test_input.path) catch {};
         const sa_code = try sio.cwd().readFileAlloc(allocator, test_input.path, 10 * 1024 * 1024);
@@ -3809,7 +3809,7 @@ test "sla test codegen skips contract loading for type only imported modules" {
     var stderr_buf = std.array_list.Managed(u8).init(std.testing.allocator);
     defer stderr_buf.deinit();
     var stderr_fw = sio.ForwardWriter(sio.ManagedWriter).init(sio.managedWriter(&stderr_buf));
-    const compiled = try compileSlaSaTestInput(allocator, "main.sla", stderr_fw.writer(), &.{}, false);
+    const compiled = try compileSlaSaTestInput(allocator, "main.sla", stderr_fw.writer(), &.{}, false, false);
     if (compiled) |test_input| {
         defer if (test_input.delete_after) sio.cwd().deleteFile(test_input.path) catch {};
         const sa_code = try sio.cwd().readFileAlloc(allocator, test_input.path, 10 * 1024 * 1024);
@@ -3874,7 +3874,7 @@ test "sla test codegen loads referenced macro imports from type only modules" {
     var stderr_buf = std.array_list.Managed(u8).init(std.testing.allocator);
     defer stderr_buf.deinit();
     var stderr_fw = sio.ForwardWriter(sio.ManagedWriter).init(sio.managedWriter(&stderr_buf));
-    const compiled = try compileSlaSaTestInput(allocator, "main.sla", stderr_fw.writer(), &.{}, false);
+    const compiled = try compileSlaSaTestInput(allocator, "main.sla", stderr_fw.writer(), &.{}, false, false);
     if (compiled) |test_input| {
         defer if (test_input.delete_after) sio.cwd().deleteFile(test_input.path) catch {};
         const sa_code = try sio.cwd().readFileAlloc(allocator, test_input.path, 10 * 1024 * 1024);
@@ -4089,7 +4089,7 @@ test "sla module namespace call resolves through imported function alias" {
     var sab_stderr = std.array_list.Managed(u8).init(std.testing.allocator);
     defer sab_stderr.deinit();
     var sab_stderr_fw = sio.ForwardWriter(sio.ManagedWriter).init(sio.managedWriter(&sab_stderr));
-    const sab_compiled = try compileSlaSabTestInput(arena.allocator(), "main.sla", sab_stderr_fw.writer(), &.{}, false);
+    const sab_compiled = try compileSlaSabTestInput(arena.allocator(), "main.sla", sab_stderr_fw.writer(), &.{}, false, false);
     if (sab_compiled) |compiled| {
         defer if (compiled.delete_after) sio.cwd().deleteFile(compiled.path) catch {};
         const sab_bytes = try sio.cwd().readFileAlloc(arena.allocator(), compiled.path, 10 * 1024 * 1024);
@@ -4319,7 +4319,7 @@ test "sla module namespace aliases isolate same named imported functions" {
     var sab_stderr = std.array_list.Managed(u8).init(std.testing.allocator);
     defer sab_stderr.deinit();
     var sab_stderr_fw = sio.ForwardWriter(sio.ManagedWriter).init(sio.managedWriter(&sab_stderr));
-    const sab_compiled = try compileSlaSabTestInput(allocator, "main.sla", sab_stderr_fw.writer(), &.{}, false);
+    const sab_compiled = try compileSlaSabTestInput(allocator, "main.sla", sab_stderr_fw.writer(), &.{}, false, false);
     if (sab_compiled) |compiled| {
         defer if (compiled.delete_after) sio.cwd().deleteFile(compiled.path) catch {};
         const sab_bytes = try sio.cwd().readFileAlloc(allocator, compiled.path, 10 * 1024 * 1024);
@@ -4954,6 +4954,7 @@ test "sla module table skips non contributing imported module bodies" {
         "main.sla",
         stderr_fw.writer(),
         &.{},
+        false,
         false,
     );
     if (compiled) |result| {
@@ -10867,7 +10868,7 @@ test "sla deep drop emits element and field drops in sa codegen" {
         var sa_stderr = std.array_list.Managed(u8).init(std.testing.allocator);
         defer sa_stderr.deinit();
         var sa_stderr_fw = sio.ForwardWriter(sio.ManagedWriter).init(sio.managedWriter(&sa_stderr));
-        const sa_compiled = try compileSlaSaTestInput(allocator, case.file, sa_stderr_fw.writer(), &.{}, false);
+        const sa_compiled = try compileSlaSaTestInput(allocator, case.file, sa_stderr_fw.writer(), &.{}, false, false);
         if (sa_compiled) |compiled| {
             defer if (compiled.delete_after) sio.cwd().deleteFile(compiled.path) catch {};
             const sa_code = try sio.cwd().readFileAlloc(allocator, compiled.path, 10 * 1024 * 1024);
@@ -10984,7 +10985,7 @@ test "sla replace nulls source place after transfer in sa codegen" {
         var sa_stderr = std.array_list.Managed(u8).init(std.testing.allocator);
         defer sa_stderr.deinit();
         var sa_stderr_fw = sio.ForwardWriter(sio.ManagedWriter).init(sio.managedWriter(&sa_stderr));
-        const sa_compiled = try compileSlaSaTestInput(allocator, case.file, sa_stderr_fw.writer(), &.{}, false);
+        const sa_compiled = try compileSlaSaTestInput(allocator, case.file, sa_stderr_fw.writer(), &.{}, false, false);
         if (sa_compiled) |compiled| {
             defer if (compiled.delete_after) sio.cwd().deleteFile(compiled.path) catch {};
             const sa_code = try sio.cwd().readFileAlloc(allocator, compiled.path, 10 * 1024 * 1024);
@@ -11678,3 +11679,101 @@ test "sla --no-cache bypasses a poisoned freshness gate entry" {
     try std.testing.expectEqualStrings(first, cold);
     try stderr_fw.writer().flush();
 }
+
+test "sla test-input compilers honor a pre-source --no-cache (face B)" {
+    // Regression for DM 32996: `sa sla test --no-cache <file>` served a
+    // poisoned freshness entry. The pre-source parse consumes the flag
+    // into options.no_cache, so it never appears in extra_args — but the
+    // test-input compilers only checked hasNoCacheArg(extra_args). The
+    // handler now passes noCacheFor through the new no_cache parameter;
+    // this test drives that parameter through both test-input compilers
+    // against a poisoned local freshness entry (no host broker here, so
+    // the local .sla-cache/fresh gate is the authority, as in the
+    // poison test above).
+    var original_cwd = try sio.cwd().openDir(".", .{});
+    defer original_cwd.close();
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var tdir: sio.Dir = .{ .inner = tmp.dir };
+
+    const fixture =
+        \\fn main() -> i32 {
+        \\    return 3;
+        \\};
+        \\
+        \\@test "poison add"() {
+        \\    if 1 + 2 != 3 {
+        \\        panic(1);
+        \\    };
+        \\};
+        \\
+    ;
+    try tdir.writeFile(.{ .sub_path = "poison.sla", .data = fixture });
+
+    try tdir.setAsCwd();
+    defer original_cwd.setAsCwd() catch {};
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var stderr_buf = std.array_list.Managed(u8).init(std.testing.allocator);
+    defer stderr_buf.deinit();
+    var stderr_fw = sio.ForwardWriter(sio.ManagedWriter).init(sio.managedWriter(&stderr_buf));
+
+    const readOutput = struct {
+        fn read(alloc: std.mem.Allocator, path: []const u8) ![]u8 {
+            return sio.cwd().readFileAlloc(alloc, path, 64 * 1024 * 1024);
+        }
+    }.read;
+    const poisonFresh = struct {
+        fn poison(alloc: std.mem.Allocator) !void {
+            var fresh_dir = try sio.cwd().openDir(".sla-cache/fresh", .{ .iterate = true });
+            defer fresh_dir.close();
+            var it = fresh_dir.iterate();
+            while (try it.next()) |entry| {
+                if (entry.kind != .file) continue;
+                if (!std.mem.endsWith(u8, entry.name, ".bin")) continue;
+                const path = try std.fmt.allocPrint(alloc, ".sla-cache/fresh/{s}", .{entry.name});
+                try sio.cwd().writeFile(.{ .sub_path = path, .data = "POISONED" });
+            }
+        }
+    }.poison;
+
+    // SA-text test input: populate, poison, then no_cache=false must
+    // serve the poison while no_cache=true recompiles clean.
+    const first = (try compileSlaSaTestInput(allocator, "poison.sla", stderr_fw.writer(), &.{}, false, false)) orelse return error.TestUnexpectedResult;
+    const first_bytes = try readOutput(allocator, first.path);
+    if (first.delete_after) sio.cwd().deleteFile(first.path) catch {};
+    const second = (try compileSlaSaTestInput(allocator, "poison.sla", stderr_fw.writer(), &.{}, false, false)) orelse return error.TestUnexpectedResult;
+    if (second.delete_after) sio.cwd().deleteFile(second.path) catch {};
+    try poisonFresh(allocator);
+
+    const served = (try compileSlaSaTestInput(allocator, "poison.sla", stderr_fw.writer(), &.{}, false, false)) orelse return error.TestUnexpectedResult;
+    const served_bytes = try readOutput(allocator, served.path);
+    if (served.delete_after) sio.cwd().deleteFile(served.path) catch {};
+    try std.testing.expectEqualStrings("POISONED", served_bytes);
+
+    const bypassed = (try compileSlaSaTestInput(allocator, "poison.sla", stderr_fw.writer(), &.{}, false, true)) orelse return error.TestUnexpectedResult;
+    const bypassed_bytes = try readOutput(allocator, bypassed.path);
+    if (bypassed.delete_after) sio.cwd().deleteFile(bypassed.path) catch {};
+    try std.testing.expectEqualStrings(first_bytes, bypassed_bytes);
+
+    // SAB test input: same gate, same fix, same discriminator.
+    const sab_first = (try compileSlaSabTestInput(allocator, "poison.sla", stderr_fw.writer(), &.{}, false, false)) orelse return error.TestUnexpectedResult;
+    const sab_first_bytes = try readOutput(allocator, sab_first.path);
+    if (sab_first.delete_after) sio.cwd().deleteFile(sab_first.path) catch {};
+    _ = (try compileSlaSabTestInput(allocator, "poison.sla", stderr_fw.writer(), &.{}, false, false)) orelse return error.TestUnexpectedResult;
+    try poisonFresh(allocator);
+
+    const sab_served = (try compileSlaSabTestInput(allocator, "poison.sla", stderr_fw.writer(), &.{}, false, false)) orelse return error.TestUnexpectedResult;
+    const sab_served_bytes = try readOutput(allocator, sab_served.path);
+    if (sab_served.delete_after) sio.cwd().deleteFile(sab_served.path) catch {};
+    try std.testing.expectEqualStrings("POISONED", sab_served_bytes);
+
+    const sab_bypassed = (try compileSlaSabTestInput(allocator, "poison.sla", stderr_fw.writer(), &.{}, false, true)) orelse return error.TestUnexpectedResult;
+    const sab_bypassed_bytes = try readOutput(allocator, sab_bypassed.path);
+    if (sab_bypassed.delete_after) sio.cwd().deleteFile(sab_bypassed.path) catch {};
+    try std.testing.expectEqualSlices(u8, sab_first_bytes, sab_bypassed_bytes);
+    try stderr_fw.writer().flush();
+}
+

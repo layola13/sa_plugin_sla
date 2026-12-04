@@ -726,9 +726,9 @@ pub fn runSlaCommandImpl(
         }
 
         const test_input = if (effectiveTestBackend(backend) == .sab)
-            (try compileSlaSabTestInput(allocator, file, stderr, extra_args, options.emit_sab_file)) orelse return 1
+            (try compileSlaSabTestInput(allocator, file, stderr, extra_args, options.emit_sab_file, noCacheFor(options, extra_args))) orelse return 1
         else
-            (try compileSlaSaTestInput(allocator, file, stderr, extra_args, options.emit_sab_file)) orelse return 1;
+            (try compileSlaSaTestInput(allocator, file, stderr, extra_args, options.emit_sab_file, noCacheFor(options, extra_args))) orelse return 1;
         defer {
             if (test_input.delete_after) sio.cwd().deleteFile(test_input.path) catch {};
         }

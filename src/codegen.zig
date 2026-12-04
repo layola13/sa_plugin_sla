@@ -6373,6 +6373,32 @@ pub const Codegen = struct {
     /// one recycled chunk). Returns the fresh copy register to push
     /// (the store consumes it), or null when no copy is owed or the
     /// copy machinery does not apply, keeping the baseline treatment.
+    /// DEF-BYTES-ARR: materialize an owned copy of a heap-handle
+    /// struct value held in a register, for array/slice index-assign.
+    /// Mirrors pushArgCopyMaterialization's copy logic but takes the
+    /// value register directly (no identifier gate): an array slot
+    /// must hold its own copy, whether the value came from a binding
+    /// (`arr[i] = b`), a call (`arr[i] = bytes_push(...)`) or a
+    /// loaded element (`arr[i] = [a, b][j]` -- the mk shape, where the
+    /// loaded pointer aliases a parameter that the callee exit frees).
+    /// Returns null when no copy is materializable (scalar, fresh temp
+    /// that the slot will own by move, or a type with no copy path).
+    fn copyMaterializationForValue(self: *Codegen, value_reg: []const u8, elem_ty: *const ast.Type) CodegenError!?[]const u8 {
+        if (self.vecElementPushConsumesSource(elem_ty)) return null;
+        if (!lowering_rules.isHeapHandleType(elem_ty)) return null;
+        const decl = self.structDeclForType(elem_ty) orelse return null;
+        if (decl.is_opaque or decl.is_union) return null;
+        if (self.typeHasCopyDerive(elem_ty)) {
+            const copied = try self.newTmp();
+            try self.genCopyValueInto(copied, value_reg, elem_ty);
+            return copied;
+        }
+        if (self.typeIsShallowCopyCallArgValue(elem_ty, 0)) {
+            return try self.genShallowCopyCallArgValue(value_reg, elem_ty);
+        }
+        return null;
+    }
+
     fn pushArgCopyMaterialization(self: *Codegen, arg: *const ast.Node, arg_reg: []const u8, elem_ty: *const ast.Type) CodegenError!?[]const u8 {
         if (arg.* != .identifier) return null;
         if (self.vecElementPushConsumesSource(elem_ty)) return null;
@@ -20351,11 +20377,39 @@ pub const Codegen = struct {
             const word = try self.inlinePodWordOfValue(val_reg);
             self.outPrint("    store {s}+0, {s} as u64\n", .{ addr.ptr, word }) catch return CodegenError.CodegenError;
             try self.emitForgetMovedValue(word);
-        } else {
-            self.outPrint("    store {s}+0, {s} as {s}\n", .{ addr.ptr, val_reg, typeString(addr.elem_ty) }) catch return CodegenError.CodegenError;
+            try self.finishIndexAddress(addr);
+            try self.finishStoredValueAfterSlotStore(value, addr.elem_ty, val_reg);
+            return;
         }
+        // DEF-BYTES-ARR: an array/slice slot must hold its own copy
+        // for a heap-handle/struct element -- the same copy the Vec
+        // index-assign owes such an element (DEF-VECSET-DEEP-COPY,
+        // CLASSB-DEF1). A plain store aliased the source record, and
+        // the source's owner freed it: in mk, `t8[t9] = [a, b][t9]`
+        // stored a parameter's Bytes pointer, then the callee exit
+        // freed a/b and the returned struct's array dangled (len read
+        // back 0). Materialize a copy here; the source is then freed
+        // normally by its owner and the slot holds its own copy.
+        const val_copy = try self.copyMaterializationForValue(val_reg, addr.elem_ty);
+        const store_reg = val_copy orelse val_reg;
+        self.outPrint("    store {s}+0, {s} as {s}\n", .{ addr.ptr, store_reg, typeString(addr.elem_ty) }) catch return CodegenError.CodegenError;
         try self.finishIndexAddress(addr);
-        try self.finishStoredValueAfterSlotStore(value, addr.elem_ty, val_reg);
+        if (val_copy != null) {
+            // The store consumed the fresh copy; the source binding
+            // was never touched and needs no settlement as a move --
+            // but a source the checker planned as a move is excluded
+            // from the function-exit cleanup, so its storage is dead
+            // and must be dropped here (same Form A reasoning as the
+            // Vec index-assign path).
+            try self.emitForgetMovedValue(store_reg);
+            if (self.storedIdentifierNeedsRelease(value, addr.elem_ty)) {
+                try self.emitRelease(val_reg);
+            } else {
+                try self.finishStoredValueAfterSlotStore(value, addr.elem_ty, val_reg);
+            }
+        } else {
+            try self.finishStoredValueAfterSlotStore(value, addr.elem_ty, val_reg);
+        }
     }
 
     fn genVecIndexRead(
@@ -22140,6 +22194,28 @@ pub const Codegen = struct {
                     .index => {
                         const address = try self.genIndexAddress(&borrow.expr.index_expr, hoisted_allocs, 32);
                         try self.rememberIndexAddressSource(address);
+                        // DEF-BYTES-ARR: a borrow of an array/slice
+                        // element that is a heap-handle struct (e.g. a
+                        // Bytes, whose record is a Vec<u8> handle)
+                        // denotes the record pointer stored in the slot,
+                        // not the slot address -- the slot holds the
+                        // handle word, and passing the slot address to a
+                        // &Bytes parameter made the callee read the
+                        // pointer bits as a Vec (len came back 0). Mirror
+                        // the CLASSB-DEF2 Vec-element borrow above: load
+                        // the handle word out of the slot. Primitive and
+                        // inline-POD elements live in the slot, so their
+                        // borrow stays the slot address.
+                        if (lowering_rules.isHeapHandleType(address.elem_ty) and !self.inlinePodElement(address.elem_ty)) {
+                            const rec = try self.newTmp();
+                            self.outPrint("    {s} = load {s}+0 as ptr\n", .{ rec, address.ptr }) catch return CodegenError.CodegenError;
+                            if (self.borrow_source_temps.get(address.ptr)) |source_temp| {
+                                self.borrow_source_temps.put(rec, source_temp) catch return CodegenError.OutOfMemory;
+                            }
+                            try self.emitRelease(address.ptr);
+                            try self.releaseIndexSlotBase(address);
+                            return rec;
+                        }
                         try self.releaseIndexSlotBase(address);
                         return address.ptr;
                     },

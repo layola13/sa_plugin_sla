@@ -1,0 +1,85 @@
+// DEF-BYTES-ARR regression (Muse DM 31537, Beacon G28 probe, same
+// family as DEF-BYTES-TOSTR): SLA arrays could not hold a Bytes
+// payload. Two shapes, both in the text backend:
+//   (1) An array literal or subscript assignment holding a Bytes left
+//       len 0: `&arr[i]` returned the slot address, but the slot holds
+//       a record pointer, so the callee read pointer bits as a Vec.
+//       Fixed in codegen.zig: a borrow of an array/slice element whose
+//       type is a heap handle loads the handle word out of the slot
+//       (mirror of the CLASSB-DEF2 Vec-element borrow).
+//   (2) A function returning a struct containing a Bytes array lost
+//       the payload: `t8[t9] = [a, b][t9]` stored a parameter's Bytes
+//       pointer, then the callee exit freed a/b and the returned
+//       struct's array dangled (len read back 0). Fixed in
+//       codegen.zig: an array/slice index-assign materializes an owned
+//       copy for a heap-handle/struct element (mirror of the
+//       DEF-VECSET-DEEP-COPY Vec rule).
+// On the pre-fix compiler, test 1 panics 61001 (A1 len 0) and test 2
+// panics 61012 (B len 0 0). The SAB backend already handled both
+// shapes; the mk while-loop form (minim_b) still trips a pre-existing
+// SAB trap 1015 (PhiStateConflict on sla__mk__param_0_a), which is a
+// separate SAB verifier issue, not this defect.
+//
+// Shapes: Beacon G28 list_eq_bytes.sla (esa list_eq_bytes positive
+// case, blocked on this fix): `f` uses [a] + subscript read;
+// `mk` returns MkOut { vals: [Bytes; 2], n: 2 }.
+@import "sa_std/io/print.sai"
+@import "sla_std/bytes.sla"
+
+struct MkOut {
+    vals: [Bytes; 2],
+    n: i64,
+}
+
+fn mk(a: Bytes, b: Bytes) -> MkOut {
+    let t8 = [bytes_new(), bytes_new()];
+    t8[0] = a;
+    t8[1] = b;
+    return MkOut { vals: t8, n: 2 };
+}
+
+@test "def-bytes-arr array literal and subscript assignment keep len"() {
+    // A1: array literal holding a Bytes.
+    let b = bytes_new();
+    let b1 = bytes_push(&b, (97u8));
+    let arr = [b1];
+    if bytes_len(&arr[0]) != 1 { panic(61001); };
+    // A2: subscript assignment into a Bytes array.
+    let c = bytes_new();
+    let c1 = bytes_push(&c, (98u8));
+    let arr2 = [bytes_new(), bytes_new()];
+    arr2[0] = c1;
+    if bytes_len(&arr2[0]) != 1 { panic(61002); };
+    // A3: subscript assignment via a temp array (the mk shape).
+    let d = bytes_new();
+    let d1 = bytes_push(&d, (99u8));
+    let e = bytes_new();
+    let e1 = bytes_push(&e, (100u8));
+    let arr3 = [bytes_new(), bytes_new()];
+    arr3[0] = [d1, e1][0];
+    arr3[1] = [d1, e1][1];
+    if bytes_len(&arr3[0]) != 1 { panic(61003); };
+    if bytes_len(&arr3[1]) != 1 { panic(61004); };
+    // Content check: the stored bytes are the pushed bytes, not
+    // empty or aliased.
+    let exp = bytes_new();
+    let expb = bytes_push(&exp, (97u8));
+    if !bytes_eq(&arr[0], &expb) { panic(61005); };
+}
+
+@test "def-bytes-arr struct holding a bytes array survives return"() {
+    let x = bytes_new();
+    let x1 = bytes_push(&x, (97u8));
+    let y = bytes_new();
+    let y1 = bytes_push(&y, (98u8));
+    let out = mk(x1, y1);
+    if out.n != 2 { panic(61011); };
+    if bytes_len(&out.vals[0]) != 1 { panic(61012); };
+    if bytes_len(&out.vals[1]) != 1 { panic(61013); };
+    let exp0 = bytes_new();
+    let exp0b = bytes_push(&exp0, (97u8));
+    let exp1 = bytes_new();
+    let exp1b = bytes_push(&exp1, (98u8));
+    if !bytes_eq(&out.vals[0], &exp0b) { panic(61014); };
+    if !bytes_eq(&out.vals[1], &exp1b) { panic(61015); };
+}

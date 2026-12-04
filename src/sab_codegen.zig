@@ -13042,13 +13042,29 @@ pub const Codegen = struct {
                 const target_reg = try self.genExpr(idx.target);
                 const index_reg = try self.genExpr(idx.index);
                 const value = try self.genExpr(assign.value);
+                // DEF-VECSET-UAF (Muse DM 31460): mirror the text
+                // backend's DEF-VECSET-DEEP-COPY -- a live-binding
+                // aggregate value must be materialized into a fresh
+                // copy before the slot stores it, or the slot aliases
+                // the binding and the binding's scope release frees
+                // the record the Vec holds (the derive-copy param
+                // shape: the callee exit frees the param's cell).
+                // Same CLASSB-DEF1 machinery push uses; returns null
+                // for scalars, fresh temps and ownership-transferring
+                // stores, leaving those paths unchanged.
+                const copy_reg = if (lowering_rules.vecLikeElementType(target_ty)) |et| try self.pushArgCopyMaterialization(value, et) else null;
+                const stored_value = copy_reg orelse value;
                 try self.emitStdSurfaceRule(rule, .{
                     .receiver = target_reg,
                     .index = index_reg,
-                    .value = value,
+                    .value = stored_value,
                     .elem_size = self.elementSlotSize(target_ty),
                     .elem_ty = try self.elementLoadType(target_ty),
                 });
+                if (copy_reg) |cr| {
+                    try self.emitConsumedMarker(cr);
+                    try self.markConsumed(cr);
+                }
                 try self.releaseNonLocalTemps(&.{ target_reg, index_reg, value });
                 try self.markAssignmentMovedSource(assign.target, assign.value);
                 try self.emitReplaceSourceNull(node);

@@ -732,6 +732,7 @@ fn runSlaFrontend(
         .imported_bodies_decl_only = options.load_reachable_imported_bodies_from_registry,
         .load_reachable_imported_bodies_from_registry = options.load_reachable_imported_bodies_from_registry,
         .decl_target = options.decl_target,
+        .no_cache = options.no_cache,
     }, &import_modules, &root_import_groups, &contract_imports, if (options.prune_for_test_codegen) tc else null) catch |err| {
         if (p.prescan_import_failure) |failed_import| {
             try stderr.print("Import Error: failed to resolve @import modules: FileNotFound: {s}\n", .{failed_import});
@@ -786,7 +787,7 @@ fn runSlaFrontend(
 
     stage_start = sio.nanoTimestamp();
     if (!options.prune_for_test_codegen) {
-        loadImportedContractsFromResolvedImportsForTarget(tc, allocator, contract_imports.items, options.decl_target) catch |err| {
+        loadImportedContractsFromResolvedImportsForTarget(tc, allocator, contract_imports.items, options.decl_target, options.no_cache) catch |err| {
             try stderr.print("Import Error: failed to load @import contracts: {}\n", .{err});
             return null;
         };
@@ -1190,6 +1191,7 @@ pub fn compileSlaSabTestInput(
         .test_filter = saTestFilterFromArgs(extra_args),
         .prune_for_test_codegen = true,
         .load_reachable_imported_bodies_from_registry = true,
+        .no_cache = plugin_cli.hasNoCacheArg(extra_args),
     })) orelse return null;
     if (!try writeSabFile(allocator, sab_out, sab_bytes, stderr)) return null;
     if (emit_sab_file) {
@@ -1217,6 +1219,7 @@ pub fn compileSlaSaTestInput(
         .test_filter = saTestFilterFromArgs(extra_args),
         .prune_for_test_codegen = true,
         .load_reachable_imported_bodies_from_registry = true,
+        .no_cache = plugin_cli.hasNoCacheArg(extra_args),
     })) orelse return null;
 
     sio.cwd().writeFile(.{ .sub_path = sa_out, .data = sa_code }) catch |err| {

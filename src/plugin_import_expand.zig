@@ -99,6 +99,7 @@ fn scanExpandedSourceImports(
     exclude_path: ?[]const u8,
     visited: *std.StringHashMap(void),
     decl_target: decl_materialize.DeclTarget,
+    no_cache: bool,
 ) anyerror!void {
     if (!expandedSourceMayContainImports(expanded_source)) return;
 
@@ -109,21 +110,26 @@ fn scanExpandedSourceImports(
         for (imports) |item| allocator.free(item);
         allocator.free(imports);
     };
-    if (exclude_path) |source_path| {
-        if (importListCachePath(allocator, source_path, expanded_source)) |cache_path| {
-            defer allocator.free(cache_path);
-            if (loadImportListCache(allocator, cache_path) catch null) |cached| {
-                owned_imports = cached;
-            } else {
-                const collected = try collectImportPathsFromExpandedSource(allocator, expanded_source);
-                owned_imports = collected;
-                storeImportListCache(cache_path, collected);
-            }
-        } else |_| {}
+    // `--no-cache`: never read the import-list index; the scan below
+    // runs instead. Fresh entries are still written back (cold-run
+    // equivalent), so only the load is skipped here.
+    if (!no_cache) {
+        if (exclude_path) |source_path| {
+            if (importListCachePath(allocator, source_path, expanded_source)) |cache_path| {
+                defer allocator.free(cache_path);
+                if (loadImportListCache(allocator, cache_path) catch null) |cached| {
+                    owned_imports = cached;
+                } else {
+                    const collected = try collectImportPathsFromExpandedSource(allocator, expanded_source);
+                    owned_imports = collected;
+                    storeImportListCache(cache_path, collected);
+                }
+            } else |_| {}
+        }
     }
     if (owned_imports) |imports| {
         for (imports) |child_import| {
-            try loadImportContractsRecursive(tc, allocator, import_dir, child_import, exclude_path, visited, decl_target);
+            try loadImportContractsRecursive(tc, allocator, import_dir, child_import, exclude_path, visited, decl_target, no_cache);
         }
         return;
     }
@@ -131,7 +137,7 @@ fn scanExpandedSourceImports(
     var lines = std.mem.splitScalar(u8, expanded_source, '\n');
     while (lines.next()) |line| {
         if (importPathFromLine(line)) |child_import| {
-            try loadImportContractsRecursive(tc, allocator, import_dir, child_import, exclude_path, visited, decl_target);
+            try loadImportContractsRecursive(tc, allocator, import_dir, child_import, exclude_path, visited, decl_target, no_cache);
         }
     }
 }
@@ -1067,7 +1073,7 @@ pub fn expandSlaImportsWithModuleTableUsingContractTypeChecker(
         var imported_macro_contract_imports = std.array_list.Managed(ResolvedImport).init(allocator);
         defer imported_macro_contract_imports.deinit();
         _ = try appendRootResolvedContractImports(&imported_macro_contract_imports, &imported_macro_contract_paths, root_import_groups.items);
-        try loadImportedContractsFromResolvedImportsForTarget(imported_macro_tc, allocator, imported_macro_contract_imports.items, options.decl_target);
+        try loadImportedContractsFromResolvedImportsForTarget(imported_macro_tc, allocator, imported_macro_contract_imports.items, options.decl_target, options.no_cache);
     }
     const imported_macros = if (options.prune_for_test_codegen) &imported_macro_tc.imported_macros else null;
 
@@ -1084,7 +1090,10 @@ pub fn expandSlaImportsWithModuleTableUsingContractTypeChecker(
             defer allocator.free(root_bytes);
             if (reachablePlanCachePath(allocator, source_file, root_bytes, ordered_modules.items, effective_options)) |plan_path| {
                 defer allocator.free(plan_path);
-                if (try tryLoadReachablePlan(allocator, plan_path, &reachable, &referenced_types)) {
+                // `--no-cache`: never read the reachable plan; the
+                // session below recomputes it (and still stores the
+                // fresh plan, cold-run equivalent).
+                if (!effective_options.no_cache and try tryLoadReachablePlan(allocator, plan_path, &reachable, &referenced_types)) {
                     used_reachable_plan_cache = true;
                     if (profile_enabled) {
                         std.debug.print(
@@ -1166,7 +1175,7 @@ pub fn expandSlaImportsWithModuleTableUsingContractTypeChecker(
                 &referenced_types,
             );
             if (imported_macro_contract_imports.items.len == 0) break;
-            try loadImportedContractsFromResolvedImportsForTarget(imported_macro_tc, allocator, imported_macro_contract_imports.items, options.decl_target);
+            try loadImportedContractsFromResolvedImportsForTarget(imported_macro_tc, allocator, imported_macro_contract_imports.items, options.decl_target, options.no_cache);
             if (reachability_session) |*session| {
                 _ = try session.refreshImportedMacros(ordered_modules.items);
                 try advanceReachabilitySessionWithLazyModuleDiscovery(
@@ -1379,6 +1388,7 @@ fn loadImportContractsRecursive(
     exclude_path: ?[]const u8,
     visited: *std.StringHashMap(void),
     decl_target: decl_materialize.DeclTarget,
+    no_cache: bool,
 ) !void {
     const resolved_imports = try resolveImportFiles(allocator, base_dir, import_path, exclude_path);
     for (resolved_imports) |resolved| {
@@ -1388,14 +1398,14 @@ fn loadImportContractsRecursive(
         const import_dir = std.fs.path.dirname(resolved.path) orelse base_dir;
         const expanded_raw = try source_expand.expandForModulePath(allocator, resolved.path, resolved.source);
         const expanded_source = try decl_materialize.materialize(allocator, expanded_raw, decl_target);
-        try scanExpandedSourceImports(tc, allocator, expanded_source, import_dir, resolved.path, visited, decl_target);
+        try scanExpandedSourceImports(tc, allocator, expanded_source, import_dir, resolved.path, visited, decl_target, no_cache);
 
         if (std.mem.endsWith(u8, resolved.path, ".sai")) {
             try tc.loadContracts(expanded_source, "");
         } else if (std.mem.endsWith(u8, resolved.path, ".sal")) {
             try tc.loadContracts("", expanded_source);
         }
-        try loadImportedMacrosFromExpandedSource(tc, allocator, expanded_source, resolved.output_path);
+        try loadImportedMacrosFromExpandedSource(tc, allocator, expanded_source, resolved.output_path, no_cache);
     }
 }
 
@@ -1406,6 +1416,7 @@ fn loadResolvedImportContractsRecursive(
     base_dir: []const u8,
     visited: *std.StringHashMap(void),
     decl_target: decl_materialize.DeclTarget,
+    no_cache: bool,
 ) !void {
     if (visited.contains(resolved.path)) return;
     try visited.put(resolved.path, {});
@@ -1415,7 +1426,7 @@ fn loadResolvedImportContractsRecursive(
     const expanded_source = try decl_materialize.materialize(allocator, expanded_raw, decl_target);
     const profile = plugin_compile_options.slaProfileEnabled(allocator);
     const t0 = if (profile) sio.nanoTimestamp() else 0;
-    try scanExpandedSourceImports(tc, allocator, expanded_source, import_dir, resolved.path, visited, decl_target);
+    try scanExpandedSourceImports(tc, allocator, expanded_source, import_dir, resolved.path, visited, decl_target, no_cache);
     const t1 = if (profile) sio.nanoTimestamp() else 0;
     if (std.mem.endsWith(u8, resolved.path, ".sai")) {
         try tc.loadContracts(expanded_source, "");
@@ -1423,7 +1434,7 @@ fn loadResolvedImportContractsRecursive(
         try tc.loadContracts("", expanded_source);
     }
     const t2 = if (profile) sio.nanoTimestamp() else 0;
-    try loadImportedMacrosFromExpandedSource(tc, allocator, expanded_source, resolved.output_path);
+    try loadImportedMacrosFromExpandedSource(tc, allocator, expanded_source, resolved.output_path, no_cache);
     if (profile and plugin_compile_options.slaProfileContractsEnabled(allocator)) {
         std.debug.print(
             "[sla-profile] contract detail {s}: scan={d}ms contracts={d}ms macros={d}ms\n",
@@ -1441,8 +1452,9 @@ pub fn loadImportedContractsFromResolvedImports(
     tc: *type_checker_mod.TypeChecker,
     allocator: std.mem.Allocator,
     imports: []const ResolvedImport,
+    no_cache: bool,
 ) !void {
-    return loadImportedContractsFromResolvedImportsForTarget(tc, allocator, imports, .native);
+    return loadImportedContractsFromResolvedImportsForTarget(tc, allocator, imports, .native, no_cache);
 }
 
 pub fn loadImportedContractsFromResolvedImportsForTarget(
@@ -1450,6 +1462,7 @@ pub fn loadImportedContractsFromResolvedImportsForTarget(
     allocator: std.mem.Allocator,
     imports: []const ResolvedImport,
     decl_target: decl_materialize.DeclTarget,
+    no_cache: bool,
 ) !void {
     var visited = std.StringHashMap(void).init(allocator);
     defer visited.deinit();
@@ -1464,7 +1477,7 @@ pub fn loadImportedContractsFromResolvedImportsForTarget(
         if (profile and plugin_compile_options.slaProfileContractsEnabled(allocator)) {
             std.debug.print("[sla-profile] load contract {s}\n", .{std.fs.path.basename(resolved.path)});
         }
-        try loadResolvedImportContractsRecursive(tc, allocator, resolved, base_dir, &visited, decl_target);
+        try loadResolvedImportContractsRecursive(tc, allocator, resolved, base_dir, &visited, decl_target, no_cache);
         loaded += 1;
     }
     if (profile) {
@@ -1481,6 +1494,7 @@ pub fn loadImportedContracts(
     program: *ast.Node,
     source_file: []const u8,
     decl_target: decl_materialize.DeclTarget,
+    no_cache: bool,
 ) !void {
     if (program.* != .program) return error.InvalidProgram;
 
@@ -1491,7 +1505,7 @@ pub fn loadImportedContracts(
     const source_abs = sio.cwd().realpathAlloc(allocator, source_file) catch source_file;
     for (program.program.decls) |decl| {
         if (decl.* == .import_decl) {
-            try loadImportContractsRecursive(tc, allocator, source_dir, decl.import_decl.path, source_abs, &visited, decl_target);
+            try loadImportContractsRecursive(tc, allocator, source_dir, decl.import_decl.path, source_abs, &visited, decl_target, no_cache);
         }
     }
 }

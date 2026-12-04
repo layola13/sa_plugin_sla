@@ -332,6 +332,10 @@ pub const SlaImportExpansionOptions = struct {
     /// expansion (C-upper); forwarded to the module table and to contract
     /// loading so imported sources reduce to the same variant as the root.
     decl_target: decl_materialize.DeclTarget = .native,
+    /// `--no-cache`: do not read any `.sla-cache` phase index (import
+    /// list, reachable plan, imported-macro index) for this expansion.
+    /// Fresh entries are still written back (cold-run equivalent).
+    no_cache: bool = false,
 };
 
 pub const SlaResolvedImportGroup = struct {

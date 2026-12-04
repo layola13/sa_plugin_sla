@@ -40,6 +40,7 @@ const runSlaStabilityCommand = plugin_cli.runSlaStabilityCommand;
 const writeCommandHelp = plugin_cli.writeCommandHelp;
 const parseSlaCliOptionsFrom = plugin_cli.parseSlaCliOptionsFrom;
 const parseSlaCliOptions = plugin_cli.parseSlaCliOptions;
+const hasNoCacheArg = plugin_cli.hasNoCacheArg;
 const saTestFilterFromArgs = plugin_cli.saTestFilterFromArgs;
 const defaultOutputPath = plugin_sab_paths.defaultOutputPath;
 const managedSabPath = plugin_sab_paths.managedSabPath;
@@ -1615,7 +1616,7 @@ test "sla test codegen keeps imported macro direct callee" {
     const prog = try parser.parseProgram();
     var macro_tc = type_checker_mod.TypeChecker.init(allocator);
     defer macro_tc.deinit();
-    try loadImportedContracts(&macro_tc, allocator, prog, "main.sla", .native);
+    try loadImportedContracts(&macro_tc, allocator, prog, "main.sla", .native, false);
     const imported_macro = macro_tc.imported_macros.get("TEST_IMPORTED_PAIR_SUM");
     try std.testing.expect(imported_macro != null);
     try std.testing.expectEqual(@as(usize, 1), imported_macro.?.direct_callees.len);
@@ -3412,7 +3413,7 @@ test "sla load imported macros parses already expanded source" {
 
     var macro_tc = type_checker_mod.TypeChecker.init(allocator);
     defer macro_tc.deinit();
-    try loadImportedContracts(&macro_tc, allocator, prog, "main.sla", .native);
+    try loadImportedContracts(&macro_tc, allocator, prog, "main.sla", .native, false);
 
     try std.testing.expect(macro_tc.imported_macros.get("EXPANDED_IMPORTED_MACRO") != null);
 }
@@ -3438,7 +3439,7 @@ test "sla contract loader fast paths macro free sources" {
     const allocator = arena.allocator();
     var tc = type_checker_mod.TypeChecker.init(allocator);
     defer tc.deinit();
-    try loadImportedMacrosFromExpandedSource(&tc, allocator, contract_only_source, "contract_only.sai");
+    try loadImportedMacrosFromExpandedSource(&tc, allocator, contract_only_source, "contract_only.sai", false);
     try std.testing.expectEqual(@as(usize, 0), tc.imported_macros.count());
 }
 
@@ -3475,7 +3476,7 @@ test "sla imported macro index cache ignores entries keyed without the compiler 
 
     var tc = type_checker_mod.TypeChecker.init(allocator);
     defer tc.deinit();
-    try loadImportedMacrosFromExpandedSource(&tc, allocator, expanded_source, "imported_macros.sa");
+    try loadImportedMacrosFromExpandedSource(&tc, allocator, expanded_source, "imported_macros.sa", false);
 
     try std.testing.expect(tc.imported_macros.get("POISON_MACRO") == null);
     try std.testing.expect(tc.imported_macros.get("STAMPED_MACRO") != null);
@@ -3551,7 +3552,7 @@ test "sla load contracts reuses resolved non-sla imports" {
 
     var tc = type_checker_mod.TypeChecker.init(allocator);
     defer tc.deinit();
-    try loadImportedContractsFromResolvedImports(&tc, allocator, contract_imports.items);
+    try loadImportedContractsFromResolvedImports(&tc, allocator, contract_imports.items, false);
 
     try std.testing.expect(tc.imported_macros.get("RESOLVED_IMPORT_MACRO") != null);
     try std.testing.expect(tc.extern_funcs.get("resolved_import_external") != null);
@@ -11573,4 +11574,107 @@ test "sla nested contract shim import is retained in generated SA" {
         std.debug.print("nested shim import missing from generated SA:\n{s}\n", .{sa_code});
     }
     try std.testing.expect(std.mem.indexOf(u8, sa_code, shim_line) != null);
+}
+
+test "sla --no-cache flag parses before and after the source file" {
+    // Before the source file: the pre-source parse consumes it.
+    const before = try parseSlaCliOptionsFrom(&.{ "sa", "sla", "build-exe", "--no-cache", "main.sla" }, "build-exe", 3);
+    try std.testing.expect(before.no_cache);
+    try std.testing.expectEqualStrings("main.sla", before.source_file.?);
+
+    // After the source file: it lands in the passthrough, where the
+    // command re-reads it via hasNoCacheArg.
+    const after = try parseSlaCliOptionsFrom(&.{ "sa", "sla", "build-exe", "main.sla", "--no-cache" }, "build-exe", 3);
+    try std.testing.expect(!after.no_cache);
+    try std.testing.expect(hasNoCacheArg(&.{ "main.sla", "--no-cache" }));
+    try std.testing.expect(!hasNoCacheArg(&.{"--release-fast"}));
+
+    // Absent everywhere: off.
+    const absent = try parseSlaCliOptionsFrom(&.{ "sa", "sla", "build", "main.sla" }, "build", 3);
+    try std.testing.expect(!absent.no_cache);
+
+    // The flag is plugin-consumed: it never reaches the host argv.
+    var argv = std.array_list.Managed([]const u8).init(std.testing.allocator);
+    defer argv.deinit();
+    try plugin_cli.appendBackendStrippedPassthrough(&argv, &.{ "--no-cache", "-o", "app" });
+    try std.testing.expectEqual(@as(usize, 2), argv.items.len);
+    try std.testing.expectEqualStrings("-o", argv.items[0]);
+    try std.testing.expectEqualStrings("app", argv.items[1]);
+}
+
+test "sla --no-cache bypasses a poisoned freshness gate entry" {
+    var original_cwd = try sio.cwd().openDir(".", .{});
+    defer original_cwd.close();
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var tdir: sio.Dir = .{ .inner = tmp.dir };
+
+    const fixture =
+        \\fn main() -> i32 {
+        \\    return 3;
+        \\};
+        \\
+    ;
+    try tdir.writeFile(.{ .sub_path = "poison.sla", .data = fixture });
+
+    try tdir.setAsCwd();
+    defer original_cwd.setAsCwd() catch {};
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var stderr_buf = std.array_list.Managed(u8).init(std.testing.allocator);
+    defer stderr_buf.deinit();
+    var stderr_fw = sio.ForwardWriter(sio.ManagedWriter).init(sio.managedWriter(&stderr_buf));
+
+    const out = "poison.sa";
+    const first = (try compileSlaToSaStringWithOptions(allocator, "poison.sla", out, stderr_fw.writer(), .{})) orelse {
+        try stderr_fw.writer().flush();
+        std.debug.print("{s}", .{stderr_buf.items});
+        return error.TestUnexpectedResult;
+    };
+    // A second compile must populate the freshness entry.
+    const second = (try compileSlaToSaStringWithOptions(allocator, "poison.sla", out, stderr_fw.writer(), .{})) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings(first, second);
+
+    // Poison every recorded fresh artifact: the gate serves artifact
+    // bytes without re-hashing them, so a corrupted entry is served
+    // verbatim to a plain compile.
+    var fresh_names = std.array_list.Managed([]const u8).init(allocator);
+    defer fresh_names.deinit();
+    {
+        var fresh_dir = try sio.cwd().openDir(".sla-cache/fresh", .{ .iterate = true });
+        defer fresh_dir.close();
+        var it = fresh_dir.iterate();
+        while (try it.next()) |entry| {
+            if (entry.kind != .file) continue;
+            if (!std.mem.endsWith(u8, entry.name, ".bin")) continue;
+            try fresh_names.append(try allocator.dupe(u8, entry.name));
+        }
+    }
+    try std.testing.expect(fresh_names.items.len != 0);
+    for (fresh_names.items) |name| {
+        const path = try std.fmt.allocPrint(allocator, ".sla-cache/fresh/{s}", .{name});
+        try sio.cwd().writeFile(.{ .sub_path = path, .data = "POISONED" });
+    }
+
+    const served = (try compileSlaToSaStringWithOptions(allocator, "poison.sla", out, stderr_fw.writer(), .{})) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("POISONED", served);
+
+    // With --no-cache the poison is ignored: the result is a real
+    // recompile, identical to a cold run with the cache deleted.
+    const bypassed = (try compileSlaToSaStringWithOptions(allocator, "poison.sla", out, stderr_fw.writer(), .{ .no_cache = true })) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings(first, bypassed);
+
+    // Cold run: drop every fresh entry and compile again.
+    for (fresh_names.items) |name| {
+        const bin_path = try std.fmt.allocPrint(allocator, ".sla-cache/fresh/{s}", .{name});
+        sio.cwd().deleteFile(bin_path) catch {};
+        const stem = name[0 .. name.len - ".bin".len];
+        const json_path = try std.fmt.allocPrint(allocator, ".sla-cache/fresh/{s}.json", .{stem});
+        sio.cwd().deleteFile(json_path) catch {};
+    }
+    const cold = (try compileSlaToSaStringWithOptions(allocator, "poison.sla", out, stderr_fw.writer(), .{})) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings(first, cold);
+    try stderr_fw.writer().flush();
 }

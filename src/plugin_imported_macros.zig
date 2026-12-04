@@ -313,13 +313,19 @@ pub fn loadImportedMacrosFromExpandedSource(
     allocator: std.mem.Allocator,
     expanded_source: []const u8,
     import_path: ?[]const u8,
+    no_cache: bool,
 ) !void {
     if (!expandedSourceMayContainImportedMacros(expanded_source)) return;
-    if (import_path) |path| {
-        const cache_path = macroIndexCachePath(allocator, path, expanded_source) catch null;
-        if (cache_path) |cp| {
-            defer allocator.free(cp);
-            if (try tryLoadImportedMacrosFromCache(tc, allocator, cp, import_path)) return;
+    // `--no-cache`: never read the macro index; the scan below runs
+    // instead. Fresh entries are still written back (cold-run
+    // equivalent), so only the load is skipped here.
+    if (!no_cache) {
+        if (import_path) |path| {
+            const cache_path = macroIndexCachePath(allocator, path, expanded_source) catch null;
+            if (cache_path) |cp| {
+                defer allocator.free(cp);
+                if (try tryLoadImportedMacrosFromCache(tc, allocator, cp, import_path)) return;
+            }
         }
     }
     var cache_records = std.array_list.Managed([]const u8).init(allocator);
@@ -397,9 +403,9 @@ pub fn loadImportedMacrosFromExpandedSource(
     }
 }
 
-pub fn loadImportedMacros(tc: *type_checker_mod.TypeChecker, allocator: std.mem.Allocator, source: []const u8, import_path: ?[]const u8) !void {
+pub fn loadImportedMacros(tc: *type_checker_mod.TypeChecker, allocator: std.mem.Allocator, source: []const u8, import_path: ?[]const u8, no_cache: bool) !void {
     const expanded_source = try source_expand.expand(allocator, source);
-    try loadImportedMacrosFromExpandedSource(tc, allocator, expanded_source, import_path);
+    try loadImportedMacrosFromExpandedSource(tc, allocator, expanded_source, import_path, no_cache);
 }
 
 test "macro index cache path carries the compiler stamp" {

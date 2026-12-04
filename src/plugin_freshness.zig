@@ -244,6 +244,12 @@ pub fn tryLoadFreshArtifact(
     options: SlaCompileOptions,
     output_file: ?[]const u8,
 ) ?[]u8 {
+    // `--no-cache` bypasses the gate exactly like
+    // SLA_NO_FRESHNESS_CACHE=1, for this call only. (The store side
+    // intentionally keeps writing fresh entries: a --no-cache run
+    // leaves the same cache a cold run after deleting `.sla-cache`
+    // would. See SlaCompileOptions.no_cache.)
+    if (options.no_cache) return null;
     if (gateDisabled(allocator)) return null;
 
     if (brokerCtx()) |ctx| {

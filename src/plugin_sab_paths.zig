@@ -110,6 +110,9 @@ pub fn appendSabWorkspacePassthrough(argv: *std.array_list.Managed([]const u8), 
     while (idx < args.len) : (idx += 1) {
         const arg = args[idx];
         if (std.mem.eql(u8, arg, "--emit-sab") or std.mem.eql(u8, arg, "--emit-sab-file")) continue;
+        // `--no-cache` is plugin-consumed; the host gets
+        // `--no-incremental` instead (appended by the caller).
+        if (std.mem.eql(u8, arg, "--no-cache")) continue;
         if (std.mem.eql(u8, arg, "--sab-out")) {
             idx += 1;
             continue;

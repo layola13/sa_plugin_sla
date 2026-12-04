@@ -26,11 +26,9 @@ const appendDefaultJobsAuto = plugin_cli.appendDefaultJobsAuto;
 const appendCompiledSaTestPassthrough = plugin_cli.appendCompiledSaTestPassthrough;
 const resolveSaExecutable = host_paths.resolveSaExecutable;
 const appendSabWorkspacePassthrough = plugin_sab_paths.appendSabWorkspacePassthrough;
-const compileSlaFileToSab = plugin_compile.compileSlaFileToSab;
 const compileSlaFileToSabWithOptions = plugin_compile.compileSlaFileToSabWithOptions;
 const compileSlaSaTestInput = plugin_compile.compileSlaSaTestInput;
 const compileSlaSabTestInput = plugin_compile.compileSlaSabTestInput;
-const compileSlaToSaString = plugin_compile.compileSlaToSaString;
 const compileSlaToSaStringWithOptions = plugin_compile.compileSlaToSaStringWithOptions;
 const defaultOutputPath = plugin_sab_paths.defaultOutputPath;
 const expandSlaImportsWithModuleTable = plugin_import_expand.expandSlaImportsWithModuleTable;
@@ -43,6 +41,8 @@ const parseSabOutFileArg = plugin_sab_paths.parseSabOutFileArg;
 const parseSlaCliOptions = plugin_cli.parseSlaCliOptions;
 const parseSlaCliOptionsFrom = plugin_cli.parseSlaCliOptionsFrom;
 const parseTestBackendFromArgs = plugin_cli.parseTestBackendFromArgs;
+const hasNoCacheArg = plugin_cli.hasNoCacheArg;
+const hasNoIncrementalArg = plugin_cli.hasNoIncrementalArg;
 const TestBackend = plugin_cli.TestBackend;
 const effectiveTestBackend = plugin_cli.effectiveTestBackend;
 const appendBackendStrippedPassthrough = plugin_cli.appendBackendStrippedPassthrough;
@@ -66,6 +66,20 @@ fn buildExeCompileOptions() plugin_compile_options.SlaCompileOptions {
     return .{
         .load_reachable_imported_bodies_from_registry = true,
     };
+}
+
+/// `--no-cache` for one invocation: the pre-source parse plus any
+/// post-source occurrence (users write flags after the file, where
+/// they land in the host passthrough).
+fn noCacheFor(options: plugin_cli.SlaCliOptions, extra_args: []const []const u8) bool {
+    return options.no_cache or hasNoCacheArg(extra_args);
+}
+
+/// Pass the cache-off intent to the host build/test subprocess: the
+/// host spelling is `--no-incremental`. Skipped when the user already
+/// passed it, so the flag is never duplicated.
+fn appendHostNoIncremental(argv: *std.array_list.Managed([]const u8), extra_args: []const []const u8, no_cache: bool) !void {
+    if (no_cache and !hasNoIncrementalArg(extra_args)) try argv.append("--no-incremental");
 }
 
 fn buildWasmCompileOptions() plugin_compile_options.SlaCompileOptions {
@@ -150,8 +164,9 @@ fn runSabBuildCommand(
     const allocator = arena.allocator();
 
     const file = (try resolveSlaInputFile(allocator, stderr, options)) orelse return 1;
+    const extra_args = args[options.passthrough_start..];
     const managed_out = try managedSabPath(allocator, file);
-    const sab_bytes = (try compileSlaFileToSab(allocator, file, managed_out, stderr)) orelse return 1;
+    const sab_bytes = (try compileSlaFileToSabWithOptions(allocator, file, managed_out, stderr, .{ .no_cache = noCacheFor(options, extra_args) })) orelse return 1;
     const managed_path = (try writeManagedSab(allocator, file, sab_bytes, stderr)) orelse return 1;
 
     if (parseOutFileArg(args, option_start)) |final_out| {
@@ -189,8 +204,11 @@ fn runSabWorkspaceCommand(
 
     const file = (try resolveWorkspaceSourcePath(allocator, stderr, options.package_name)) orelse return 1;
     const extra_args = args[options.passthrough_start..];
+    const no_cache = noCacheFor(options, extra_args);
+    var compile_options = buildExeCompileOptions();
+    compile_options.no_cache = no_cache;
     const managed_out = try managedSabPath(allocator, file);
-    const sab_bytes = (try compileSlaFileToSabWithOptions(allocator, file, managed_out, stderr, buildExeCompileOptions())) orelse return 1;
+    const sab_bytes = (try compileSlaFileToSabWithOptions(allocator, file, managed_out, stderr, compile_options)) orelse return 1;
     const managed_path = (try writeManagedSab(allocator, file, sab_bytes, stderr)) orelse return 1;
 
     if (parseSabOutFileArg(args, option_start)) |sab_out| {
@@ -205,6 +223,7 @@ fn runSabWorkspaceCommand(
     try argv.append("build-exe");
     try argv.append(managed_path);
     try appendSabWorkspacePassthrough(&argv, extra_args);
+    try appendHostNoIncremental(&argv, extra_args, no_cache);
 
     var child = sio.Child.init(argv.items, allocator);
     const term = child.spawnAndWait() catch |err| {
@@ -226,6 +245,14 @@ fn runSabDisasmCommand(
     if (option_start >= args.len or isHelpArg(args[option_start])) {
         try writeCommandHelp(stderr, "sab disasm");
         return if (option_start < args.len) 0 else 1;
+    }
+    // `sab disasm` reads an existing .sab file and compiles nothing,
+    // so --no-cache has no meaning here: reject it loudly instead of
+    // silently ignoring it.
+    if (hasNoCacheArg(args[option_start..])) {
+        try stderr.writeAll("Error: --no-cache only applies to commands that compile; sab disasm reads an existing .sab file and uses no cache\n");
+        try writeCommandHelp(stderr, "sab disasm");
+        return 1;
     }
 
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
@@ -316,6 +343,8 @@ pub fn runSlaCommandImpl(
         try stderr.writeAll("  Frontend output is reused from the host frontend cache and .sla-cache,\n");
         try stderr.writeAll("  on by default. Set SLA_NO_FRESHNESS_CACHE=1 to bypass the freshness\n");
         try stderr.writeAll("  gate, or delete .sla-cache (or run `sa cache clean --all`) for a cold run.\n");
+        try stderr.writeAll("  Pass --no-cache to any compiling sa sla command to bypass every cache\n");
+        try stderr.writeAll("  for one run; host builds also get --no-incremental.\n");
         return 0;
     }
     if (std.mem.eql(u8, cmd, "init")) {
@@ -370,7 +399,8 @@ pub fn runSlaCommandImpl(
             }
         };
 
-        const sa_code = (try compileSlaToSaString(allocator, file, final_out, stderr)) orelse return 1;
+        const extra_args = args[options.passthrough_start..];
+        const sa_code = (try compileSlaToSaStringWithOptions(allocator, file, final_out, stderr, .{ .no_cache = noCacheFor(options, extra_args) })) orelse return 1;
 
         sio.cwd().writeFile(.{ .sub_path = final_out, .data = sa_code }) catch |err| {
             try stderr.print("File Error: failed to write output {s}: {}\n", .{ final_out, err });
@@ -400,7 +430,10 @@ pub fn runSlaCommandImpl(
             try writeCommandHelp(stderr, cmd);
             return 1;
         };
-        const intermediate = (try compileBuildIntermediate(allocator, file, stderr, buildExeCompileOptions(), backend, options.emit_sab_file)) orelse return 1;
+        const no_cache = noCacheFor(options, extra_args);
+        var compile_options = buildExeCompileOptions();
+        compile_options.no_cache = no_cache;
+        const intermediate = (try compileBuildIntermediate(allocator, file, stderr, compile_options, backend, options.emit_sab_file)) orelse return 1;
 
         var argv = std.array_list.Managed([]const u8).init(allocator);
         try argv.append(resolveSaExecutable(allocator));
@@ -410,6 +443,7 @@ pub fn runSlaCommandImpl(
             try writeCommandHelp(stderr, cmd);
             return 1;
         };
+        try appendHostNoIncremental(&argv, extra_args, no_cache);
         try appendDefaultJobsAuto(&argv, extra_args);
 
         var child = sio.Child.init(argv.items, allocator);
@@ -444,11 +478,13 @@ pub fn runSlaCommandImpl(
         const file = (try resolveSlaInputFile(allocator, stderr, options)) orelse return 1;
         const extra_args = args[options.passthrough_start..];
 
-        const compile_options = if (std.mem.eql(u8, cmd, "build-wasm")) buildWasmCompileOptions() else buildExeCompileOptions();
+        var compile_options = if (std.mem.eql(u8, cmd, "build-wasm")) buildWasmCompileOptions() else buildExeCompileOptions();
         const backend = parseTestBackendFromArgs(extra_args, options.test_backend) catch {
             try writeCommandHelp(stderr, cmd);
             return 1;
         };
+        const no_cache = noCacheFor(options, extra_args);
+        compile_options.no_cache = no_cache;
         const intermediate = (try compileBuildIntermediate(allocator, file, stderr, compile_options, backend, options.emit_sab_file)) orelse return 1;
 
         var argv = std.array_list.Managed([]const u8).init(allocator);
@@ -459,6 +495,7 @@ pub fn runSlaCommandImpl(
             try writeCommandHelp(stderr, cmd);
             return 1;
         };
+        try appendHostNoIncremental(&argv, extra_args, no_cache);
         try appendDefaultJobsAuto(&argv, extra_args);
 
         var child = sio.Child.init(argv.items, allocator);
@@ -496,7 +533,10 @@ pub fn runSlaCommandImpl(
             try writeCommandHelp(stderr, cmd);
             return 1;
         };
-        const intermediate = (try compileBuildIntermediate(allocator, file, stderr, buildExeCompileOptions(), backend, options.emit_sab_file)) orelse return 1;
+        const no_cache = noCacheFor(options, extra_args);
+        var compile_options = buildExeCompileOptions();
+        compile_options.no_cache = no_cache;
+        const intermediate = (try compileBuildIntermediate(allocator, file, stderr, compile_options, backend, options.emit_sab_file)) orelse return 1;
 
         var argv = std.array_list.Managed([]const u8).init(allocator);
         try argv.append(resolveSaExecutable(allocator));
@@ -506,6 +546,7 @@ pub fn runSlaCommandImpl(
             try writeCommandHelp(stderr, cmd);
             return 1;
         };
+        try appendHostNoIncremental(&argv, extra_args, no_cache);
         try appendDefaultJobsAuto(&argv, extra_args);
 
         var child = sio.Child.init(argv.items, allocator);
@@ -590,6 +631,7 @@ pub fn runSlaCommandImpl(
         const expanded_prog = expandSlaImportsWithModuleTable(allocator, prog, file, &primary_decls, .{
             .imported_bodies_decl_only = true,
             .include_all_imported_decls = true,
+            .no_cache = noCacheFor(options, args[options.passthrough_start..]),
         }, &import_modules, &root_import_groups, &contract_imports) catch |err| {
             if (p.prescan_import_failure) |failed_import| {
                 try stderr.print("Import Error: failed to resolve @import modules: FileNotFound: {s}\n", .{failed_import});
@@ -636,7 +678,7 @@ pub fn runSlaCommandImpl(
         var tc = type_checker_mod.TypeChecker.init(allocator);
         defer tc.deinit();
 
-        loadImportedContractsFromResolvedImports(&tc, allocator, contract_imports.items) catch |err| {
+        loadImportedContractsFromResolvedImports(&tc, allocator, contract_imports.items, noCacheFor(options, args[options.passthrough_start..])) catch |err| {
             try stderr.print("Import Error: failed to load @import contracts: {}\n", .{err});
             return 1;
         };
@@ -699,6 +741,7 @@ pub fn runSlaCommandImpl(
             try writeCommandHelp(stderr, cmd);
             return 1;
         };
+        try appendHostNoIncremental(&argv, extra_args, noCacheFor(options, extra_args));
 
         var child = sio.Child.init(argv.items, allocator);
         const term = child.spawnAndWait() catch |err| {

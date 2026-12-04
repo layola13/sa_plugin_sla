@@ -18,6 +18,14 @@ pub const SlaCompileOptions = struct {
     prune_for_test_codegen: bool = false,
     prune_for_entry_function: ?[]const u8 = null,
     load_reachable_imported_bodies_from_registry: bool = false,
+    /// `--no-cache` (DM 31753, user-unblocked): one switch turns every
+    /// SLA cache off for this invocation — the freshness gate is
+    /// bypassed and the `.sla-cache` imports/macros/reachable indexes
+    /// are not read (fresh entries are still written back, so the run
+    /// leaves the same cache a cold run after deleting `.sla-cache`
+    /// would). The `SLA_NO_FRESHNESS_CACHE` environment variable stays
+    /// as the global equivalent; the flag wins for a single call.
+    no_cache: bool = false,
 };
 
 pub fn defaultSlaCompileOptions() SlaCompileOptions {

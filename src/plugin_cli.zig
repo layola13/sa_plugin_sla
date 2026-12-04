@@ -15,6 +15,10 @@ pub const SlaCliOptions = struct {
     passthrough_start: usize,
     help_requested: bool = false,
     emit_sab_file: bool = false,
+    /// `--no-cache` seen before the source file. Flags after the
+    /// source file land in the passthrough instead; use
+    /// `hasNoCacheArg` on those.
+    no_cache: bool = false,
     /// Requested compiler backend (`--test-backend`); `.auto` is the
     /// default policy and resolves via `effectiveTestBackend`.
     test_backend: TestBackend = .auto,
@@ -71,8 +75,31 @@ pub fn appendBackendStrippedPassthrough(argv: *std.array_list.Managed([]const u8
             continue;
         }
         if (std.mem.startsWith(u8, arg, "--test-backend=")) continue;
+        // `--no-cache` is plugin-consumed; the host gets
+        // `--no-incremental` instead (appended by the caller when the
+        // flag is set), never this spelling.
+        if (std.mem.eql(u8, arg, "--no-cache")) continue;
         try argv.append(arg);
     }
+}
+
+/// True when `args` carry the `--no-cache` flag (exact match). Used
+/// for flags that arrive after the source file, where they land in
+/// the host passthrough instead of the pre-source parse — and for the
+/// host argv, where `--no-cache` must be stripped (the host spell is
+/// `--no-incremental`).
+pub fn hasNoCacheArg(args: []const []const u8) bool {
+    for (args) |arg| {
+        if (std.mem.eql(u8, arg, "--no-cache")) return true;
+    }
+    return false;
+}
+
+pub fn hasNoIncrementalArg(args: []const []const u8) bool {
+    for (args) |arg| {
+        if (std.mem.eql(u8, arg, "--no-incremental")) return true;
+    }
+    return false;
 }
 
 pub fn parseTestBackendFromArgs(args: []const []const u8, default_backend: TestBackend) !TestBackend {
@@ -134,6 +161,7 @@ fn appendSaTestPassthroughInternal(argv: *std.array_list.Managed([]const u8), ar
             continue;
         }
         if (std.mem.startsWith(u8, arg, "--test-backend=")) continue;
+        if (std.mem.eql(u8, arg, "--no-cache")) continue;
         if (filter_mode == .strip_filter and std.mem.eql(u8, arg, "--filter")) {
             idx += 1;
             if (idx >= args.len) return error.InvalidFormat;
@@ -439,6 +467,8 @@ pub fn writeCommandHelp(writer: *std.Io.Writer, command: []const u8) !void {
             try writer.writeAll("  --test-backend auto|sab|sa\n");
             try writer.writeAll("                          Select compiler backend; default auto uses SA text, sab opts into SAB\n");
         }
+        try writer.writeAll("  --no-cache              Bypass every SLA cache for this run: the freshness gate\n");
+        try writer.writeAll("                          and .sla-cache indexes are not read; host builds also get --no-incremental\n");
         if (std.mem.eql(u8, command, "sab build")) {
             try writer.writeAll("  -o, --out <file.sab>    Also write SAB output file; default uses .sla-cache/sab/\n");
         }
@@ -466,6 +496,10 @@ pub fn parseSlaCliOptionsFrom(args: []const []const u8, command: []const u8, sta
         }
         if (std.mem.eql(u8, arg, "--emit-sab") or std.mem.eql(u8, arg, "--emit-sab-file")) {
             options.emit_sab_file = true;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--no-cache")) {
+            options.no_cache = true;
             continue;
         }
         if (commandSelectsTestBackend(command) and std.mem.startsWith(u8, arg, "--test-backend=")) {

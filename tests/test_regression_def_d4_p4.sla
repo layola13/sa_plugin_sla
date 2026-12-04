@@ -1,0 +1,115 @@
+// DEF-D4 (regexp parse_right_paren double-free) regression corpus.
+//
+// Shape: a Vec index read of a Copy struct into locals (`let re1 =
+// p.stack[n-1]; let re2 = p.stack[n-2];`) that drop while the source
+// Vec is still live, then the source Vec is read back. This is the
+// swap_vertical_bar shape from go_regexp_syntax_parse: on the pre-fix
+// plugin (before 8683a96d) the index read did a plain pointer copy, so
+// the locals' drop freed the elements' inner buffers and the read-back
+// saw 0/0 (then double-free, rc=134); on the fixed plugin the index
+// read deep-clones (VEC_CLONE) and the read-back is correct.
+//
+// Judged by `sa sla test tests/test_regression_def_d4_p4.sla`
+// (runtime crash, not check-time: `sla check` passes on both sides).
+// P4 verified: pin plugin rc=134 + read-back 0/0, main 100/100 correct.
+// P4s verified: main 100/100 rounds correct.
+//
+// Fix: plugin 8683a96d "DEF-D5: clone-on-extract for Vec index reads"
+// (cloneBorrowedHandleFieldValue extended from .field_expr to
+// .index_expr, codegen.zig + sab_codegen.zig).
+struct R3 {
+    id: i64,
+    op: i64,
+    sub: Vec<R3>,
+    rune: Vec<i64>,
+    name: Vec<u8>,
+}
+
+struct P3 {
+    stack: Vec<R3>,
+}
+
+fn r3_swap_vb(p: &P3) -> bool {
+    let n = len(p.stack);
+    if n >= 2 {
+        let re1 = p.stack[n - 1];
+        let re2 = p.stack[n - 2];
+        if re2.op == 999 {
+            return true;
+        };
+    };
+    return false;
+}
+
+fn p4_stack() -> P3 {
+    let p = P3 { stack: Vec::new() };
+    let lp = R3 { id: 1, op: 900, sub: Vec::new(), rune: Vec::new(), name: Vec::new() };
+    p.stack.push(lp);
+    let lit = R3 { id: 2, op: 10, sub: Vec::new(), rune: Vec::new(), name: Vec::new() };
+    lit.rune.push(97);
+    lit.name.push(65u8);
+    p.stack.push(lit);
+    return p;
+}
+
+@test "d4 p4 swap_vertical_bar index-read clone"() {
+    let p = p4_stack();
+    let swapped = r3_swap_vb(&p);
+    if swapped {
+        panic(1);
+    };
+    let got_rune = p.stack[1].rune[0];
+    if got_rune != 97 {
+        panic(2);
+    };
+    let got_name = p.stack[1].name[0];
+    if got_name != 65 {
+        panic(3);
+    };
+}
+
+fn p4s_one_round(i: i64) -> i64 {
+    let p = P3 { stack: Vec::new() };
+    let lp = R3 { id: i, op: 900, sub: Vec::new(), rune: Vec::new(), name: Vec::new() };
+    p.stack.push(lp);
+    let lit = R3 { id: i, op: 10, sub: Vec::new(), rune: Vec::new(), name: Vec::new() };
+    lit.rune.push(97 + (i % 26));
+    lit.name.push((65 + (i % 26)) as u8);
+    p.stack.push(lit);
+    let swapped = r3_swap_vb(&p);
+    if swapped {
+        return 1;
+    };
+    // Churn the allocator between the swap and the read-back, so a
+    // freed-but-not-yet-reused buffer cannot pass by luck.
+    let tmp = Vec::new();
+    let k = 0;
+    while k < 20 {
+        tmp.push(k);
+        k = k + 1;
+    }
+    let got_rune = p.stack[1].rune[0];
+    if got_rune != 97 + (i % 26) {
+        return 2;
+    };
+    let got_name = p.stack[1].name[0];
+    if got_name != 65 + (i % 26) {
+        return 3;
+    };
+    return 0;
+}
+
+@test "d4 p4s swap_vertical_bar index-read clone x100"() {
+    let i = 0;
+    while i < 100 {
+        let rc = p4s_one_round(i);
+        if rc != 0 {
+            panic(10 + rc);
+        };
+        i = i + 1;
+    }
+}
+
+fn main() -> i32 {
+    return 0;
+}

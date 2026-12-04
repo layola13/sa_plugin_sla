@@ -4427,6 +4427,24 @@ pub const Codegen = struct {
                         try self.emitPrintlnNewline();
                         return;
                     }
+                    // DEF-BYTES-TOSTR: a single `Str` argument prints
+                    // its bytes (load ptr/len fields, print range).
+                    if (self.isStrStructType(ty)) {
+                        const str_reg = try self.genExpr(arg, hoisted_allocs);
+                        const ptr_u64_reg = try self.newTmp();
+                        const len_reg = try self.newTmp();
+                        const ptr_reg = try self.newTmp();
+                        self.outPrint("    {s} = load {s}+0 as u64\n", .{ ptr_u64_reg, str_reg }) catch return CodegenError.CodegenError;
+                        self.outPrint("    {s} = load {s}+8 as u64\n", .{ len_reg, str_reg }) catch return CodegenError.CodegenError;
+                        self.outPrint("    {s} = {s} as ptr\n", .{ ptr_reg, ptr_u64_reg }) catch return CodegenError.CodegenError;
+                        self.outPrint("    call @sa_print_bytes(&{s}, {s})\n", .{ ptr_reg, len_reg }) catch return CodegenError.CodegenError;
+                        try self.emitRelease(ptr_reg);
+                        try self.emitRelease(len_reg);
+                        try self.emitRelease(ptr_u64_reg);
+                        if (callArgNeedsRelease(arg)) try self.emitRelease(str_reg);
+                        try self.emitPrintlnNewline();
+                        return;
+                    }
                     const plan = lowering_rules.planPrintlnArg(ty);
                     if (plan.borrowedPrimitive()) |inner_ty| {
                         const ptr_reg = try self.genExpr(arg, hoisted_allocs);
@@ -4534,6 +4552,25 @@ pub const Codegen = struct {
                         try self.emitRelease(ptr_reg);
                         try self.emitRelease(len_reg);
                         if (callArgNeedsRelease(arg)) try self.emitRelease(slice_reg);
+                        i += 2;
+                        continue;
+                    }
+
+                    // DEF-BYTES-TOSTR: a `Str` struct prints its bytes
+                    // (load ptr/len fields, print the byte range).
+                    if (self.isStrStructType(ty)) {
+                        const str_reg = try self.genExpr(arg, hoisted_allocs);
+                        const ptr_u64_reg = try self.newTmp();
+                        const len_reg = try self.newTmp();
+                        const ptr_reg = try self.newTmp();
+                        self.outPrint("    {s} = load {s}+0 as u64\n", .{ ptr_u64_reg, str_reg }) catch return CodegenError.CodegenError;
+                        self.outPrint("    {s} = load {s}+8 as u64\n", .{ len_reg, str_reg }) catch return CodegenError.CodegenError;
+                        self.outPrint("    {s} = {s} as ptr\n", .{ ptr_reg, ptr_u64_reg }) catch return CodegenError.CodegenError;
+                        self.outPrint("    call @sa_print_bytes(&{s}, {s})\n", .{ ptr_reg, len_reg }) catch return CodegenError.CodegenError;
+                        try self.emitRelease(ptr_reg);
+                        try self.emitRelease(len_reg);
+                        try self.emitRelease(ptr_u64_reg);
+                        if (callArgNeedsRelease(arg)) try self.emitRelease(str_reg);
                         i += 2;
                         continue;
                     }
@@ -5756,6 +5793,26 @@ pub const Codegen = struct {
         try self.emitRelease(ptr_reg);
     }
 
+    /// DEF-BYTES-TOSTR (Muse DM 31436): is this the sla_std `Str`
+    /// struct ({ ptr: u64, len: u64 })? A Str is NOT a `String`
+    /// (isFormatStringType/isStringLikeType both say no), so a
+    /// `println("{}", str)` arg used to fall through to
+    /// emitFormatPushValue, whose debugFormatSuffix returns null for
+    /// a struct and fails with a bare CodegenError. Recognize the
+    /// Str struct here (name + both fields present as u64) so the
+    /// format path can push its bytes.
+    fn isStrStructType(self: *Codegen, ty: *const ast.Type) bool {
+        const curr = lowering_rules.peelBorrowPointerType(ty);
+        if (curr.* != .user_defined) return false;
+        if (!std.mem.eql(u8, curr.user_defined.name, "Str")) return false;
+        const decl = self.structDeclForType(ty) orelse return false;
+        const ptr_layout = fieldLayout(decl, "ptr") orelse return false;
+        const len_layout = fieldLayout(decl, "len") orelse return false;
+        if (!std.mem.eql(u8, ptr_layout.ty_str, "u64")) return false;
+        if (!std.mem.eql(u8, len_layout.ty_str, "u64")) return false;
+        return true;
+    }
+
     fn emitFormatPushStringLike(self: *Codegen, out_reg: []const u8, arg: *ast.Node, ty: *const ast.Type, hoisted_allocs: *const std.array_list.Managed([]const u8)) CodegenError!void {
         const tag = try self.newTmp();
         if (isFormatStringType(ty)) {
@@ -5843,10 +5900,38 @@ pub const Codegen = struct {
         }
     }
 
+    /// DEF-BYTES-TOSTR (Muse DM 31436): push a `Str` struct's bytes
+    /// into a format buffer. A Str value is a pointer to { ptr: u64,
+    /// len: u64 }; load both fields, cast the u64 address to ptr,
+    /// and push the byte range. Copy semantics: FORMAT_PUSH_BYTES
+    /// copies the bytes into the format buffer, so the Str need not
+    /// outlive the push.
+    fn emitFormatPushStr(self: *Codegen, out_reg: []const u8, arg: *ast.Node, hoisted_allocs: *const std.array_list.Managed([]const u8)) CodegenError!void {
+        const tag = try self.newTmp();
+        const str_reg = try self.genExpr(arg, hoisted_allocs);
+        const ptr_u64_reg = try self.newTmp();
+        const len_reg = try self.newTmp();
+        const ptr_reg = try self.newTmp();
+        self.outPrint("    {s} = load {s}+0 as u64\n", .{ ptr_u64_reg, str_reg }) catch return CodegenError.CodegenError;
+        self.outPrint("    {s} = load {s}+8 as u64\n", .{ len_reg, str_reg }) catch return CodegenError.CodegenError;
+        self.outPrint("    {s} = {s} as ptr\n", .{ ptr_reg, ptr_u64_reg }) catch return CodegenError.CodegenError;
+        self.outPrint("    EXPAND FORMAT_PUSH_BYTES {s}, {s}, {s}, {s}\n", .{ tag, out_reg, ptr_reg, len_reg }) catch return CodegenError.CodegenError;
+        try self.emitRelease(ptr_reg);
+        try self.emitRelease(len_reg);
+        try self.emitRelease(ptr_u64_reg);
+        if (callArgNeedsRelease(arg)) try self.emitRelease(str_reg);
+    }
+
     fn emitFormatPushArg(self: *Codegen, out_reg: []const u8, arg: *ast.Node, hoisted_allocs: *const std.array_list.Managed([]const u8)) CodegenError!void {
         const ty = self.tc.expr_types.get(arg) orelse return CodegenError.CodegenError;
         if (isStringLikeType(ty)) {
             try self.emitFormatPushStringLike(out_reg, arg, ty, hoisted_allocs);
+            return;
+        }
+        // DEF-BYTES-TOSTR: a `Str` struct is string-like for format
+        // purposes (push its bytes), even though it is not a `String`.
+        if (self.isStrStructType(ty)) {
+            try self.emitFormatPushStr(out_reg, arg, hoisted_allocs);
             return;
         }
 

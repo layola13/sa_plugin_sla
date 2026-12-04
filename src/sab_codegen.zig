@@ -14077,6 +14077,43 @@ pub const Codegen = struct {
         try self.emitRelease(ptr_reg);
     }
 
+    /// DEF-BYTES-TOSTR (Muse DM 31436): is this the sla_std `Str`
+    /// struct ({ ptr: u64, len: u64 })? Mirrors the codegen.zig
+    /// helper: a Str is not a `String`, so a `println("{}", str)`
+    /// arg used to fail with UnsupportedSabDirectFeature. Recognize
+    /// the Str struct here (name + both fields present as u64).
+    fn isStrStructType(self: *Codegen, ty: *const ast.Type) bool {
+        const curr = lowering_rules.peelBorrowPointerType(ty);
+        if (curr.* != .user_defined) return false;
+        if (!std.mem.eql(u8, curr.user_defined.name, "Str")) return false;
+        const decl = self.structDeclForType(ty) orelse return false;
+        const ptr_layout = lowering_rules.structFieldLayout(decl, "ptr") orelse return false;
+        const len_layout = lowering_rules.structFieldLayout(decl, "len") orelse return false;
+        if (ptr_layout.ty.* != .primitive or ptr_layout.ty.primitive != .u64) return false;
+        if (len_layout.ty.* != .primitive or len_layout.ty.primitive != .u64) return false;
+        return true;
+    }
+
+    /// DEF-BYTES-TOSTR (Muse DM 31436): push a `Str` struct's bytes
+    /// into a format buffer. A Str value is a pointer to { ptr: u64,
+    /// len: u64 }; load both fields (SAB registers are width-less
+    /// 64-bit, so the u64 address is usable as the ptr argument)
+    /// and push the byte range.
+    fn emitFormatPushStr(self: *Codegen, out_string: u32, arg: *const ast.Node) !void {
+        const tag = try self.newFormatTag();
+        const str_reg = try self.genExpr(@constCast(arg));
+        const ptr_reg = try self.intern(try self.newTmp());
+        try self.recordReg(ptr_reg);
+        const len_reg = try self.intern(try self.newTmp());
+        try self.recordReg(len_reg);
+        try self.emitLoad(ptr_reg, str_reg, 0, .u64);
+        try self.emitLoad(len_reg, str_reg, 8, .u64);
+        try self.emitStdMacroFragment("sa_std/string_format.sa", "FORMAT_PUSH_BYTES", &.{ tag, self.symbols.items[out_string], self.symbols.items[ptr_reg], self.symbols.items[len_reg] });
+        try self.emitRelease(ptr_reg);
+        try self.emitRelease(len_reg);
+        try self.releaseExprResultIfNeeded(arg, str_reg);
+    }
+
     fn emitFormatPushStringLike(self: *Codegen, out_string: u32, arg: *const ast.Node, ty: *const ast.Type) !void {
         const tag = try self.newFormatTag();
         if (lowering_rules.isFormatStringType(ty)) {
@@ -14121,6 +14158,12 @@ pub const Codegen = struct {
         const ty = self.tc.expr_types.get(arg) orelse return Error.MissingType;
         if (lowering_rules.isStringLikeType(ty)) {
             try self.emitFormatPushStringLike(out_string, arg, ty);
+            return;
+        }
+        // DEF-BYTES-TOSTR: a `Str` struct is string-like for format
+        // purposes (push its bytes), even though it is not a `String`.
+        if (self.isStrStructType(ty)) {
+            try self.emitFormatPushStr(out_string, arg);
             return;
         }
         const value_reg = try self.genExpr(@constCast(arg));
@@ -14346,6 +14389,25 @@ pub const Codegen = struct {
             try self.emitPrintSliceValue(slice_reg);
             try self.releaseExprResultIfNeeded(arg, slice_reg);
             return;
+        }
+        // DEF-BYTES-TOSTR: a `Str` struct prints its bytes (load
+        // ptr/len fields, print the byte range). SAB registers are
+        // width-less 64-bit, so the u64 address is usable as the ptr.
+        if (arg_ty) |ty| {
+            if (self.isStrStructType(ty)) {
+                const str_reg = try self.genExpr(@constCast(arg));
+                const ptr_reg = try self.intern(try self.newTmp());
+                try self.recordReg(ptr_reg);
+                const len_reg = try self.intern(try self.newTmp());
+                try self.recordReg(len_reg);
+                try self.emitLoad(ptr_reg, str_reg, 0, .u64);
+                try self.emitLoad(len_reg, str_reg, 8, .u64);
+                try self.emitPrintBytes(self.symbols.items[ptr_reg], self.symbols.items[len_reg]);
+                try self.emitRelease(ptr_reg);
+                try self.emitRelease(len_reg);
+                try self.releaseExprResultIfNeeded(arg, str_reg);
+                return;
+            }
         }
         if (plan.borrowedPrimitive()) |inner_ty| {
             const ptr_reg = try self.genExpr(@constCast(arg));

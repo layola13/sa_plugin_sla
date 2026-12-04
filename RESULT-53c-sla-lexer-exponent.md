@@ -91,14 +91,53 @@ at build-exe time (check of the root file returns 0). Print sites:
 `plugin_commands.zig:586`, `plugin_compile.zig:111,724` only print the error
 enum. This segment does not touch it.
 
-## 5. Evidence — git log and file listing (pasted at write time)
+## 5. Evidence — git log and file listing
+
+The fix commit (branch `fix-lexer-exponent`, clone `/home/ctyun/sa_plugin_sla-53c`)
+is `fd96abb8` — real, queryable with `git log`:
 
 ```
 $ git log --oneline -3
-<see final commit log below; branch fix-lexer-exponent>
+fd96abb8 fix(lexer): fold scientific-notation exponents into number tokens
+22a288d3 sla_std: add bytes module (S6)
+10c12584 fix: restore loop-end drop-taint snapshot for replaced statements
+
+$ git show --stat --oneline HEAD
+fd96abb8 fix(lexer): fold scientific-notation exponents into number tokens
+ .gitignore                                      |   2 +
+ RESULT-53c-sla-lexer-exponent.md                | 104 ++++++++++++++++++++++++
+ src/lexer.zig                                   |  57 +++++++++++++
+ tests/lexer_exponent/neg_1dote.sla              |   9 ++
+ tests/lexer_exponent/neg_1dote_plus_space.sla   |  10 ++
+ tests/lexer_exponent/neg_1eminus.sla            |   9 ++
+ tests/lexer_exponent/neg_1eplus.sla             |   9 ++
+ tests/lexer_exponent/pos_1E10.sla               |   9 ++
+ tests/lexer_exponent/pos_1e10.sla               |   9 ++
+ tests/lexer_exponent/pos_1e5.sla                |  10 ++
+ tests/lexer_exponent/pos_1e_neg3.sla            |   9 ++
+ tests/lexer_exponent/pos_3e38.sla               |   9 ++
+ tests/lexer_exponent/run_exponent_regression.sh |  87 ++++++++++++++++++++
+ 13 files changed, 333 insertions(+)
 ```
 
 ```
 $ ls -l src/lexer.zig tests/lexer_exponent/ RESULT-53c-sla-lexer-exponent.md
-<see ls -l block appended below>
+-rw-r--r-- 1 ctyun ctyun  4870 12月  5 03:08 RESULT-53c-sla-lexer-exponent.md
+-rw-r--r-- 1 ctyun ctyun 27834 12月  5 03:04 src/lexer.zig
+
+tests/lexer_exponent/:
+总计 40
+-rw-r--r-- 1 ctyun ctyun  268 12月  5 01:53 neg_1dote_plus_space.sla
+-rw-r--r-- 1 ctyun ctyun  207 12月  5 01:53 neg_1dote.sla
+-rw-r--r-- 1 ctyun ctyun  193 12月  5 01:53 neg_1eminus.sla
+-rw-r--r-- 1 ctyun ctyun  193 12月  5 01:53 neg_1eplus.sla
+-rw-r--r-- 1 ctyun ctyun  214 12月  5 01:52 pos_1e10.sla
+-rw-r--r-- 1 ctyun ctyun  202 12月  5 01:52 pos_1E10.sla
+-rw-r--r-- 1 ctyun ctyun  267 12月  5 01:52 pos_1e5.sla
+-rw-r--r-- 1 ctyun ctyun  208 12月  5 01:52 pos_1e_neg3.sla
+-rw-r--r-- 1 ctyun ctyun  205 12月  5 01:52 pos_3e38.sla
+-rw-r--r-- 1 ctyun ctyun 2942 12月  5 03:07 run_exponent_regression.sh
 ```
+
+`RESULT` update commit is added on top of `fd96abb8`; this document records the
+fix commit above, which is the one the main session needs to land.

@@ -12954,6 +12954,35 @@ pub const Codegen = struct {
             const target = try self.genExpr(source_expr);
             const value = try self.genExpr(assign.value);
             try self.emitOverwrittenPlaceDrop(node, assign.target, target, inner_ty);
+            if (inner_ty.* == .user_defined) {
+                if (self.structDeclForType(inner_ty)) |decl| {
+                    // DEF-SLA-DEREF-STRUCT-ASSIGN-GARBAGE (CLAIMS
+                    // lxxxvii): a whole-struct value is held by address,
+                    // so the primitive store below wrote the source
+                    // record pointer into the target (slot.a read the
+                    // address low word, slot.b stayed 0). Copy the
+                    // record's bytes with its real layout size —
+                    // storagePrimType maps a struct to .ptr/8. Mirrors
+                    // the text backend's lxxxvii fix and the existing
+                    // array deref arm; scalars/String/Vec/enum handles
+                    // keep the plain store below because the word IS
+                    // the value there.
+                    try self.ensureStdDeps("sa_std/core/mem.sa", &.{"sa_mem_copy"});
+                    try self.emitCallBody(null, try std.fmt.allocPrint(
+                        self.allocator,
+                        "@sa_mem_copy(&{s}, &{s}, {d})",
+                        .{ self.symbols.items[target], self.symbols.items[value], structSize(decl) },
+                    ));
+                    try self.releaseCopiedArrayFieldSource(assign.value, value, inner_ty);
+                    const target_lifecycle = lowering_rules.planDerefAssignmentTargetLifecycle(
+                        source_expr.* != .identifier,
+                        self.refcell_borrow_values.contains(target),
+                    );
+                    if (target_lifecycle.shouldRelease()) try self.emitRelease(target);
+                    try self.emitReplaceSourceNull(node);
+                    return;
+                }
+            }
             if (inner_ty.* == .array) {
                 // DEF-NI-READ-INTERFACE (deref sibling of the field
                 // site): a fixed-array value is not a single primitive

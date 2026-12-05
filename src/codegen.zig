@@ -18030,7 +18030,26 @@ pub const Codegen = struct {
                     const target_reg = try self.genExpr(assign.target.deref_expr.expr, hoisted_allocs);
                     const val_reg = try self.genExpr(assign.value, hoisted_allocs);
                     try self.emitOverwrittenPlaceDropText(stmt, assign.target, target_reg, 0, inner_ty);
-                    self.outPrint("    store {s}+0, {s} as {s}\n", .{ target_reg, val_reg, typeString(inner_ty) }) catch return CodegenError.CodegenError;
+                    // DEF-SLA-DEREF-STRUCT-ASSIGN-GARBAGE (CLAIMS lxxxvii):
+                    // a whole-struct / whole-array value is held by address,
+                    // so `store target+0, val as ptr` wrote the SOURCE
+                    // POINTER into the target (slot.a read back the address
+                    // low word, slot.b stayed 0) with rc=0. Copy the value's
+                    // bytes instead, using the real aggregate layout size —
+                    // typeString/abiTypeSize is "ptr"/8 for every aggregate.
+                    // Scalars, String/Vec handles and enums keep the store
+                    // below: a handle word IS the value there. Mirrors Rust
+                    // sla commit 084709d's text-codegen deref arm.
+                    const agg_size: ?usize = switch (inner_ty.*) {
+                        .user_defined => if (self.structDeclForType(inner_ty)) |decl| structSize(decl) else null,
+                        .array => |arr| lowering_rules.inlineArraySize(arr),
+                        else => null,
+                    };
+                    if (agg_size) |size| {
+                        self.outPrint("    call @sa_mem_copy(&{s}, &{s}, {})\n", .{ target_reg, val_reg, size }) catch return CodegenError.CodegenError;
+                    } else {
+                        self.outPrint("    store {s}+0, {s} as {s}\n", .{ target_reg, val_reg, typeString(inner_ty) }) catch return CodegenError.CodegenError;
+                    }
                     const target_lifecycle = lowering_rules.planDerefAssignmentTargetLifecycle(
                         assign.target.deref_expr.expr.* != .identifier,
                         self.refcell_borrow_handles.contains(target_reg),

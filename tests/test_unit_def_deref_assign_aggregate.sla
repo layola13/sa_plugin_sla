@@ -1,0 +1,67 @@
+// DEF-SLA-DEREF-STRUCT-ASSIGN-GARBAGE (CLAIMS lxxxvii) regression corpus.
+// A whole-struct / whole-array assignment through a pointer (`*p = v`)
+// must copy the value's bytes into the target, not store the source
+// aggregate's address. On the pre-fix text codegen the deref arm emitted
+// `store p+0, v as ptr`, so the target's first word held the source
+// pointer (slot.a read back the address low word, later fields 0) with
+// rc=0. Mirrors Rust sla commit 084709d's text-codegen fix: struct and
+// array pointees use the real layout size; scalar/String/Vec/enum
+// pointees keep the plain store because their handle word IS the value.
+// The scalar test guards that shared path.
+
+struct Pair {
+    a: i32,
+    b: i32,
+}
+
+struct Triple {
+    a: i32,
+    b: i32,
+    c: i32,
+}
+
+fn set_pair(p: &Pair, v: Pair) {
+    *p = v;
+}
+
+fn set_triple(p: &Triple, v: Triple) {
+    *p = v;
+}
+
+fn set_arr(p: &[i32; 3], buf: [i32; 3]) {
+    *p = buf;
+}
+
+fn set_i32(p: &i32, v: i32) {
+    *p = v;
+}
+
+@test "lxxxvii struct deref assign copies both fields"() {
+    let slot = Pair { a: 0, b: 0 };
+    set_pair(&slot, Pair { a: 11, b: 22 });
+    if slot.a != 11 { panic(36701); };
+    if slot.b != 22 { panic(36702); };
+}
+
+@test "lxxxvii 12-byte struct deref assign copies all fields"() {
+    let slot = Triple { a: 0, b: 0, c: 0 };
+    set_triple(&slot, Triple { a: 11, b: 22, c: 33 });
+    if slot.a != 11 { panic(36703); };
+    if slot.b != 22 { panic(36704); };
+    if slot.c != 33 { panic(36705); };
+}
+
+@test "lxxxvii whole-array deref assign copies every element"() {
+    let slot: [i32; 3] = [0, 0, 0];
+    let buf: [i32; 3] = [11, 22, 33];
+    set_arr(&slot, buf);
+    if slot[0] != 11 { panic(36706); };
+    if slot[1] != 22 { panic(36707); };
+    if slot[2] != 33 { panic(36708); };
+}
+
+@test "lxxxvii scalar deref assign still stores the value"() {
+    let slot: i32 = 0;
+    set_i32(&slot, 42);
+    if slot != 42 { panic(36709); };
+}

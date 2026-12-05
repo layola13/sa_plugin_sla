@@ -1,6 +1,7 @@
 const std = @import("std");
 const sio = @import("sio");
 const sla_build_options = @import("sla_build_options");
+const cache_version = @import("cache_version.zig");
 const sla_workspace = @import("workspace.zig");
 const plugin_cli = @import("plugin_cli.zig");
 const host_paths = @import("host_paths.zig");
@@ -12,10 +13,39 @@ pub fn defaultOutputPath(allocator: std.mem.Allocator, file: []const u8, from_ex
     return try std.fmt.allocPrint(allocator, "{s}{s}", .{ file, to_ext });
 }
 
+/// Managed SAB paths are cache addresses, so the compiler stamp is
+/// part of the hash (contract §7.3, SAB path key): without it, two
+/// compiler builds share one path for the same source file and a stale
+/// .sab written by the older build can be mistaken for the current
+/// one by any consumer that resolves the path without re-running the
+/// freshness gate. The stamp is the same three-component
+/// cache_version (key_version + toolchain version + git commit) that
+/// the B1 freshness key uses, so every commit gets its own managed
+/// paths. The freshness gate itself already misses across commits
+/// (B1); this makes the address agree with the gate.
+fn sabPathHash(file: []const u8, variant_name: ?[]const u8, variant_value: ?[]const u8) u64 {
+    return sabPathHashForTest(file, variant_name, variant_value, cache_version.key_version, sla_build_options.version, sla_build_options.commit);
+}
+
+fn sabPathHashForTest(file: []const u8, variant_name: ?[]const u8, variant_value: ?[]const u8, version: u32, toolchain_version: []const u8, commit: []const u8) u64 {
+    var hasher = std.hash.Wyhash.init(0);
+    cache_version.mixWith(&hasher, version, toolchain_version, commit);
+    hasher.update(file);
+    hasher.update("\x00");
+    if (variant_name) |name| {
+        hasher.update(name);
+        if (variant_value) |value| {
+            hasher.update("\x00");
+            hasher.update(value);
+        }
+    }
+    return hasher.final();
+}
+
 pub fn managedSabPath(allocator: std.mem.Allocator, file: []const u8) ![]u8 {
     const base = std.fs.path.basename(file);
     const stem = if (std.mem.endsWith(u8, base, ".sla")) base[0 .. base.len - 4] else base;
-    const hash = std.hash.Wyhash.hash(0, file);
+    const hash = sabPathHash(file, null, null);
     return try std.fmt.allocPrint(allocator, ".sla-cache/sab/{s}-{x}.sab", .{ stem, hash });
 }
 
@@ -27,15 +57,7 @@ fn managedSabPathWithVariantParts(
 ) ![]u8 {
     const base = std.fs.path.basename(file);
     const stem = if (std.mem.endsWith(u8, base, ".sla")) base[0 .. base.len - 4] else base;
-    var hasher = std.hash.Wyhash.init(0);
-    hasher.update(file);
-    hasher.update("\x00");
-    hasher.update(variant_name);
-    if (variant_value) |value| {
-        hasher.update("\x00");
-        hasher.update(value);
-    }
-    const hash = hasher.final();
+    const hash = sabPathHash(file, variant_name, variant_value);
     return try std.fmt.allocPrint(allocator, ".sla-cache/sab/{s}-{x}.sab", .{ stem, hash });
 }
 
@@ -220,4 +242,19 @@ test "sla sab test managed path is scoped by test filter" {
     try std.testing.expect(!std.mem.eql(u8, all_tests_path, keep_path));
     try std.testing.expect(!std.mem.eql(u8, keep_path, drop_path));
     try std.testing.expectEqualStrings(keep_path, keep_path_again);
+}
+
+test "managed SAB path is sensitive to the compiler stamp" {
+    const current = sabPathHashForTest("direct.sla", null, null, cache_version.key_version, sla_build_options.version, sla_build_options.commit);
+    try std.testing.expect(current != sabPathHashForTest("direct.sla", null, null, cache_version.key_version + 1, sla_build_options.version, sla_build_options.commit));
+    try std.testing.expect(current != sabPathHashForTest("direct.sla", null, null, cache_version.key_version, "0.0.0-next", sla_build_options.commit));
+    try std.testing.expect(current != sabPathHashForTest("direct.sla", null, null, cache_version.key_version, sla_build_options.version, "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"));
+    try std.testing.expectEqual(current, sabPathHashForTest("direct.sla", null, null, cache_version.key_version, sla_build_options.version, sla_build_options.commit));
+    const plain = std.hash.Wyhash.hash(0, "direct.sla");
+    try std.testing.expect(current != plain);
+    try std.testing.expectEqual(current, sabPathHash("direct.sla", null, null));
+    // The stamp rolls the variant paths too, not only the plain one.
+    const variant_current = sabPathHashForTest("direct.sla", "test-all", null, cache_version.key_version, sla_build_options.version, sla_build_options.commit);
+    try std.testing.expect(variant_current != sabPathHashForTest("direct.sla", "test-all", null, cache_version.key_version, sla_build_options.version, "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"));
+    try std.testing.expect(variant_current != current);
 }

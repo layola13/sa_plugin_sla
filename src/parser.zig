@@ -442,6 +442,14 @@ pub const Parser = struct {
             if (try self.readSlaStdPathIfExists(env_root, rel_path)) |resolved| return resolved;
         } else |_| {}
 
+        // DEF-ZIG-STR-TRIO (c): use the sla_std tree bundled by a fresh
+        // plugin install when SLA_STD_DIR is unset. Keeps the parser's
+        // import type prescan and the import expander on the same root.
+        if (host_paths.installedPluginSlaStdRoot(self.allocator)) |bundle_root| {
+            defer self.allocator.free(bundle_root);
+            if (try self.readSlaStdPathIfExists(bundle_root, rel_path)) |resolved| return resolved;
+        }
+
         if (host_paths.homeDirectory(self.allocator)) |home| {
             defer self.allocator.free(home);
             const home_std_root = try std.fs.path.join(self.allocator, &.{ home, "projects", "sa_plugins", "sa_plugin_sla", "sla_std" });
@@ -471,10 +479,29 @@ pub const Parser = struct {
         return std.mem.startsWith(u8, name, prefix) and std.mem.endsWith(u8, name, suffix);
     }
 
-    fn isKnownTypeName(self: *Parser, name: []const u8) bool {
+    fn isDirectKnownTypeName(self: *Parser, name: []const u8) bool {
         if (std.mem.eql(u8, name, "Self") and self.current_impl_target != null) return true;
         for (self.known_types.items) |ty_name| {
             if (std.mem.eql(u8, ty_name, name)) return true;
+        }
+        return false;
+    }
+
+    fn isKnownTypeName(self: *Parser, name: []const u8) bool {
+        if (self.isDirectKnownTypeName(name)) return true;
+        // DEF-ZIG-STR-TRIO (a): head-position struct literals are gated by
+        // the known-type set (a following `{` is otherwise ambiguous with
+        // a block). A local `Button` is registered by parseProgram, but an
+        // imported `Str` lives in the shared import-type surface and can
+        // be missing from known_types when prescanning is disabled (module
+        // table body materialization). Consult that surface so both forms
+        // of `Name { ... }` disambiguate the same way.
+        var cache_iter = self.import_type_scan_cache.iterator();
+        while (cache_iter.next()) |entry| {
+            if (!entry.value_ptr.complete) continue;
+            for (entry.value_ptr.types) |ty_name| {
+                if (std.mem.eql(u8, ty_name, name)) return true;
+            }
         }
         return false;
     }
@@ -1632,7 +1659,11 @@ pub const Parser = struct {
         // Cached surfaces include transitive imports, matching the original
         // recursive parser behavior without rereading or reparsing the file.
         for (surface.types) |name| {
-            if (!self.isKnownTypeName(name)) try self.known_types.append(name);
+            // Use the local-list test, not isKnownTypeName: that helper
+            // also consults the shared import surface (DEF-ZIG-STR-TRIO
+            // (a)) and would skip materializing the name into this
+            // parser's own known_types list.
+            if (!self.isDirectKnownTypeName(name)) try self.known_types.append(name);
         }
         for (surface.enums) |name| {
             if (!self.isKnownEnumName(name)) try self.known_enums.append(name);
@@ -4970,4 +5001,45 @@ test "diag evidence G-5: source-level bang and in are rejected as SyntaxError, n
         var parser = Parser.init(arena.allocator(), source);
         try std.testing.expectError(ParserError.SyntaxError, parser.parseProgram());
     }
+}
+
+test "DEF-ZIG-STR-TRIO (a): imported Str is a struct literal at head positions" {
+    // Fail-before: with import prescanning disabled (the module-table
+    // materialization mode) a `Str { ... }` in a head position was read
+    // as a bare identifier, so the following `{` was reported as
+    // "found '{', expected ';'". The identical shape for a locally
+    // declared `Button` parsed fine because its name was in known_types.
+    // The imported type surface is available in the shared import type
+    // scan cache; head-position disambiguation must consult it.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var cache = ImportTypeScanCache.init(a);
+    const type_names = [_][]const u8{"Str"};
+    try cache.put("sla_std/str.sla", .{
+        .types = &type_names,
+        .enums = &.{},
+        .source = "struct Str { ptr: u64, len: u64 }",
+        .expanded_source = "struct Str { ptr: u64, len: u64 }",
+        .complete = true,
+    });
+
+    const source =
+        \\fn f() -> u64 {
+        \\    if Str { ptr: 1, len: 2 }.len > 0 { return 1; };
+        \\    return 0;
+        \\}
+    ;
+    var parser = Parser.initWithDirAndOptions(a, source, ".", .{
+        .prescan_sla_import_types = false,
+    });
+    parser.seedImportTypeScanCache(cache);
+    const prog = try parser.parseProgram();
+    try std.testing.expect(prog.* == .program);
+    const body = prog.program.decls[0].func_decl.body;
+    // Pre-fix this line threw ParserError.SyntaxError at the `{` of the
+    // head-position Str literal. A successful parse with both statements
+    // intact is the regression assertion.
+    try std.testing.expect(body.len == 2);
 }

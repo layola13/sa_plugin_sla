@@ -1,0 +1,28 @@
+// DEF-ZIG-STR-TRIO (a) regression: a `Str { ... }` struct literal in a
+// head position (if condition, for range endpoint, switch scrutinee)
+// must disambiguate the same way as the identical shape for a local
+// user struct (`Button`). Before the parser fix, an imported Str that
+// was only present in the import type surface was read as a bare
+// identifier and the following `{` was reported as "found '{',
+// expected ';'". The fail-before unit test lives in src/parser.zig
+// ("DEF-ZIG-STR-TRIO (a) ..."), which drives the module-table parser
+// configuration directly.
+@import "sa_std/string.sa"
+@import "sla_std/str.sla"
+
+struct Button { ptr: u64, len: u64 }
+
+@test "str trio a: Str head literals match Button shape"() {
+    if Str { ptr: STR_PTR("a") as u64, len: STR_LEN("a") }.len > 0 { };
+    if Button { ptr: 1, len: 2 }.len > 0 { };
+    let s = Str { ptr: STR_PTR("hey") as u64, len: STR_LEN("hey") };
+    let b = Button { ptr: 1, len: 2 };
+    if str_len(s) != 3 { panic(76011); };
+    if b.len != 2 { panic(76012); };
+    let n = 0;
+    switch Str { ptr: 1, len: 7 }.len {
+        7 => { n = 1; },
+        default => { n = 0; },
+    };
+    if n != 1 { panic(76013); };
+}

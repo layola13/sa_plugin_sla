@@ -1,0 +1,51 @@
+// DEF-ZIG-STR-TRIO (b) regression: a Str-shaped struct whose type name is
+// namespace-qualified (as imported .sla modules can produce, e.g.
+// `str__Str`) must use the Str format/println arm. Before the fix,
+// isStrStructType compared the raw name to "Str", so printing such a
+// value fell through to emitFormatPushValue -> debugFormatSuffix has
+// no struct arm -> bare CodegenError on the text backend.
+//
+// The values here are built with str_from_bytes and str_concat; the
+// qualified carrier is what exercises the codegen gap. Verified both
+// through `sla test` and end-to-end via `main` (stdout compared).
+@import "sa_std/string.sa"
+@import "sla_std/bytes.sla"
+@import "sla_std/str.sla"
+
+struct str__Str { ptr: u64, len: u64 }
+
+fn qualify(s: Str) -> str__Str {
+    return str__Str { ptr: s.ptr, len: s.len };
+}
+
+@test "str trio b: qualified Str from str_from_bytes formats"() {
+    let raw = str_from_bytes(STR_PTR("hey") as u64, 3);
+    let q = qualify(raw);
+    let out = format("{}", q);
+    let ob = bytes_from_str(&out);
+    if bytes_len(&ob) != 3 { panic(76001); };
+    if bytes_get(&ob, 0) != 104 { panic(76002); };
+    if bytes_get(&ob, 1) != 101 { panic(76003); };
+    if bytes_get(&ob, 2) != 121 { panic(76004); };
+}
+
+@test "str trio b: qualified Str from str_concat formats"() {
+    let a = Str { ptr: STR_PTR("hi") as u64, len: STR_LEN("hi") };
+    let b = Str { ptr: STR_PTR("there") as u64, len: STR_LEN("there") };
+    let joined = str_concat(a, b);
+    let q = qualify(joined);
+    let out = format("{}", q);
+    let ob = bytes_from_str(&out);
+    if bytes_len(&ob) != 7 { panic(76005); };
+    if bytes_get(&ob, 0) != 104 { panic(76006); };
+    if bytes_get(&ob, 6) != 101 { panic(76007); };
+}
+
+fn main() -> i32 {
+    let raw = str_from_bytes(STR_PTR("hey") as u64, 3);
+    println("{}", qualify(raw));
+    let a = Str { ptr: STR_PTR("hello") as u64, len: STR_LEN("hello") };
+    let b = Str { ptr: STR_PTR(" world") as u64, len: STR_LEN(" world") };
+    println(qualify(str_concat(a, b)));
+    return 0;
+}

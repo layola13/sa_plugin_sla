@@ -17,6 +17,37 @@ pub fn homeDirectory(allocator: std.mem.Allocator) ?[]u8 {
     } else |_| {}
     return null;
 }
+
+/// Root of the sla_std tree bundled with a freshly installed SLA plugin.
+/// The host plugin installer copies sap.json `assets.share` entries into
+/// `<plugins-home>/installed/sla/current/share/`, so a plugin install that
+/// carries sla_std lands it here. Resolution order mirrors the host:
+/// SA_PLUGINS_HOME, else XDG_DATA_HOME/sa_plugins, else
+/// ~/.local/share/sa_plugins. The returned slice is allocator-owned.
+pub fn installedPluginSlaStdRoot(allocator: std.mem.Allocator) ?[]u8 {
+    var plugins_home: ?[]u8 = null;
+    if (sio.getEnvVarOwned(allocator, "SA_PLUGINS_HOME")) |configured| {
+        if (configured.len > 0) plugins_home = configured else allocator.free(configured);
+    } else |_| {}
+    if (plugins_home == null) {
+        if (sio.getEnvVarOwned(allocator, "XDG_DATA_HOME")) |xdg| {
+            defer allocator.free(xdg);
+            if (xdg.len > 0) {
+                plugins_home = std.fs.path.join(allocator, &.{ xdg, "sa_plugins" }) catch null;
+            }
+        } else |_| {}
+    }
+    if (plugins_home == null) {
+        if (homeDirectory(allocator)) |home| {
+            defer allocator.free(home);
+            plugins_home = std.fs.path.join(allocator, &.{ home, ".local", "share", "sa_plugins" }) catch null;
+        }
+    }
+    const home = plugins_home orelse return null;
+    defer allocator.free(home);
+    return std.fs.path.join(allocator, &.{ home, "installed", "sla", "current", "share", "sla_std" }) catch null;
+}
+
 /// Normalize all backslash path separators to forward slashes.
 /// On Windows the canonical separator is '\', but the compiler/tests
 /// express workspace/import paths with forward slashes. Forward slash

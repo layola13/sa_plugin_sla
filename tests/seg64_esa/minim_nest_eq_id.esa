@@ -1,0 +1,9 @@
+-module(minim_nest_eq_id).
+-export([main/0]).
+%% Control: same comparison, lists passed through id/1 so mk
+%% receives variables, not array literals. Expected: both @test
+%% and exe agree on false.
+id(A) -> A.
+mk(A) -> [[A]].
+main() ->
+    io:format("~p~n", [mk(id([1, 2])) == mk(id([1, 0]))]).

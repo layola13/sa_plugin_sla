@@ -19219,6 +19219,19 @@ pub const Codegen = struct {
                     try self.genCopyValueInto(copied, val_reg, eff_ty);
                     arr_copy = copied;
                     val_reg = copied;
+                } else if (arrayType(eff_ty)) |arr| {
+                    // DEF-SLA-RETURN-STRUCT-ARRAY-ALIAS: a fixed-array
+                    // element taken from a live binding is a pointer to a
+                    // heap block; a bare store aliased that block. When the
+                    // array literal was nested inside a returned struct
+                    // (`mk(A) -> [[A]]`), the caller retired the literal
+                    // buffer right after the call, so the next call reused
+                    // it and silently rewrote the first result. Materialise
+                    // an independent deep clone, same contract as the tuple
+                    // / Copy-struct arms above.
+                    const cloned = try self.genArrayCloneValue(val_reg, arr);
+                    arr_copy = cloned;
+                    val_reg = cloned;
                 }
             }
             // DEF-BATCH1-R4: an owned element temporary (non-Copy value,

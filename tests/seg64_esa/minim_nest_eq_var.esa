@@ -1,0 +1,11 @@
+-module(minim_nest_eq_var).
+-export([main/0]).
+%% Control 2: lists bound to variables first. Per G34 RESULT the
+%% translator constant-folds them back to literals in the call, so
+%% @test is expected to fail the same way as the literal form.
+%% Expected exe output: false.
+mk(A) -> [[A]].
+main() ->
+    A = [1, 2],
+    B = [1, 0],
+    io:format("~p~n", [mk(A) == mk(B)]).

@@ -1,0 +1,8 @@
+-module(minim_33837).
+-export([main/0]).
+%% minim for muse #33837: sa sla test vs build-exe on array-literal args
+%% to a function returning a nested list via out-struct.
+%% mk(A) -> [[A]]; BEAM golden: mk([1,2]) == mk([1,0]) is false.
+mk(A) -> [[A]].
+main() ->
+    io:format("~p~n", [mk([1, 2]) == mk([1, 0])]).

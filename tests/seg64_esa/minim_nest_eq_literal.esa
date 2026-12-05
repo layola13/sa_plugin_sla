@@ -1,0 +1,9 @@
+-module(minim_nest_eq_literal).
+-export([main/0]).
+%% Minim of G34 RESULT § Base issue (muse #33837): sa sla test
+%% mishandles array-literal arguments to a function returning a
+%% nested list via out-struct. Exe prints false (correct); @test
+%% computes true (wrong). Expected output: false.
+mk(A) -> [[A]].
+main() ->
+    io:format("~p~n", [mk([1, 2]) == mk([1, 0])]).

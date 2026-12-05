@@ -7,6 +7,13 @@ pub fn build(b: *std.Build) void {
     // -Dsysroot/-Dlibc cross-compilation options are obsolete.
     // SLA toolchain version, kept in sync with the @salang/sa npm line.
     const sla_version = b.option([]const u8, "version", "SLA toolchain semantic version.") orelse "0.1.8";
+    // B1 commit stamp (contract §7.3): the git commit hash mixed into
+    // every cache key, so a compiler change rolls the keys even when the
+    // version string does not move. Priority: explicit -Dcommit, then
+    // `git rev-parse HEAD` in this repo; without git, fall back to a
+    // build timestamp (keys roll on every rebuild — safe direction) and
+    // warn, because such a build has no stable identity.
+    const sla_commit = b.option([]const u8, "commit", "Git commit hash mixed into cache keys (overrides auto-detection).") orelse detectCommitHash(b);
     const requested_optimize = b.standardOptimizeOption(.{});
     const optimize = effectiveOptimizeForDevInstall(b, requested_optimize);
     const test_filter = b.option([]const u8, "test-filter", "Only compile and run Zig tests whose name contains this filter.");
@@ -32,6 +39,7 @@ pub fn build(b: *std.Build) void {
     const sla_build_options = b.addOptions();
     sla_build_options.addOption([]const u8, "sa_std_dir", sa_std_dir);
     sla_build_options.addOption([]const u8, "version", sla_version);
+    sla_build_options.addOption([]const u8, "commit", sla_commit);
     const sa_std_source_dir = b.pathJoin(&.{ repo_root, "sa_std" });
     sla_build_options.addOption([]const u8, "sa_std_source_dir", sa_std_source_dir);
     const root_module = b.createModule(.{
@@ -289,4 +297,29 @@ fn effectiveOptimizeForDevInstall(b: *std.Build, requested: std.builtin.Optimize
     const value = b.graph.environ_map.get("SA_PLUGIN_DEV") orelse return requested;
     if (std.mem.eql(u8, value, "1") or std.mem.eql(u8, value, "true")) return .debug;
     return requested;
+}
+
+/// B1 commit stamp (contract §7.3): `git rev-parse HEAD` in this repo.
+/// On any failure (no git, not a checkout, empty output) fall back to a
+/// build timestamp and warn: such a build has no stable identity, so its
+/// cache keys roll on every rebuild. The returned slice is owned by the
+/// build allocator and lives for the whole build.
+fn detectCommitHash(b: *std.Build) []const u8 {
+    const result = std.process.run(b.allocator, b.graph.io, .{
+        .argv = &.{ "git", "rev-parse", "HEAD" },
+        .cwd = .{ .path = b.root.root_dir.path orelse "." },
+    }) catch return fallbackCommitStamp(b);
+    defer b.allocator.free(result.stdout);
+    defer b.allocator.free(result.stderr);
+    if (!result.term.success()) return fallbackCommitStamp(b);
+    const hash = std.mem.trim(u8, result.stdout, " \t\r\n");
+    if (hash.len == 0) return fallbackCommitStamp(b);
+    return b.allocator.dupe(u8, hash) catch return fallbackCommitStamp(b);
+}
+
+fn fallbackCommitStamp(b: *std.Build) []const u8 {
+    std.debug.print("warning: no git commit available for the cache stamp; falling back to a build timestamp (caches will not survive rebuilds)\n", .{});
+    const now = std.Io.Clock.real.now(b.graph.io);
+    const seconds = @divTrunc(now.nanoseconds, std.time.ns_per_s);
+    return std.fmt.allocPrint(b.allocator, "ts-{d}", .{seconds}) catch "ts-0";
 }

@@ -1,0 +1,68 @@
+// DEF-STRING-STR-CONTRACT / S05 ruling A — call-site String -> Str view coercion.
+//
+// A `format!` result has type String; a Str parameter expects the Str
+// struct { ptr: u64, len: u64 }. Before the fix every raw-String -> Str
+// flow was a loud TypeMismatch (both compiler chains). The ruling is a
+// zero-copy ptr+len view at call/let sites. These cases mirror the Rust
+// S05 e2e corpus (s05_fmt_bound / s05_fmt_direct / s05_lit_direct /
+// s05_lit_bound / s05_str_annot / s05_annot_lit / s05_ret_string /
+// s05_view_late_use) on the Zig plugin side.
+//
+// The `s05_ref_string` shape (`&String` -> Str) stays a loud reject
+// (M4 borrow/deref lowering) and is deliberately not in this corpus.
+
+@import "sla_std/str.sla"
+@import "sa_std/string.sa"
+
+// A Str parameter that reads the view's ptr/len slots and checks the
+// first byte. This is the exact consumer shape used by the S05 corpus
+// greet(s: &str) with println("{}", s).
+fn expect_hi(s: Str, want_len: u64, code: i32) {
+    if str_len(s) != want_len { panic(code); };
+    if str_byte_at(s, 0) != 104 { panic(code + 1); }; // 'h'
+    if str_byte_at(s, 1) != 105 { panic(code + 2); }; // 'i'
+}
+
+fn make_string() -> String {
+    return format("hi");
+}
+
+@test "s05 fmt bound: format result bound to let, passed to Str param"() {
+    let m = format("hi");
+    expect_hi(m, 2, 701);
+}
+
+@test "s05 fmt direct: format result passed directly to Str param"() {
+    expect_hi(format("hi"), 2, 711);
+}
+
+@test "s05 lit direct: string literal passed directly to Str param"() {
+    expect_hi("hi", 2, 721);
+}
+
+@test "s05 lit bound: string literal bound to let, passed to Str param"() {
+    let s = "hi";
+    expect_hi(s, 2, 731);
+}
+
+@test "s05 str annot: String-annotated let, passed to Str param"() {
+    let s: String = format("hi");
+    expect_hi(s, 2, 741);
+}
+
+@test "s05 annot lit: Str-annotated let initialized by a literal"() {
+    let s: Str = "hi";
+    expect_hi(s, 2, 751);
+}
+
+@test "s05 ret string: String-returning fn result passed to Str param"() {
+    expect_hi(make_string(), 2, 761);
+}
+
+@test "s05 view late use: view source survives another format allocation"() {
+    let s: String = format("hi");
+    let junk = format("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    if str_len(s) != 2 { panic(772); };
+    expect_hi(s, 2, 771);
+    if str_len(junk) != 30 { panic(773); };
+}

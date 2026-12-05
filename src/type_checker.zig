@@ -380,6 +380,14 @@ pub const TypeChecker = struct {
     chan_new_pending: std.AutoHashMap(*const ast.Node, *ast.Type),
     chan_calls: std.AutoHashMap(*const ast.Node, ChanCallInfo),
     array_to_slice_borrow_args: std.AutoHashMap(*const ast.Node, void),
+    // DEF-STRING-STR-CONTRACT (S05/Zig side): value expressions that
+    // flow into a `Str` expectation as a raw String (or a string
+    // literal) and therefore take a zero-copy ptr+len view at the
+    // lowering site. Recorded by the checker at call/let sites and
+    // consumed by the codegens so the two chains apply the same rule.
+    // A borrow (`&String`) is never recorded -- that stays a loud
+    // reject (M4 borrow/deref lowering).
+    str_view_coerce_args: std.AutoHashMap(*const ast.Node, void),
     // Extern variadic batch: for each trailing argument of a call to a
     // variadic extern, the C-promoted type the codegens must emit for it.
     variadic_promotions: std.AutoHashMap(*const ast.Node, *ast.Type),
@@ -486,6 +494,7 @@ pub const TypeChecker = struct {
             .chan_new_pending = std.AutoHashMap(*const ast.Node, *ast.Type).init(allocator),
             .chan_calls = std.AutoHashMap(*const ast.Node, ChanCallInfo).init(allocator),
             .array_to_slice_borrow_args = std.AutoHashMap(*const ast.Node, void).init(allocator),
+            .str_view_coerce_args = std.AutoHashMap(*const ast.Node, void).init(allocator),
             .variadic_promotions = std.AutoHashMap(*const ast.Node, *ast.Type).init(allocator),
             .resolved_call_symbols = std.AutoHashMap(*const ast.Node, []const u8).init(allocator),
             .resolved_call_alias_metadata = std.AutoHashMap(*const ast.Node, FunctionAliasMetadata).init(allocator),
@@ -3413,6 +3422,7 @@ pub const TypeChecker = struct {
         self.chan_new_pending.deinit();
         self.chan_calls.deinit();
         self.array_to_slice_borrow_args.deinit();
+        self.str_view_coerce_args.deinit();
         self.variadic_promotions.deinit();
         self.resolved_call_symbols.deinit();
         self.resolved_call_alias_metadata.deinit();
@@ -5144,7 +5154,14 @@ pub const TypeChecker = struct {
                     return TypeError.CompileError;
                 }
             }
-            try self.consumeCallArgIfMoved(scope, param, arg, arg_ty, call_name);
+            // DEF-STRING-STR-CONTRACT: a String value coerced to a Str
+            // view is NOT moved into the callee -- only its ptr/len
+            // slots are read -- so the source binding stays live and
+            // drops at its own scope exit. Skipping the move keeps the
+            // drop planner from leaving it Active at function exit.
+            if (!self.str_view_coerce_args.contains(arg)) {
+                try self.consumeCallArgIfMoved(scope, param, arg, arg_ty, call_name);
+            }
         }
         if (is_variadic) {
             for (args[fixed_count..]) |arg| {
@@ -5193,6 +5210,26 @@ pub const TypeChecker = struct {
         return arg_ty;
     }
 
+    /// DEF-STRING-STR-CONTRACT (S05 ruling A, Zig chain): a raw String
+    /// value flowing into a `Str` expectation takes a zero-copy ptr+len
+    /// view at the call/let site. Mirror of the Rust S05
+    /// `expr_str_kind(...) == Raw` gate: string literals, raw String
+    /// handles and bindings inferred from a literal are coercible;
+    /// a borrow (`&String`) or move is NOT (M4 deref lowering is a
+    /// separate, still-loud shape, matching the Rust side).
+    fn canStringToStrView(self: *TypeChecker, param_ty: *const ast.Type, arg: *const ast.Node, arg_ty: *const ast.Type) bool {
+        _ = self;
+        if (param_ty.* != .user_defined or !std.mem.eql(u8, param_ty.user_defined.name, "Str")) return false;
+        if (arg.* == .borrow_expr or arg.* == .move_expr) return false;
+        if (arg.* == .literal and arg.literal == .string_val) return true;
+        if (isStringType(arg_ty)) return true;
+        // A string literal bound to an unannotated let keeps its
+        // standalone raw_ptr type (refineStringLiteralArg only fires
+        // for a String/infer slot). That binding still holds a Slice
+        // record, the same shape the format/println raw_ptr arms read.
+        return arg_ty.* == .primitive and arg_ty.primitive == .raw_ptr and arg.* == .identifier;
+    }
+
     fn plainCallArgMatches(self: *TypeChecker, param_ty: *const ast.Type, arg: *const ast.Node, arg_ty: *ast.Type) bool {
         if (self.typesEqual(@constCast(param_ty), unwrapBorrowForCallArg(arg, arg_ty))) {
             // DEF-VECNEW: a loose typesEqual match is not enough for
@@ -5200,6 +5237,10 @@ pub const TypeChecker = struct {
             // or a Vec<i64> built from bare literals silently flows
             // into a Vec<u8> parameter and reads misalign.
             return self.vecTypesStrictMatch(param_ty, unwrapBorrowForCallArg(arg, arg_ty));
+        }
+        if (self.canStringToStrView(param_ty, arg, arg_ty)) {
+            self.str_view_coerce_args.put(@constCast(arg), {}) catch return false;
+            return true;
         }
         if (arg.* == .literal and arg.literal == .string_val and isStringType(param_ty)) return true;
         if (arg.* == .borrow_expr and arg_ty.* == .borrow and canCoerceBorrowArrayToBorrowSlice(self, @constCast(param_ty), arg_ty)) {
@@ -8472,7 +8513,17 @@ pub const TypeChecker = struct {
                 if (let.ty != null and let.value.* == .call_expr and let.value.call_expr.associated_target == null and std.mem.eql(u8, let.value.call_expr.func_name, "vec") and val_ty.* == .user_defined and declared_ty.* == .user_defined and std.mem.eql(u8, val_ty.user_defined.name, "Vec") and val_ty.user_defined.generics.len == 1 and std.mem.eql(u8, declared_ty.user_defined.name, "Vec") and declared_ty.user_defined.generics.len == 1) {
                     self.expr_types.put(let.value, declared_ty) catch return TypeError.OutOfMemory;
                 }
-                if (!self.valueAssignableTo(declared_ty, val_ty)) {
+                // DEF-STRING-STR-CONTRACT (S05 ruling A): a Str-annotated
+                // let initialized from a raw String / string literal takes
+                // the same zero-copy ptr+len view as a call argument.
+                // Record it for codegen and skip the strict assignability
+                // check (the binding's declared type stays Str; the
+                // initializer keeps its own type so the view has a source).
+                const str_view_coerced = let.ty != null and self.canStringToStrView(declared_ty, let.value, val_ty);
+                if (str_view_coerced) {
+                    self.str_view_coerce_args.put(let.value, {}) catch return TypeError.OutOfMemory;
+                }
+                if (!str_view_coerced and !self.valueAssignableTo(declared_ty, val_ty)) {
                     if (declared_ty.* == .user_defined and std.mem.eql(u8, declared_ty.user_defined.name, "Slice") and declared_ty.user_defined.generics.len == 1 and val_ty.* == .borrow) {
                         if (arrayType(val_ty.borrow)) |arr| {
                             if (self.typesEqual(declared_ty.user_defined.generics[0], arr.elem)) {

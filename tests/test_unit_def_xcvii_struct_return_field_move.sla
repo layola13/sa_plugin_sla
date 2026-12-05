@@ -1,0 +1,73 @@
+@import "sa_std/vec.sa"
+
+// DEF (xcvii) DEF-SLA-STRUCT-RETURN-DROP-DOUBLEFREE regression.
+// A local declared with the same name in two sibling branches is emitted
+// under an alias temporary. When one of its fields is moved into a
+// returned struct literal, the checker's place-taint key uses the source
+// name (`fold.table`) while drop queries use the alias (`tmp_N.table`).
+// Before the fix the scope-exit drop deep-freed the moved field again and
+// the caller's drop of the returned struct freed the same Vec header a
+// second time (rc=134 free(): invalid pointer / rc=139 segfault).
+// A single-binding local only got a shell free; this test must match that.
+struct XcvRange {
+    lo: i64,
+    hi: i64,
+    stride: i64,
+}
+
+struct XcvTable {
+    r16: Vec<XcvRange>,
+    r32: Vec<XcvRange>,
+    latin: i64,
+}
+
+struct XcvCat {
+    found: bool,
+    table: XcvTable,
+}
+
+struct XcvResult {
+    found: bool,
+    tab: XcvTable,
+    fold: XcvTable,
+    fold_found: bool,
+    sign: i64,
+}
+
+fn xcv_empty() -> XcvTable {
+    return XcvTable { r16: Vec::new(), r32: Vec::new(), latin: 0 };
+}
+
+fn xcv_braille() -> XcvTable {
+    let r = Vec::new();
+    r.push(XcvRange { lo: 10240, hi: 10495, stride: 1 });
+    return XcvTable { r16: r, r32: Vec::new(), latin: 0 };
+}
+
+fn xcv_fold() -> XcvCat {
+    return XcvCat { found: true, table: xcv_braille() };
+}
+
+// Both branches bind `fold`, move fold.table into the returned literal,
+// then read fold.found. The alias-aware drop query must skip the moved
+// field in both branches.
+fn xcv_pick(flag: bool) -> XcvResult {
+    if flag {
+        let fold = xcv_fold();
+        return XcvResult { found: fold.found, tab: xcv_braille(), fold: fold.table, fold_found: fold.found, sign: 1 };
+    };
+    let fold = xcv_fold();
+    return XcvResult { found: fold.found, tab: xcv_empty(), fold: fold.table, fold_found: fold.found, sign: 2 };
+}
+
+@test "def xcvii field move into return struct does not double free"() {
+    let r = xcv_pick(true);
+    if len(r.fold.r16) != 1 { panic(1); };
+    if r.fold.r16[0].lo != 10240 { panic(2); };
+    if r.sign != 1 { panic(3); };
+
+    let r2 = xcv_pick(false);
+    if len(r2.fold.r16) != 1 { panic(4); };
+    if r2.fold.r16[0].hi != 10495 { panic(5); };
+    if r2.sign != 2 { panic(6); };
+}

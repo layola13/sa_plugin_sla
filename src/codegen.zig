@@ -623,6 +623,50 @@ pub const Codegen = struct {
         return name;
     }
 
+    // DEF-SLA-STRUCT-RETURN-DROP-DOUBLEFREE: the checker's place-taint
+    // pass keys a field move by its *source* name (e.g. `fold.table`),
+    // but a local declared with the same name in more than one sibling
+    // branch is emitted under an alias tmp (e.g. `tmp_347`). Every drop
+    // query uses the resolved name, so the moved-field taint was missed
+    // and the scope-exit deep drop freed the field a second time after
+    // it had been moved into a returned struct literal. Translate the
+    // alias root back to the source binding(s) for the query, so an
+    // aliased local gets the same shell-only drop as a single binding.
+    fn dropTaintCovers(self: *Codegen, node: ?*const ast.Node, key: []const u8) bool {
+        if (self.tc.dropTaintCoversAt(node, key)) return true;
+        return self.dropCoversViaAlias(node, key, false);
+    }
+
+    fn dropCloneCovers(self: *Codegen, node: ?*const ast.Node, key: []const u8) bool {
+        if (self.tc.dropCloneCoversAt(node, key)) return true;
+        return self.dropCoversViaAlias(node, key, true);
+    }
+
+    fn dropCoversViaAlias(self: *Codegen, node: ?*const ast.Node, key: []const u8, clones: bool) bool {
+        var it = self.binding_aliases.iterator();
+        while (it.next()) |entry| {
+            const source = entry.key_ptr.*;
+            for (entry.value_ptr.items) |alias| {
+                var suffix: ?[]const u8 = null;
+                if (std.mem.eql(u8, key, alias)) {
+                    suffix = "";
+                } else if (key.len > alias.len and std.mem.startsWith(u8, key, alias)) {
+                    const next = key[alias.len];
+                    if (next == '.' or next == '[') suffix = key[alias.len..];
+                }
+                if (suffix) |s| {
+                    const alt = std.fmt.allocPrint(self.allocator, "{s}{s}", .{ source, s }) catch continue;
+                    const covered = if (clones)
+                        self.tc.dropCloneCoversAt(node, alt)
+                    else
+                        self.tc.dropTaintCoversAt(node, alt);
+                    if (covered) return true;
+                }
+            }
+        }
+        return false;
+    }
+
     fn bindingStorageAddress(self: *Codegen, name: []const u8) ?[]const u8 {
         if (self.injected_address_bindings.get(name)) |address| return address;
         return null;
@@ -1566,7 +1610,7 @@ pub const Codegen = struct {
                 switch (plan.*) {
                     .deep_struct => |fields| try self.emitStructFieldDropsText(resolved_name, binding_ty, fields, resolved_name, self.current_drop_node),
                     .deep_vec => |elem_plan| {
-                        if (!self.tc.dropTaintCoversAt(self.current_drop_node, resolved_name) and !self.tc.dropCloneCoversAt(self.current_drop_node, resolved_name)) {
+                        if (!self.dropTaintCovers(self.current_drop_node, resolved_name) and !self.dropCloneCovers(self.current_drop_node, resolved_name)) {
                             try self.emitVecElementDropsText(resolved_name, binding_ty, elem_plan, resolved_name, self.current_drop_node);
                         }
                         self.outPrint("    EXPAND VEC_FREE {s}\n", .{resolved_name}) catch return CodegenError.CodegenError;
@@ -1574,7 +1618,7 @@ pub const Codegen = struct {
                         return;
                     },
                     .deep_growvec => |elem_plan| {
-                        if (!self.tc.dropTaintCoversAt(self.current_drop_node, resolved_name) and !self.tc.dropCloneCoversAt(self.current_drop_node, resolved_name)) {
+                        if (!self.dropTaintCovers(self.current_drop_node, resolved_name) and !self.dropCloneCovers(self.current_drop_node, resolved_name)) {
                             try self.emitGrowVecElementDropsText(resolved_name, binding_ty, elem_plan, resolved_name, self.current_drop_node);
                         }
                         self.outPrint("    EXPAND GROWVEC_FREE {s}\n", .{resolved_name}) catch return CodegenError.CodegenError;
@@ -1656,7 +1700,7 @@ pub const Codegen = struct {
                 // A tainted tuple shallow-releases, like every other
                 // plan kind.
                 if (ty.* == .tuple) {
-                    if (may_alias and self.tc.dropTaintCoversAt(taint_node, key)) {
+                    if (may_alias and self.dropTaintCovers(taint_node, key)) {
                         try self.emitRelease(value_reg);
                         return;
                     }
@@ -1665,7 +1709,7 @@ pub const Codegen = struct {
                 try self.emitRelease(value_reg);
             },
             .buffer => {
-                if (may_alias and self.tc.dropTaintCoversAt(taint_node, key)) {
+                if (may_alias and self.dropTaintCovers(taint_node, key)) {
                     try self.emitRelease(value_reg);
                     return;
                 }
@@ -1677,7 +1721,7 @@ pub const Codegen = struct {
                 }
             },
             .deep_vec => |elem_plan| {
-                if (may_alias and self.tc.dropTaintCoversAt(taint_node, key)) {
+                if (may_alias and self.dropTaintCovers(taint_node, key)) {
                     try self.emitRelease(value_reg);
                     return;
                 }
@@ -1685,7 +1729,7 @@ pub const Codegen = struct {
                 // with the clone; skip the element loop (the clone's
                 // deep drop frees them) but still free the container
                 // below.
-                if (!self.tc.dropTaintCoversAt(taint_node, key) and !self.tc.dropCloneCoversAt(taint_node, key)) {
+                if (!self.dropTaintCovers(taint_node, key) and !self.dropCloneCovers(taint_node, key)) {
                     try self.emitVecElementDropsText(value_reg, ty, elem_plan, key, taint_node);
                 }
                 if (free_container) {
@@ -1696,7 +1740,7 @@ pub const Codegen = struct {
                 }
             },
             .buffer_growvec => {
-                if (may_alias and self.tc.dropTaintCoversAt(taint_node, key)) {
+                if (may_alias and self.dropTaintCovers(taint_node, key)) {
                     try self.emitRelease(value_reg);
                     return;
                 }
@@ -1708,12 +1752,12 @@ pub const Codegen = struct {
                 }
             },
             .deep_growvec => |elem_plan| {
-                if (may_alias and self.tc.dropTaintCoversAt(taint_node, key)) {
+                if (may_alias and self.dropTaintCovers(taint_node, key)) {
                     try self.emitRelease(value_reg);
                     return;
                 }
                 // DEF-VECCLONE-A: see .deep_vec above.
-                if (!self.tc.dropTaintCoversAt(taint_node, key) and !self.tc.dropCloneCoversAt(taint_node, key)) {
+                if (!self.dropTaintCovers(taint_node, key) and !self.dropCloneCovers(taint_node, key)) {
                     try self.emitGrowVecElementDropsText(value_reg, ty, elem_plan, key, taint_node);
                 }
                 if (free_container) {
@@ -1729,7 +1773,7 @@ pub const Codegen = struct {
                 // at its own key: shallow to the husk release like
                 // every other plan kind instead of recursing into
                 // fields whose ownership already moved out.
-                if (may_alias and self.tc.dropTaintCoversAt(taint_node, key)) {
+                if (may_alias and self.dropTaintCovers(taint_node, key)) {
                     try self.emitRelease(value_reg);
                     return;
                 }
@@ -1754,7 +1798,7 @@ pub const Codegen = struct {
     // is for the emitRelease binding fallthrough, whose generic tail
     // releases the caller's register itself.
     fn emitSmartPointerDropText(self: *Codegen, value_reg: []const u8, ty: *const ast.Type, plan: *const lowering_rules.DropPlan, key: []const u8, taint_node: ?*const ast.Node, may_alias: bool, release_value: bool) CodegenError!void {
-        if (may_alias and self.tc.dropTaintCoversAt(taint_node, key)) {
+        if (may_alias and self.dropTaintCovers(taint_node, key)) {
             if (release_value) try self.emitRelease(value_reg);
             return;
         }
@@ -1953,7 +1997,7 @@ pub const Codegen = struct {
     /// follow-up: it must drop children without freeing the inline
     /// element struct, unlike the Vec element loop.
     fn emitArrayBufferDropText(self: *Codegen, buf_reg: []const u8, key: []const u8, taint_node: ?*const ast.Node, may_alias: bool) CodegenError!void {
-        if (may_alias and self.tc.dropTaintCoversAt(taint_node, key)) {
+        if (may_alias and self.dropTaintCovers(taint_node, key)) {
             try self.emitRelease(buf_reg);
             return;
         }
@@ -2031,7 +2075,7 @@ pub const Codegen = struct {
         // DEF-VECCLONE-A: a cloned binding shares its elements with
         // the clone; skip the element loop (the caller still frees the
         // container with VEC_FREE / GROWVEC_FREE).
-        if (self.tc.dropTaintCoversAt(self.current_drop_node, resolved_name) or self.tc.dropCloneCoversAt(self.current_drop_node, resolved_name)) return;
+        if (self.dropTaintCovers(self.current_drop_node, resolved_name) or self.dropCloneCovers(self.current_drop_node, resolved_name)) return;
         switch (plan.*) {
             .deep_vec => try self.emitVecElementDropsText(resolved_name, ty, plan.deep_vec, resolved_name, self.current_drop_node),
             .deep_growvec => try self.emitGrowVecElementDropsText(resolved_name, ty, plan.deep_growvec, resolved_name, self.current_drop_node),
@@ -2425,12 +2469,12 @@ pub const Codegen = struct {
                 continue;
             }
             const resolved = self.resolveBindingName(name);
-            const clone_covered = self.tc.dropCloneCoversAt(self.current_drop_node, resolved);
+            const clone_covered = self.dropCloneCovers(self.current_drop_node, resolved);
             // Q3 checker_proof_only: the taint fact Pass B may use is
             // the checker's per-node snapshot at this exit. When there
             // is no exit node the query falls back to the whole-program
             // union, which NEVER justifies a delete — record false.
-            const taint_covered = if (self.current_drop_node) |n| self.tc.dropTaintCoversAt(n, resolved) else false;
+            const taint_covered = if (self.current_drop_node) |n| self.dropTaintCovers(n, resolved) else false;
             const ty_opt = self.local_binding_types.get(resolved);
             const plan_opt: ?*const lowering_rules.DropPlan = if (ty_opt) |t| self.tc.planValueDrop(t) catch null else null;
             const kind: drop_sep.DropKind = blk: {
@@ -2458,8 +2502,8 @@ pub const Codegen = struct {
                                 const field_ty = self.fieldTypeForType(t, field.name) orelse continue;
                                 if (field.plan.* == .none and field_ty.* != .array) continue;
                                 const child_key = std.fmt.allocPrint(self.allocator, "{s}.{s}", .{ resolved, field.name }) catch return CodegenError.OutOfMemory;
-                                const child_clone = self.tc.dropCloneCoversAt(self.current_drop_node, child_key);
-                                const child_taint = if (self.current_drop_node) |n| self.tc.dropTaintCoversAt(n, child_key) else false;
+                                const child_clone = self.dropCloneCovers(self.current_drop_node, child_key);
+                                const child_taint = if (self.current_drop_node) |n| self.dropTaintCovers(n, child_key) else false;
                                 try items.append(.{
                                     .local = resolved,
                                     .key = child_key,
@@ -2484,8 +2528,8 @@ pub const Codegen = struct {
                         const elem_plan = self.tc.planValueDrop(elem_ty) catch continue;
                         if (elem_plan.kind() == .none and elem_ty.* != .array) continue;
                         const child_key = std.fmt.allocPrint(self.allocator, "{s}.{d}", .{ resolved, index }) catch return CodegenError.OutOfMemory;
-                        const child_clone = self.tc.dropCloneCoversAt(self.current_drop_node, child_key);
-                        const child_taint = if (self.current_drop_node) |n| self.tc.dropTaintCoversAt(n, child_key) else false;
+                        const child_clone = self.dropCloneCovers(self.current_drop_node, child_key);
+                        const child_taint = if (self.current_drop_node) |n| self.dropTaintCovers(n, child_key) else false;
                         try items.append(.{
                             .local = resolved,
                             .key = child_key,

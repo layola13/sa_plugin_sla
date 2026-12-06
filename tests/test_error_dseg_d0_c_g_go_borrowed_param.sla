@@ -1,0 +1,12 @@
+// expect: GoNonWordParam
+// D0 C-g (ANALYSIS-D §5, muse 36479): go boundary rejects a borrowed spawn parameter.
+// TODAY: sla check (Rust sla-checker) rejects GoNonWordParam — measured 2026-12-06; the Zig plugin source instead says "takes a borrowed parameter" (type_checker.zig:4464), which does not fire for a declared // TODAY: sla reject (checkGoExpr, type_checker.zig:4694-4707; cf. test_error_arena_go_spawn.sla for the go-boundary family).i32 param (borrow-ness is Param.is_borrow, not a .borrow type).
+// AFTER-D: reject.
+fn worker(v: &i32) -> void {
+}
+
+fn main() -> i32 {
+    let x = 100;
+    let h = go worker(&x);
+    return 0;
+}

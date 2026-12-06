@@ -87,6 +87,19 @@ judge ShaderDuplicateName "ShaderDuplicateName" \
 judge ShaderStageViolation "ShaderStageViolation" \
     "$SA" sla check tests/test_error_shader_stage_violation.sla
 
+# D0 spawn/go borrow-boundary diagnostics (muse 36479; locked by
+# rust2asm D0 probes, verdicts measured with `sla check`).
+judge BorrowEscape-spawn-borrow-arg "closure borrows" \
+    "$SA" sla check tests/test_error_dseg_d0_c_d_spawn_borrow_arg.sla
+judge BorrowEscape-spawn-borrow-capture "closure captures borrowed value" \
+    "$SA" sla check tests/test_error_dseg_d0_c_e_spawn_borrow_capture.sla
+judge BorrowEscape-spawn-closure-write "closure writes" \
+    "$SA" sla check tests/test_error_dseg_d0_c_f_spawn_closure_write.sla
+judge GoNonWordParam-borrowed-param "GoNonWordParam" \
+    "$SA" sla check tests/test_error_dseg_d0_c_g_go_borrowed_param.sla
+judge BorrowEscape-spawn-closure-release "closure releases borrowed value" \
+    "$SA" sla check tests/test_error_dseg_d0_c_h_spawn_closure_release.sla
+
 # MonomorphizeError surfaces under its prose label "Monomorphization
 # Error"; the concrete set member rides along in the same message.
 judge MonomorphizeError "Monomorphization Error" \

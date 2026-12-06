@@ -1,0 +1,21 @@
+// expect: closure borrows
+// D0 C-d (ANALYSIS-D §5, muse 36479): borrow created inside a spawn closure body against an enclosing place.
+// TODAY: sla reject BorrowEscape (checkSpawnClosureBorrowEscape, type_checker.zig:4139; cf. test_error_spawn_closure_borrow_arg.sla).
+// AFTER-D: reject.
+@import "sa_std/thread.sa"
+@import "sa_std/core/result.sa"
+@import "sa_std/io/print.sai"
+@import "sa_std/fmt.sai"
+
+fn modify(value: &i32) -> void {
+    *value += 10;
+}
+
+fn main() -> i32 {
+    let number = 100;
+    let h = thread::spawn(^|| modify(&number));
+    number = 200;
+    let r = h.join().unwrap();
+    println("{}", number);
+    return 0;
+}

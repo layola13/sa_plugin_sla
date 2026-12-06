@@ -1,0 +1,19 @@
+// expect: closure writes
+// D0 C-f (ANALYSIS-D §5, muse 36479): assignment to an enclosing place from inside a spawn closure body.
+// NOTE: SLA closure bodies are a single expression (parseClosureLiteral, parser.zig:2805); a block body
+// `^|| { ... }` does NOT parse (UnexpectedToken at `{`). The assignment is placed inside an if-expr
+// body, which walkSpawnBoundaryNode still reaches via its .if_expr arm.
+// TODAY: sla reject BorrowEscape (walkSpawnBoundaryNode .assign_stmt) — VERIFY by sla check run.
+// AFTER-D: reject.
+@import "sa_std/thread.sa"
+@import "sa_std/core/result.sa"
+@import "sa_std/io/print.sai"
+@import "sa_std/fmt.sai"
+
+fn main() -> i32 {
+    let number = 100;
+    let h = thread::spawn(^|| if true { number = 200; });
+    let r = h.join().unwrap();
+    println("{}", number);
+    return 0;
+}

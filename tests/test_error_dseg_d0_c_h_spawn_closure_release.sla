@@ -1,0 +1,18 @@
+// expect: closure releases borrowed value
+// D0 C-h (ANALYSIS-D §5, muse 36479): !r; release of an enclosing borrow inside a spawn closure body.
+// NOTE: same single-expression-body constraint as C-f: the release sits inside an if-expr body.
+// TODAY: sla reject BorrowEscape (walkSpawnBoundaryNode .release_stmt) — VERIFY by sla check run.
+// AFTER-D: reject.
+@import "sa_std/thread.sa"
+@import "sa_std/core/result.sa"
+@import "sa_std/io/print.sai"
+@import "sa_std/fmt.sai"
+
+fn main() -> i32 {
+    let number = 100;
+    let r = &number;
+    let h = thread::spawn(^|| if true { !r; });
+    let st = h.join().unwrap();
+    println("{}", number);
+    return 0;
+}

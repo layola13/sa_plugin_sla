@@ -420,6 +420,22 @@ pub const TypeChecker = struct {
     assign_rhs_target_name: ?[]const u8 = null,
     assign_rhs_value: ?*const ast.Node = null,
     field_borrows: std.array_list.Managed(FieldBorrow),
+    // DEF-SLA-FIELD-MOVE-UNTRACKED (SEG93): Rust-style partial moves.
+    // A by-value move of a place `s.f` is recorded here so the moved
+    // field (and any overlapping/an ancestor place) is Consumed while
+    // disjoint sibling fields stay usable. Keyed by the root binding's
+    // Symbol pointer, so a shadowed name in another scope does not
+    // inherit the move.
+    field_moves: std.array_list.Managed(FieldMove),
+    // Moves found while validating a call's argument places are staged
+    // here and committed only after the argument expressions have been
+    // checked, so checking the moved expression itself does not trip
+    // its own freshly recorded consumption.
+    pending_field_moves: std.array_list.Managed(FieldMove),
+    // Depth of field-base evaluation: reading `s.g` to reach a sibling
+    // after `s.f` was moved is legal, so an intermediate field base is
+    // not itself a use of the moved place.
+    checking_place_base: usize = 0,
     global_scope: ?*Scope,
     unsafe_depth: usize,
     injected_scope_bindings: []const InjectedScopeBinding,
@@ -440,6 +456,8 @@ pub const TypeChecker = struct {
         return .{
             .allocator = allocator,
             .field_borrows = std.array_list.Managed(FieldBorrow).init(allocator),
+            .field_moves = std.array_list.Managed(FieldMove).init(allocator),
+            .pending_field_moves = std.array_list.Managed(FieldMove).init(allocator),
             .structs = std.StringHashMap(*ast.StructDecl).init(allocator),
             .type_aliases = std.StringHashMap(*ast.TypeAliasDecl).init(allocator),
             .alias_struct_cache = std.StringHashMap(*ast.StructDecl).init(allocator),
@@ -656,6 +674,14 @@ pub const TypeChecker = struct {
         place: FieldPlace,
         borrower: []const u8,
         def_scope: *Scope,
+    };
+
+    // SEG93: a recorded by-value move of a place. The root symbol
+    // pointer disambiguates shadowed bindings that share a source name.
+    const FieldMove = struct {
+        place: FieldPlace,
+        root_sym: *Symbol,
+        moved_by: []const u8,
     };
 
     fn placeOfExpr(self: *TypeChecker, expr: *const ast.Node) ?FieldPlace {
@@ -2457,6 +2483,54 @@ pub const TypeChecker = struct {
         self.field_borrows.append(.{ .place = place, .borrower = borrower, .def_scope = scope }) catch return TypeError.OutOfMemory;
     }
 
+    // ---- SEG93: per-field move tracking (option A, Rust partial moves) ----
+
+    /// True when `place` overlaps any already-moved place of the same
+    /// root binding. Overlap covers the moved field itself, its
+    /// ancestors (whole-owner use after a partial move) and its
+    /// descendants (use of a sub-field of a moved struct). Disjoint
+    /// siblings do not overlap, so they stay usable.
+    fn fieldPlaceConsumed(self: *TypeChecker, scope: *Scope, place: FieldPlace) bool {
+        const sym = scope.lookup(place.root) orelse return false;
+        for (self.field_moves.items) |entry| {
+            if (entry.root_sym != sym) continue;
+            if (fieldPlacesOverlap(entry.place, place)) return true;
+        }
+        return false;
+    }
+
+    fn registerFieldMove(self: *TypeChecker, scope: *Scope, place: FieldPlace, moved_by: []const u8) TypeError!void {
+        const sym = scope.lookup(place.root) orelse return;
+        self.pending_field_moves.append(.{ .place = place, .root_sym = sym, .moved_by = moved_by }) catch return TypeError.OutOfMemory;
+    }
+
+    /// Commit the current call's staged moves. Called after that call's
+    /// argument expressions have been type-checked.
+    fn flushFieldMoves(self: *TypeChecker) void {
+        for (self.pending_field_moves.items) |entry| self.field_moves.append(entry) catch {};
+        self.pending_field_moves.clearRetainingCapacity();
+    }
+
+    /// Evaluate the base of a field projection. The base is only a
+    /// stepping stone to a (possibly disjoint) sibling, so the field
+    /// move check is suppressed while it is checked.
+    fn checkFieldBase(self: *TypeChecker, expr: *ast.Node, scope: *Scope) TypeError!*ast.Type {
+        self.checking_place_base += 1;
+        defer self.checking_place_base -= 1;
+        return self.checkExpr(expr, scope);
+    }
+
+    /// A place that carries field/index/deref structure but cannot be
+    /// modelled by `placeOfExpr` (for example a field of a call result)
+    /// is an ambiguous projection. Under option A it must be rejected
+    /// loudly rather than accepted silently.
+    fn nodeHasPlaceShape(node: *const ast.Node) bool {
+        return switch (node.*) {
+            .field_expr, .index_expr, .deref_expr, .move_expr => true,
+            else => false,
+        };
+    }
+
     /// The place a let/assign value borrows from, when the value is a
     /// direct borrow of a place, an alias of a tracked borrow binding,
     /// an alias of a direct borrow source, or a borrow-typed field/index
@@ -2691,6 +2765,22 @@ pub const TypeChecker = struct {
         return self.typeIsCopy(ty);
     }
 
+    /// A plain by-value argument is a real move only when its type is
+    /// not a pure Copy read AND the emitters do not preserve the source
+    /// by shallow-copying the value at the call boundary. All-scalar
+    /// user structs fall in the latter class: passing `s.f` by value
+    /// copies it, so the field is not Consumed. Without this guard the
+    /// new field tracker would reject currently-legal scalar-struct
+    /// field reads as moves.
+    fn argByValueMovesPlace(self: *TypeChecker, params: ?[]const ast.Param, i: usize, arg: *const ast.Node, scope: *Scope) bool {
+        if (self.plainArgIsCopyRead(arg, scope)) return false;
+        const ty = self.placeExprType(arg, scope) orelse return true;
+        if (params) |ps| {
+            if (i < ps.len and self.callArgShallowCopyPreserved(arg, ps[i], ty)) return false;
+        }
+        return true;
+    }
+
     /// Pairwise place-overlap validation for one call's arguments.
     /// Borrowed places come from explicit borrow expressions, from
     /// plain places passed to borrow parameters (auto-borrow), or from
@@ -2726,15 +2816,30 @@ pub const TypeChecker = struct {
                 }
                 if (is_borrowed) {
                     ap.borrowed = p;
-                } else if (!self.plainArgIsCopyRead(arg, scope)) {
+                } else if (self.argByValueMovesPlace(params, i, arg, scope)) {
                     ap.plain = p;
                 }
             }
+            // SEG93 conservative fallback: a field/index/deref-shaped
+            // by-value argument whose place cannot be modelled is an
+            // ambiguous projection. Reject loudly with a named
+            // diagnostic instead of accepting an untracked move.
+            if (ap.plain == null and arg.* != .borrow_expr and
+                nodeHasPlaceShape(arg) and self.argByValueMovesPlace(params, i, arg, scope))
+            {
+                self.setError("FieldMoveUnmodelledPlace: call to {s} passes a place whose projection cannot be modelled precisely; refusing to accept a possibly-untracked by-value field move", .{call_name});
+                return TypeError.CompileError;
+            }
             places.append(ap) catch return TypeError.OutOfMemory;
         }
-        // Borrowed places against live local borrows.
+        // Borrowed places against live local borrows and already-moved
+        // fields (a moved field may not be borrowed afterwards).
         for (places.items) |ap| {
             if (ap.borrowed) |bp| {
+                if (bp.segs.len > 0 and self.fieldPlaceConsumed(scope, bp)) {
+                    self.setError("UseAfterMove: borrowed place `{s}` was already moved by value", .{self.fieldPlaceDesc(bp)});
+                    return TypeError.UseAfterMove;
+                }
                 if (self.liveFieldBorrowConflict(scope, bp)) |conflict| {
                     self.setError("BorrowConflict: call to {s} borrows `{s}` while `{s}` is still borrowed by `{s}`", .{ call_name, self.fieldPlaceDesc(bp), self.fieldPlaceDesc(conflict.place), conflict.borrower });
                     return TypeError.InvalidBorrow;
@@ -2767,15 +2872,36 @@ pub const TypeChecker = struct {
                 }
             }
         }
-        // By-value move of a root while a field of it is borrowed.
-        for (args, places.items) |arg, ap| {
-            if (ap.plain == null or arg.* != .identifier) continue;
-            const sym = scope.lookup(arg.identifier) orelse continue;
-            if (self.typeIsCopy(sym.ty) or isBorrowLikeType(sym.ty)) continue;
-            if (self.rootHasLiveFieldBorrow(scope, arg.identifier)) |conflict| {
-                self.setError("BorrowConflict: call to {s} moves `{s}` while `{s}` is still borrowed by `{s}`", .{ call_name, arg.identifier, self.fieldPlaceDesc(conflict.place), conflict.borrower });
-                return TypeError.InvalidBorrow;
+        // SEG93: by-value move of ANY place (whole root, field, nested
+        // field, element). The previous code only handled a whole-root
+        // identifier, which is why `consume(h.data)` with a live borrow
+        // of `h.data` was silently accepted. Rust-style partial moves:
+        // moving a place that overlaps a live borrow is rejected, a
+        // place already Consumed may not be moved again, and the move
+        // is recorded per-place so siblings remain usable.
+        for (places.items) |ap| {
+            const p = ap.plain orelse continue;
+            // Whole-root moves keep the established symbol-level
+            // Consumed machinery and its existing diagnostics. Only
+            // non-root (field/element) places use the new path tracker.
+            if (p.segs.len == 0) continue;
+            if (self.fieldPlaceConsumed(scope, p)) {
+                self.setError("UseAfterMove: call to {s} moves `{s}` by value, but that place was already moved", .{ call_name, self.fieldPlaceDesc(p) });
+                return TypeError.UseAfterMove;
             }
+            // Move-out-of-borrowed-content: `(*e).msg` rooted at a
+            // borrow binding takes the owner out of borrowed storage.
+            if (scope.lookup(p.root)) |sym| {
+                if (isBorrowLikeType(sym.ty)) {
+                    self.setError("BorrowUseAfterInvalidation: call to {s} cannot move `{s}` out of borrowed content", .{ call_name, self.fieldPlaceDesc(p) });
+                    return TypeError.BorrowUseAfterInvalidation;
+                }
+            }
+            if (self.liveFieldBorrowConflict(scope, p)) |conflict| {
+                self.setError("BorrowUseAfterInvalidation: call to {s} moves `{s}` by value while `{s}` is still borrowed by `{s}`; the borrow would dangle", .{ call_name, self.fieldPlaceDesc(p), self.fieldPlaceDesc(conflict.place), conflict.borrower });
+                return TypeError.BorrowUseAfterInvalidation;
+            }
+            try self.registerFieldMove(scope, p, call_name);
         }
     }
 
@@ -5204,6 +5330,9 @@ pub const TypeChecker = struct {
                 try self.checkVariadicTrailingArg(arg, scope, call_name);
             }
         }
+        // SEG93: commit this call's field moves only after every
+        // argument expression has been checked.
+        self.flushFieldMoves();
     }
 
     fn checkStaticCallBySymbol(
@@ -9149,7 +9278,6 @@ pub const TypeChecker = struct {
         return self.expr_types.get(last.expr_stmt);
     }
 
-
     /// DEF-ADDSEG (checker site): result type of a binary node from
     /// its operand types -- the post-operand half of checkExprImpl's
     /// binary arm, extracted verbatim so checkBinaryChain can fold
@@ -9392,6 +9520,16 @@ pub const TypeChecker = struct {
                     return try self.makeOrderingType();
                 }
                 if (scope.lookup(name)) |sym| {
+                    // SEG93: a partially moved owner may not be used as
+                    // a whole value; disjoint field reads are exempt
+                    // because their base is checked with
+                    // `checking_place_base` raised.
+                    if (self.checking_place_base == 0 and sym.state == .active) {
+                        if (self.fieldPlaceConsumed(scope, .{ .root = name, .segs = &.{} })) {
+                            self.setError("UseAfterMove: owner `{s}` has a field that was already moved by value; the whole owner cannot be used after a partial move", .{name});
+                            return TypeError.UseAfterMove;
+                        }
+                    }
                     if (sym.state == .consumed) {
                         if (sym.consumed_by_literal) |literal_ctx| {
                             // DEF-deep-copy: language-level diagnostic for
@@ -9560,8 +9698,21 @@ pub const TypeChecker = struct {
                 return cast.ty;
             },
             .field_expr => |field| {
+                // SEG93: a field that was moved by value is Consumed.
+                // Reading it (including via a call such as `len(h.data)`)
+                // must be rejected, but a disjoint sibling field stays
+                // usable. The place is computed without type-checking
+                // the base here, so a moved sub-field is caught too.
+                if (self.checking_place_base == 0) {
+                    if (self.placeOfExpr(expr)) |place| {
+                        if (self.fieldPlaceConsumed(scope, place)) {
+                            self.setError("UseAfterMove: field `{s}` was already moved by value and cannot be read again", .{self.fieldPlaceDesc(place)});
+                            return TypeError.UseAfterMove;
+                        }
+                    }
+                }
                 if (std.mem.eql(u8, field.field_name, "len")) {
-                    const recv_ty = try self.checkExpr(field.expr, scope);
+                    const recv_ty = try self.checkFieldBase(field.expr, scope);
                     if (isStringLikeType(recv_ty)) {
                         const ty = try self.allocator.create(ast.Type);
                         ty.* = .{ .primitive = .u64 };
@@ -9573,7 +9724,7 @@ pub const TypeChecker = struct {
                     ty.* = .{ .primitive = .u64 };
                     return ty;
                 }
-                const struct_ty = try self.checkExpr(field.expr, scope);
+                const struct_ty = try self.checkFieldBase(field.expr, scope);
                 const curr_ty = @constCast(lowering_rules.peelBorrowPointerType(struct_ty));
                 switch (curr_ty.*) {
                     .user_defined => |ud| {
@@ -9938,8 +10089,8 @@ pub const TypeChecker = struct {
                 self.arena_generation += 1;
                 defer self.arena_generation = previous_arena_generation;
                 self.closure_depth += 1;
-        defer self.closure_depth -= 1;
-        const ret_ty = try self.checkExpr(lit.body, closure_scope);
+                defer self.closure_depth -= 1;
+                const ret_ty = try self.checkExpr(lit.body, closure_scope);
                 const ty = try self.allocator.create(ast.Type);
                 ty.* = .{ .closure = .{ .params = try param_types.toOwnedSlice(), .ret = ret_ty } };
                 return ty;
@@ -9998,7 +10149,10 @@ pub const TypeChecker = struct {
                     // subscribes to a goroutine's exit and returns
                     // the notification channel Chan<(u64, i32)>:
                     // (watched handle, trap code; 0 = normal exit).
-                    if (call.args.len != 1) { self.setError("monitor(handle) expects exactly one argument: a goroutine handle (u64)", .{}); return TypeError.CompileError; }
+                    if (call.args.len != 1) {
+                        self.setError("monitor(handle) expects exactly one argument: a goroutine handle (u64)", .{});
+                        return TypeError.CompileError;
+                    }
                     const h_ty = try self.checkExpr(call.args[0], scope);
                     const h_base = lowering_rules.peelBorrowPointerType(h_ty);
                     if (!(h_base.* == .primitive and h_base.primitive == .u64)) {
@@ -11847,6 +12001,7 @@ pub const TypeChecker = struct {
                     for (call.args) |arg| {
                         try arg_types.append(try self.checkExpr(arg, scope));
                     }
+                    self.flushFieldMoves(); // SEG93: commit staged field moves
                     // J-3 (typed_macro_params): an argument bound to a
                     // parameter with a declared type must match that
                     // type, under the same compatibility rule as plain
@@ -11912,6 +12067,7 @@ pub const TypeChecker = struct {
                         const arg_ty = try self.checkExpr(arg, scope);
                         if (arg_index == 0) first_arg_ty = arg_ty;
                     }
+                    self.flushFieldMoves(); // SEG93: commit staged field moves
                     if (call.args.len == macro.arity) {
                         const ret = try self.allocator.create(ast.Type);
                         ret.* = .{ .primitive = .void_type };

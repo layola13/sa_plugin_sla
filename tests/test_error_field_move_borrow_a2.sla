@@ -1,0 +1,30 @@
+// DEF-SLA-FIELD-MOVE-UNTRACKED (SEG93) shape A2, Kit minim
+// /media/vdb/kit-work/d0/minim_field_borrow_move_a2.sla.
+// Deeper observation: after borrowing and moving the field, the borrow
+// is used to read an element of the freed heap buffer.
+struct Holder {
+    data: Vec<u8>,
+}
+
+fn __dbg_push(v: &Vec<u8>, b: u8) -> void {
+    v.push(b);
+}
+
+fn consume(v: Vec<u8>) -> u64 {
+    return len(v);
+}
+
+fn main() -> i32 {
+    let h = Holder { data: Vec::new() };
+    __dbg_push(&h.data, 78u8);
+    let r = &h.data;
+    let n = consume(h.data);
+    let first = (*r)[0];
+    if n != 1 {
+        return 1;
+    };
+    if first != 78u8 {
+        return 2;
+    };
+    return 0;
+}

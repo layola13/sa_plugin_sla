@@ -206,6 +206,24 @@ judge_ok bigint-literal-pinned "$SA" sla check tests/diagnostics/bigint_expr/rep
 judge BigIntLiteralUnpinnedImport "FileNotFound" \
     bash -c 'd=$(mktemp -d) && cp tests/diagnostics/bigint_expr_unpinned/repro.sla "$d/" && cd "$d" && env -u SLA_STD_DIR -u SA_STD_DIR "$1" sla check repro.sla' _ "$SA"
 
+# DEF-SLA-FIELD-MOVE-UNTRACKED (SEG93): Rust-style partial moves with
+# per-field move tracking. The four Kit minims were rc=0 (silent
+# wrong-accepts) at the 45733816 baseline. A moved field is Consumed,
+# moving it while a borrow is live is rejected, disjoint siblings stay
+# usable, and an unmodelled projection is rejected with a named
+# diagnostic rather than accepted silently.
+judge FieldMoveBorrowUse "BorrowUseAfterInvalidation" \
+    "$SA" sla check tests/test_error_field_move_borrow_a.sla
+judge FieldMoveBorrowUseElement "BorrowUseAfterInvalidation" \
+    "$SA" sla check tests/test_error_field_move_borrow_a2.sla
+judge FieldMoveBorrowUseHeapReuse "BorrowUseAfterInvalidation" \
+    "$SA" sla check tests/test_error_field_move_borrow_a3.sla
+judge FieldMoveUseAfterMove "UseAfterMove" \
+    "$SA" sla check tests/test_error_field_move_use_after.sla
+judge FieldMoveUnmodelledPlace "FieldMoveUnmodelledPlace" \
+    "$SA" sla check tests/test_error_field_move_unmodelled_place.sla
+judge_ok field-move-partial-ok "$SA" sla check tests/test_diag_field_move_partial_ok.sla
+
 # Positive control: the judging frontends must accept a legal program.
 judge_ok control-check "$SA" sla check tests/test_diag_control_ok.sla
 

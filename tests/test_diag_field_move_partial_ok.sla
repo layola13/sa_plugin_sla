@@ -1,0 +1,31 @@
+// DEF-SLA-FIELD-MOVE-UNTRACKED (SEG93) positive control.
+// Acceptance shapes 3 and 4: moving an unborrowed field stays legal,
+// and a disjoint sibling field stays usable after the move (Rust-style
+// partial moves; do not degrade to whole-owner invalidation).
+struct Holder {
+    data: Vec<u8>,
+    other: Vec<u8>,
+}
+
+fn __dbg_push(v: &Vec<u8>, b: u8) -> void {
+    v.push(b);
+}
+
+fn consume(v: Vec<u8>) -> u64 {
+    return len(v);
+}
+
+fn main() -> i32 {
+    let h = Holder { data: Vec::new(), other: Vec::new() };
+    __dbg_push(&h.data, 78u8);
+    __dbg_push(&h.other, 99u8);
+    let n = consume(h.data);
+    let m = len(h.other);
+    if n != 1 {
+        return 1;
+    };
+    if m != 1 {
+        return 2;
+    };
+    return 0;
+}

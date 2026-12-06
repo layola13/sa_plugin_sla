@@ -17027,8 +17027,22 @@ pub const Codegen = struct {
         return lowering_rules.storedValueMovesIdentifier(value, value_ty, self.typeIsCopyValue(value_ty)) != null;
     }
 
+    /// DEF-GSA-PARSE104/138: reading an owning value out of a stack-home
+    /// binding materialises a fresh temp. Forgetting only that temp leaves
+    /// the source binding live, so a later scope-exit or loop-backedge
+    /// cleanup deep-drops the same heap object a second time (invalid free
+    /// on `ab|cd` and `(?:x|(?:xa))` regexp parse). Retire the home binding
+    /// together with the loaded value register.
+    fn retireMovedHomeSource(self: *Codegen, value: *const ast.Node, value_ty: *const ast.Type) CodegenError!void {
+        const moved_name = lowering_rules.storedValueMovesIdentifier(value, value_ty, self.typeIsCopyValue(value_ty)) orelse return;
+        const resolved = self.resolveBindingName(moved_name);
+        if (!self.stack_alloc_bindings.contains(resolved) and !self.assigned_value_slots.contains(resolved)) return;
+        try self.markConsumedBinding(resolved);
+    }
+
     fn finishStoredValueAfterSlotStore(self: *Codegen, value: *const ast.Node, value_ty: *const ast.Type, value_reg: []const u8) CodegenError!void {
         if (self.storedIdentifierNeedsRelease(value, value_ty)) {
+            try self.retireMovedHomeSource(value, value_ty);
             try self.emitForgetMovedValue(value_reg);
             return;
         }
@@ -17051,6 +17065,7 @@ pub const Codegen = struct {
             if (!self.exprResultRegNeedsRelease(value) and !exprResultNeedsRelease(value.cast_expr.expr)) return;
         }
         if (std.mem.eql(u8, typeString(value_ty), "ptr") or (!self.typeIsCopyValue(value_ty) and !lowering_rules.isBorrowLikeType(value_ty))) {
+            try self.retireMovedHomeSource(value, value_ty);
             try self.emitForgetMovedValue(value_reg);
             return;
         }

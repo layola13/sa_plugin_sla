@@ -1,0 +1,57 @@
+// DEF-GSA-PARSE104/138: a by-value struct read out of a stack-home binding
+// and stored into another slot used to retire only the loaded temp. The
+// source binding stayed live, so its loop-body cleanup deep-dropped the
+// same heap record a second time (free(): invalid pointer / SIGSEGV on
+// regexp alternation parse). This fixture pins the move-then-drop shape
+// mechanically: before the fix the test process crashes; after the fix
+// the moved value survives until the destination binding's own release.
+
+struct Seg90Record {
+    id: i64,
+    sub: Vec<i64>,
+    name: Vec<u8>,
+}
+
+fn seg90_zero() -> Seg90Record {
+    return Seg90Record { id: 0, sub: Vec::new(), name: Vec::new() };
+}
+
+fn seg90_make(id: i64) -> Seg90Record {
+    let r = Seg90Record { id: id, sub: Vec::new(), name: Vec::new() };
+    r.sub.push(id);
+    r.name.push(65u8);
+    return r;
+}
+
+fn seg90_make_pair(id: i64) -> (Seg90Record, bool) {
+    let r = seg90_make(id);
+    return (r, true);
+}
+
+@test "seg90 stack-home move into slot is not double dropped"() {
+    let first = seg90_zero();
+    let i = 0;
+    while i < 3 {
+        // Stack-home binding: assigned from a tuple destructure inside
+        // an inner block, then moved into `first` on the fallthrough
+        // path. The inner `continue` path forces a backedge cleanup for
+        // `ifirst`; only the fallthrough path transfers ownership.
+        let ifirst = seg90_zero();
+        let has = false;
+        if i < 3 {
+            let (f, ok) = seg90_make_pair(i);
+            ifirst = f;
+            has = ok;
+            if i == 1 {
+                i = i + 1;
+                continue;
+            };
+        };
+        first = ifirst;
+        i = i + 1;
+    }
+    if first.id != 2 { panic(9001); };
+    if len(first.sub) != 1 { panic(9002); };
+    if first.sub[0] != 2 { panic(9003); };
+    if first.name[0] != 65u8 { panic(9004); };
+}

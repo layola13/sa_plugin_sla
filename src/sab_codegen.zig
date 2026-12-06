@@ -8329,6 +8329,19 @@ pub const Codegen = struct {
         return out;
     }
 
+    /// DEF-SLA-VEC-CLONE-ELEMSIZE (CLAIMS xcviii): SAB mirror of the
+    /// SA-text vecCloneElementNeedsFullCopy. VEC_CLONE copies the slot
+    /// words; a heap-boxed struct element needs the follow-up full-record
+    /// copy or the clone aliases the source's element records.
+    fn vecCloneElementNeedsFullCopy(self: *Codegen, ty: *const ast.Type) bool {
+        if (self.deepCloneNeeded(ty, 0)) return true;
+        if (ty.* != .user_defined) return false;
+        const decl = self.structDeclForType(ty) orelse return false;
+        if (decl.is_opaque or decl.is_union) return false;
+        if (lowering_rules.structDeclIsInlinePod(decl)) return false;
+        return self.typeIsShallowCopyCallArgValue(ty, 0);
+    }
+
     /// DEF-deep-copy: does cloning a value of this type require more
     /// than copying its word(s)? SAB mirror of the SA-text predicate.
     fn deepCloneNeeded(self: *Codegen, ty: *const ast.Type, depth: usize) bool {
@@ -8628,7 +8641,7 @@ pub const Codegen = struct {
     /// of the fresh buffer with a deep clone of the source element.
     fn genVecCloneValueDeep(self: *Codegen, source: u32, elem_ty: *const ast.Type) anyerror!u32 {
         const out = try self.genVecCloneValue(source, elem_ty);
-        if (!self.deepCloneNeeded(elem_ty, 0)) return out;
+        if (!self.vecCloneElementNeedsFullCopy(elem_ty)) return out;
         try self.genReplaceBufferElementsWithClones(out, elem_ty, lowering_rules.VecAbi.ptr_offset, lowering_rules.VecAbi.len_offset);
         return out;
     }
@@ -8637,7 +8650,7 @@ pub const Codegen = struct {
     /// come from GrowVecAbi, never from a layout lookup.
     fn genGrowVecCloneValueDeep(self: *Codegen, source: u32, elem_ty: *const ast.Type) anyerror!u32 {
         const out = try self.genGrowVecCloneValue(source, elem_ty);
-        if (!self.deepCloneNeeded(elem_ty, 0)) return out;
+        if (!self.vecCloneElementNeedsFullCopy(elem_ty)) return out;
         try self.genReplaceBufferElementsWithClones(out, elem_ty, lowering_rules.GrowVecAbi.ptr_offset, lowering_rules.GrowVecAbi.len_offset);
         return out;
     }

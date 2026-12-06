@@ -5944,6 +5944,40 @@ pub const Codegen = struct {
         }
     }
 
+    /// DEF-STRING-STR-CONTRACT (S05 ruling A, Zig chain): emit a
+    /// zero-copy `Str` view of a raw String value at a coercion site.
+    /// `genStringLikePathRegs` resolves the String handle (or a literal
+    /// /raw_ptr binding) to its slice record and reads the ptr/len
+    /// slots -- no bytes are copied. The 16-byte view is a fresh caller
+    /// temp passed with `^`, so the callee owns it; the source String
+    /// stays owned by the caller and drops at its own scope exit.
+    /// Mirrors the Rust S05 `Str { ptr: STR_PTR(v) as u64, len: STR_LEN(v) }`.
+    fn genStringToStrViewCallArg(self: *Codegen, arg: *ast.Node, arg_ty: *const ast.Type, hoisted_allocs: *const std.array_list.Managed([]const u8)) CodegenError!LoweredCallArg {
+        const regs = try self.genStringLikePathRegs(arg, arg_ty, hoisted_allocs);
+        const view_reg = try self.newTmp();
+        self.outPrint("    {s} = alloc 16\n", .{view_reg}) catch return CodegenError.CodegenError;
+        const ptr_u64 = try self.newTmp();
+        self.outPrint("    {s} = {s} as u64\n", .{ ptr_u64, regs.ptr_reg }) catch return CodegenError.CodegenError;
+        self.outPrint("    store {s}+0, {s} as u64\n", .{ view_reg, ptr_u64 }) catch return CodegenError.CodegenError;
+        self.outPrint("    store {s}+8, {s} as u64\n", .{ view_reg, regs.len_reg }) catch return CodegenError.CodegenError;
+        // The ptr/len slots are read now; only the slice-record temp
+        // can go. The owned String (for a direct format! result) must
+        // stay alive until AFTER the call: the view points into its
+        // buffer, so releasing it here (before the call) hands the
+        // callee a dangling pointer. Defer the owner's release to the
+        // call's post-cleanup.
+        try self.emitRelease(regs.ptr_reg);
+        try self.emitRelease(regs.len_reg);
+        try self.emitRelease(regs.slice_reg);
+        const owner_deferred = regs.owner_needs_release and !std.mem.eql(u8, regs.owner_reg, regs.slice_reg);
+        const moved = std.fmt.allocPrint(self.allocator, "^{s}", .{view_reg}) catch return CodegenError.OutOfMemory;
+        return .{
+            .reg = moved,
+            .release_after_call = owner_deferred,
+            .release_reg = if (owner_deferred) regs.owner_reg else null,
+        };
+    }
+
     /// DEF-BYTES-TOSTR (Muse DM 31436): push a `Str` struct's bytes
     /// into a format buffer. A Str value is a pointer to { ptr: u64,
     /// len: u64 }; load both fields, cast the u64 address to ptr,
@@ -15425,6 +15459,16 @@ pub const Codegen = struct {
         hoisted_allocs: *const std.array_list.Managed([]const u8),
         options: CallArgLoweringOptions,
     ) CodegenError!LoweredCallArg {
+        // DEF-STRING-STR-CONTRACT (S05 ruling A): the checker recorded
+        // this arg as a raw String flowing into a Str parameter. Emit
+        // the zero-copy ptr+len view here, before any value
+        // materialization that assumes the arg's own type.
+        if (options.param) |param| {
+            if (self.tc.str_view_coerce_args.contains(arg) and self.isStrStructType(param.ty)) {
+                const arg_ty = self.resolvedTypeForExpr(arg) orelse return CodegenError.CodegenError;
+                return try self.genStringToStrViewCallArg(arg, arg_ty, hoisted_allocs);
+            }
+        }
         const copy_struct_value = (options.include_copy_struct_value and
             lowering_rules.callArgIsCopyStructValue(
                 arg,
@@ -17336,6 +17380,26 @@ pub const Codegen = struct {
                     return;
                 }
                 try self.rememberLocalBindingType(let.name, let_ty);
+                // DEF-STRING-STR-CONTRACT (S05 ruling A): the let-site
+                // twin of the call-site coercion. Build the zero-copy
+                // ptr+len view directly into the binding cell so the
+                // binding owns the 16-byte record and retires it at
+                // scope exit (no second register aliases it).
+                if (self.tc.str_view_coerce_args.contains(let.value) and self.isStrStructType(let_ty)) {
+                    const src_ty = self.resolvedTypeForExpr(let.value) orelse self.tc.expr_types.get(let.value) orelse return CodegenError.CodegenError;
+                    const path = try self.genStringLikePathRegs(let.value, src_ty, hoisted_allocs);
+                    self.outPrint("    {s} = alloc 16\n", .{let.name}) catch return CodegenError.CodegenError;
+                    const ptr_u64 = try self.newTmp();
+                    self.outPrint("    {s} = {s} as u64\n", .{ ptr_u64, path.ptr_reg }) catch return CodegenError.CodegenError;
+                    self.outPrint("    store {s}+0, {s} as u64\n", .{ let.name, ptr_u64 }) catch return CodegenError.CodegenError;
+                    self.outPrint("    store {s}+8, {s} as u64\n", .{ let.name, path.len_reg }) catch return CodegenError.CodegenError;
+                    try self.emitRelease(path.ptr_reg);
+                    try self.emitRelease(path.len_reg);
+                    try self.emitRelease(path.slice_reg);
+                    if (path.owner_needs_release and !std.mem.eql(u8, path.owner_reg, path.slice_reg)) try self.emitRelease(path.owner_reg);
+                    try self.emitStmtExitCleanups(stmt);
+                    return;
+                }
                 // (xlviii) DEF-TEXT-SELECT-TUPLE-CASE-MOVEOUT-FREE:
                 // a select/recv case binding aliases the channel
                 // scratch slot; record it so its scope-exit retire

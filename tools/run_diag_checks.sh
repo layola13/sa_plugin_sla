@@ -157,6 +157,14 @@ judge VecNewEmptyBorrow "TypeMismatch" \
     "$SA" sla check tests/test_error_def_vecnew_empty_borrow.sla
 judge_ok vecnew-empty-borrow-ok "$SA" sla check tests/test_diag_def_vecnew_empty_ok.sla
 judge_ok vecnew-empty-reopen-ok "$SA" sla check tests/test_diag_def_vecnew_empty_reopen_ok.sla
+# DEF-LOOPVEC: a Vec created in a loop body and passed by &Vec to a
+# pushing callee, then indexed in the loop scope, must reject at check
+# time when never concretized (Vec<infer> reads at i64 stride while the
+# callee writes at u8 stride); the annotated form stays clean.
+judge LoopVecUnannotated "TypeMismatch" \
+    "$SA" sla check tests/test_error_def_loopvec_unannotated.sla
+judge_ok loopvec-annotated-ok "$SA" sla check tests/test_diag_def_loopvec_annotated_ok.sla
+
 
 # D5 (dag): unsigned comparison against literal 0 whose result is
 # constant (`u >= 0` always true, `u < 0` always false, and the

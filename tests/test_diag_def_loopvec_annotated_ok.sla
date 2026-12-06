@@ -1,0 +1,24 @@
+// DEF-LOOPVEC (positive control): the same loop shape as
+// test_error_def_loopvec_unannotated.sla, but with the Vec annotated
+// Vec<u8> in its own scope. The annotation fixes the element type
+// before the borrow, so the callee writes and the caller reads at the
+// same u8 stride — this must check clean and run PASS.
+// Judged by tools/run_diag_checks.sh (judge_ok): must exit 0.
+// (Adapted from minim_loop_vec_push.gsa, frozen 2026-12-03, DM 30469;
+// main return type i64 -> i32 to match the def corpus convention.)
+
+fn __dbg_push(v: &Vec<u8>, b: u8) -> void {
+    v.push(b);
+}
+
+fn main() -> i32 {
+    let i = 0;
+    while i < 3 {
+        let v: Vec<u8> = Vec::new();
+        __dbg_push(&v, 78u8);
+        if v[0] != 78u8 { println("FAIL loop-vec-push"); return 1; };
+        i = i + 1;
+    }
+    println("PASS loop-vec-push");
+    return 0;
+}

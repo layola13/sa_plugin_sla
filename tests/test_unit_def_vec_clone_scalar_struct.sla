@@ -1,0 +1,51 @@
+@import "sa_std/vec.sa"
+
+// DEF-SLA-VEC-CLONE-ELEMSIZE (CLAIMS xcviii), SEG-81 regression.
+// VEC_CLONE copies the buffer at the element SLOT stride. Every struct
+// element is heap-boxed, so its slot is only an 8-byte record pointer:
+// without the follow-up full-record copy the clone aliases the source's
+// element records. The defect is silent — field reads look right until a
+// field of the clone is written, which also changes the source.
+// Covers 4-byte, 16-byte and 24-byte element records; every field of
+// every element is checked. 8-byte elements keep the word-copy path.
+
+struct CloneR4 { a: u32 }
+struct CloneR16 { lo: i64, hi: i64 }
+struct CloneR24 { a: i64, b: i64, c: i64 }
+
+@test "seg81 vec clone copies full element records for scalar structs"() {
+    let v4: Vec<CloneR4> = Vec::new();
+    v4.push(CloneR4 { a: 286331153 });
+    v4.push(CloneR4 { a: 572662306 });
+    let c4: Vec<CloneR4> = v4.clone();
+    if c4[0].a != 286331153 { panic(8101); };
+    if c4[1].a != 572662306 { panic(8102); };
+    c4[0].a = 999;
+    if v4[0].a != 286331153 { panic(8103); };
+    if c4[0].a != 999 { panic(8104); };
+
+    let v16: Vec<CloneR16> = Vec::new();
+    v16.push(CloneR16 { lo: 10240, hi: 10495 });
+    v16.push(CloneR16 { lo: 20000, hi: 20999 });
+    let c16: Vec<CloneR16> = v16.clone();
+    if c16[0].lo != 10240 || c16[0].hi != 10495 { panic(8105); };
+    if c16[1].lo != 20000 || c16[1].hi != 20999 { panic(8106); };
+    c16[0].lo = 999;
+    if v16[0].lo != 10240 || v16[0].hi != 10495 { panic(8107); };
+    if c16[0].lo != 999 || c16[0].hi != 10495 { panic(8108); };
+    if c16[1].lo != 20000 || c16[1].hi != 20999 { panic(8109); };
+
+    let v24: Vec<CloneR24> = Vec::new();
+    v24.push(CloneR24 { a: 11, b: 22, c: 33 });
+    v24.push(CloneR24 { a: 44, b: 55, c: 66 });
+    let c24: Vec<CloneR24> = v24.clone();
+    if c24[0].a != 11 || c24[0].b != 22 || c24[0].c != 33 { panic(8110); };
+    if c24[1].a != 44 || c24[1].b != 55 || c24[1].c != 66 { panic(8111); };
+    // SEG-81 fail-before: writing c24[0] also changes v24[0] because the
+    // shallow clone copied only the box pointer (one of three words).
+    c24[0].a = 999;
+    if v24[0].a != 11 || v24[0].b != 22 || v24[0].c != 33 { panic(8112); };
+    if c24[0].a != 999 || c24[0].b != 22 || c24[0].c != 33 { panic(8113); };
+    if v24[1].a != 44 || v24[1].b != 55 || v24[1].c != 66 { panic(8114); };
+    if c24[1].a != 44 || c24[1].b != 55 || c24[1].c != 66 { panic(8115); };
+}

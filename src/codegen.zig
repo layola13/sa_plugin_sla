@@ -14211,6 +14211,25 @@ pub const Codegen = struct {
         return out;
     }
 
+    /// DEF-SLA-VEC-CLONE-ELEMSIZE (CLAIMS xcviii): a Vec/GrowVec clone
+    /// copies the buffer with VEC_CLONE, whose elem_size is the element's
+    /// *slot* width (lowering_rules.vecElementSlotSize). A non-inline-POD
+    /// struct element is heap-boxed: its slot holds only an 8-byte record
+    /// pointer, so the memcpy copies the pointer and leaves both vectors
+    /// aliasing the same full-size record. The follow-up element loop must
+    /// therefore materialize a fresh record for such elements as well —
+    /// not only for types whose fields own handles (deepCloneNeeded).
+    /// Inline-POD structs already store their whole value in one slot word,
+    /// and 8-byte elements keep the historical zero-cost path.
+    fn vecCloneElementNeedsFullCopy(self: *Codegen, ty: *const ast.Type) bool {
+        if (self.deepCloneNeeded(ty, 0)) return true;
+        if (ty.* != .user_defined) return false;
+        const decl = self.structDeclForType(ty) orelse return false;
+        if (decl.is_opaque or decl.is_union) return false;
+        if (lowering_rules.structDeclIsInlinePod(decl)) return false;
+        return self.typeIsShallowCopyCallArgValue(ty, 0);
+    }
+
     /// DEF-deep-copy: does cloning a value of this type require more
     /// than copying its word(s) — i.e. does its closure own heap
     /// handles that a plain copy would alias? Mirrors the dispatch in
@@ -14617,7 +14636,7 @@ pub const Codegen = struct {
     /// value to the clone (the source keeps its own element).
     fn genVecCloneValueDeep(self: *Codegen, source_reg: []const u8, elem_ty: *const ast.Type) CodegenError![]const u8 {
         const out = try self.genVecCloneValue(source_reg, elem_ty);
-        if (!self.deepCloneNeeded(elem_ty, 0)) return out;
+        if (!self.vecCloneElementNeedsFullCopy(elem_ty)) return out;
         const len_reg = try self.newTmp();
         self.outPrint("    {s} = call @sa_vec_len(&{s})\n", .{ len_reg, out }) catch return CodegenError.CodegenError;
         const data_reg = try self.newTmp();
@@ -14632,7 +14651,7 @@ pub const Codegen = struct {
     /// and data pointer are read from the fresh handle's own fields.
     fn genGrowVecCloneValueDeep(self: *Codegen, source_reg: []const u8, elem_ty: *const ast.Type) CodegenError![]const u8 {
         const out = try self.genGrowVecCloneValue(source_reg, elem_ty);
-        if (!self.deepCloneNeeded(elem_ty, 0)) return out;
+        if (!self.vecCloneElementNeedsFullCopy(elem_ty)) return out;
         const len_reg = try self.newTmp();
         self.outPrint("    {s} = load {s}+GrowVec_len as u64\n", .{ len_reg, out }) catch return CodegenError.CodegenError;
         const data_reg = try self.newTmp();

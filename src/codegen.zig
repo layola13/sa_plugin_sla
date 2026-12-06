@@ -5857,10 +5857,24 @@ pub const Codegen = struct {
     /// a struct and fails with a bare CodegenError. Recognize the
     /// Str struct here (name + both fields present as u64) so the
     /// format path can push its bytes.
+    /// DEF-ZIG-STR-TRIO (b): unwrap a namespace-qualified user type name
+    /// to its local spelling. Imported `.sla` structs can reach codegen
+    /// as `str__Str`, `str::Str` or `mod.Str`; comparing the raw name to
+    /// `Str` made those Str values fall through to emitFormatPushValue,
+    /// whose debugFormatSuffix has no arm for structs -> bare CodegenError
+    /// when a str_from_bytes / str_concat result is printed.
+    fn strStructLocalName(name: []const u8) []const u8 {
+        var local = lowering_rules.userDefinedLocalName(name);
+        if (std.mem.lastIndexOf(u8, local, "__")) |idx| {
+            if (idx + 2 < local.len) local = local[idx + 2 ..];
+        }
+        return local;
+    }
+
     fn isStrStructType(self: *Codegen, ty: *const ast.Type) bool {
         const curr = lowering_rules.peelBorrowPointerType(ty);
         if (curr.* != .user_defined) return false;
-        if (!std.mem.eql(u8, curr.user_defined.name, "Str")) return false;
+        if (!std.mem.eql(u8, strStructLocalName(curr.user_defined.name), "Str")) return false;
         const decl = self.structDeclForType(ty) orelse return false;
         const ptr_layout = fieldLayout(decl, "ptr") orelse return false;
         const len_layout = fieldLayout(decl, "len") orelse return false;

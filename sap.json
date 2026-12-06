@@ -74,5 +74,229 @@
   "language_extensions": [
     ".sla",
     ".gsa"
-  ]
+  ],
+  "assets": {
+    "share": [
+      {
+        "path": "sla_std/bigint.sla",
+        "target": "sla_std/bigint.sla"
+      },
+      {
+        "path": "sla_std/bytes.sla",
+        "target": "sla_std/bytes.sla"
+      },
+      {
+        "path": "sla_std/cmp.sla",
+        "target": "sla_std/cmp.sla"
+      },
+      {
+        "path": "sla_std/float_bits.sla",
+        "target": "sla_std/float_bits.sla"
+      },
+      {
+        "path": "sla_std/float_repr.sla",
+        "target": "sla_std/float_repr.sla"
+      },
+      {
+        "path": "sla_std/hashmap.sla",
+        "target": "sla_std/hashmap.sla"
+      },
+      {
+        "path": "sla_std/std_surface.sla_meta",
+        "target": "sla_std/std_surface.sla_meta"
+      },
+      {
+        "path": "sla_std/str.sla",
+        "target": "sla_std/str.sla"
+      },
+      {
+        "path": "sla_std/wrap/compress.sla",
+        "target": "sla_std/wrap/compress.sla"
+      },
+      {
+        "path": "sla_std/wrap/crypto.sla",
+        "target": "sla_std/wrap/crypto.sla"
+      },
+      {
+        "path": "sla_std/wrap/dtls.sla",
+        "target": "sla_std/wrap/dtls.sla"
+      },
+      {
+        "path": "sla_std/wrap/env.sla",
+        "target": "sla_std/wrap/env.sla"
+      },
+      {
+        "path": "sla_std/wrap/fmt.sla",
+        "target": "sla_std/wrap/fmt.sla"
+      },
+      {
+        "path": "sla_std/wrap/fs.sla",
+        "target": "sla_std/wrap/fs.sla"
+      },
+      {
+        "path": "sla_std/wrap/gen_report.json",
+        "target": "sla_std/wrap/gen_report.json"
+      },
+      {
+        "path": "sla_std/wrap/globals.sla",
+        "target": "sla_std/wrap/globals.sla"
+      },
+      {
+        "path": "sla_std/wrap/growvec.sla",
+        "target": "sla_std/wrap/growvec.sla"
+      },
+      {
+        "path": "sla_std/wrap/http2.sla",
+        "target": "sla_std/wrap/http2.sla"
+      },
+      {
+        "path": "sla_std/wrap/http_client.sla",
+        "target": "sla_std/wrap/http_client.sla"
+      },
+      {
+        "path": "sla_std/wrap/http_cookie.sla",
+        "target": "sla_std/wrap/http_cookie.sla"
+      },
+      {
+        "path": "sla_std/wrap/http_server.sla",
+        "target": "sla_std/wrap/http_server.sla"
+      },
+      {
+        "path": "sla_std/wrap/identity.sla",
+        "target": "sla_std/wrap/identity.sla"
+      },
+      {
+        "path": "sla_std/wrap/io.sla",
+        "target": "sla_std/wrap/io.sla"
+      },
+      {
+        "path": "sla_std/wrap/math.sla",
+        "target": "sla_std/wrap/math.sla"
+      },
+      {
+        "path": "sla_std/wrap/modstate.sla",
+        "target": "sla_std/wrap/modstate.sla"
+      },
+      {
+        "path": "sla_std/wrap/multipart.sla",
+        "target": "sla_std/wrap/multipart.sla"
+      },
+      {
+        "path": "sla_std/wrap/mysql_client.sla",
+        "target": "sla_std/wrap/mysql_client.sla"
+      },
+      {
+        "path": "sla_std/wrap/net.sla",
+        "target": "sla_std/wrap/net.sla"
+      },
+      {
+        "path": "sla_std/wrap/net_info.sla",
+        "target": "sla_std/wrap/net_info.sla"
+      },
+      {
+        "path": "sla_std/wrap/netx.sla",
+        "target": "sla_std/wrap/netx.sla"
+      },
+      {
+        "path": "sla_std/wrap/num.sla",
+        "target": "sla_std/wrap/num.sla"
+      },
+      {
+        "path": "sla_std/wrap/postgres.sla",
+        "target": "sla_std/wrap/postgres.sla"
+      },
+      {
+        "path": "sla_std/wrap/process.sla",
+        "target": "sla_std/wrap/process.sla"
+      },
+      {
+        "path": "sla_std/wrap/quic.sla",
+        "target": "sla_std/wrap/quic.sla"
+      },
+      {
+        "path": "sla_std/wrap/ssh.sla",
+        "target": "sla_std/wrap/ssh.sla"
+      },
+      {
+        "path": "sla_std/wrap/string.sla",
+        "target": "sla_std/wrap/string.sla"
+      },
+      {
+        "path": "sla_std/wrap/task.sla",
+        "target": "sla_std/wrap/task.sla"
+      },
+      {
+        "path": "sla_std/wrap/term.sla",
+        "target": "sla_std/wrap/term.sla"
+      },
+      {
+        "path": "sla_std/wrap/thread.sla",
+        "target": "sla_std/wrap/thread.sla"
+      },
+      {
+        "path": "sla_std/wrap/thread_local.sla",
+        "target": "sla_std/wrap/thread_local.sla"
+      },
+      {
+        "path": "sla_std/wrap/time.sla",
+        "target": "sla_std/wrap/time.sla"
+      },
+      {
+        "path": "sla_std/wrap/tls_client.sla",
+        "target": "sla_std/wrap/tls_client.sla"
+      },
+      {
+        "path": "sla_std/wrap/tls_server.sla",
+        "target": "sla_std/wrap/tls_server.sla"
+      },
+      {
+        "path": "sla_std/wrap/tree_sitter.sla",
+        "target": "sla_std/wrap/tree_sitter.sla"
+      },
+      {
+        "path": "sla_std/wrap/ts_host.sla",
+        "target": "sla_std/wrap/ts_host.sla"
+      },
+      {
+        "path": "sla_std/wrap/ts_unicode.sla",
+        "target": "sla_std/wrap/ts_unicode.sla"
+      },
+      {
+        "path": "sla_std/wrap/ws_client.sla",
+        "target": "sla_std/wrap/ws_client.sla"
+      },
+      {
+        "path": "sla_std/wrap/text/regex.sla",
+        "target": "sla_std/wrap/text/regex.sla"
+      },
+      {
+        "path": "sla_std/wrap/os/fd.sla",
+        "target": "sla_std/wrap/os/fd.sla"
+      },
+      {
+        "path": "sla_std/wrap/io/print.sla",
+        "target": "sla_std/wrap/io/print.sla"
+      },
+      {
+        "path": "sla_std/wrap/testing/assert.sla",
+        "target": "sla_std/wrap/testing/assert.sla"
+      },
+      {
+        "path": "sla_std/wrap/encoding/base64.sla",
+        "target": "sla_std/wrap/encoding/base64.sla"
+      },
+      {
+        "path": "sla_std/wrap/encoding/json.sla",
+        "target": "sla_std/wrap/encoding/json.sla"
+      },
+      {
+        "path": "sla_std/wrap/encoding/toml.sla",
+        "target": "sla_std/wrap/encoding/toml.sla"
+      },
+      {
+        "path": "sla_std/wrap/encoding/yaml.sla",
+        "target": "sla_std/wrap/encoding/yaml.sla"
+      }
+    ]
+  }
 }

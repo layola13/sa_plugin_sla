@@ -1,0 +1,15 @@
+// DEF-ZIG-STR-TRIO (c) regression: the Str surface must be reachable
+// from the sla_std tree bundled by a fresh plugin install, with no
+// SLA_STD_DIR set. Before the packaging fix, `sa plugin install --dev .`
+// carried no sla_std at all, so this file failed with
+// FileNotFound: sla_std/str.sla when run from a directory outside the
+// source tree. Verification runs it from a temp dir against a fresh
+// isolated plugins home.
+@import "sla_std/str.sla"
+
+@test "str trio c: bundled std resolves Str surface"() {
+    let s = str_from_bytes(0, 0);
+    if str_len(s) != 0 { panic(76021); };
+    let t = Str { ptr: 0, len: 0 };
+    if str_len(t) != 0 { panic(76022); };
+}

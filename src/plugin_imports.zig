@@ -219,6 +219,15 @@ fn resolveSlaStdImportFromBase(allocator: std.mem.Allocator, base_dir: []const u
         if (try readImportFromRoot(allocator, env_root, rel_path, import_path)) |resolved| return resolved;
     } else {}
 
+    // DEF-ZIG-STR-TRIO (c): a fresh plugin install carries sla_std as an
+    // asset under <plugins-home>/installed/sla/current/share/sla_std.
+    // Resolve it when SLA_STD_DIR is unset, so the bundled Str surface
+    // imports without extra configuration.
+    if (host_paths.installedPluginSlaStdRoot(allocator)) |bundle_root| {
+        defer allocator.free(bundle_root);
+        if (try readImportFromRoot(allocator, bundle_root, rel_path, import_path)) |resolved| return resolved;
+    }
+
     if (host_paths.homeDirectory(allocator)) |home| {
         defer allocator.free(home);
         const home_std_root = try std.fs.path.join(allocator, &.{ home, "projects", "sa_plugins", "sa_plugin_sla", "sla_std" });

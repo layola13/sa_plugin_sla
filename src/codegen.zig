@@ -16480,6 +16480,45 @@ pub const Codegen = struct {
         return reg;
     }
 
+    /// DEF-SLA-STRVIEW-FORMAT-LEN: macros that read a String's ptr/len
+    /// header. `str_view_of` (sarust S05/S06) emits
+    /// `Str { ptr: STR_PTR(v) as u64, len: STR_LEN(v) }`; on an owned
+    /// String buffer handle (e.g. a parameterised format! result) these
+    /// macros read the buffer record's raw slot/length instead of the
+    /// string's data pointer/length -- the wrong length (28 for "x=42")
+    /// and a NUL tail. Same shape as the print path that was fixed
+    /// translator-side with STRING_BUF_AS_STR nesting; the SLA-side
+    /// view was not. The aliases all expand to the same SLICE_GET_*
+    /// / SLICE_AS_PTR_RANGE header reads, so they share the shape.
+    fn isStringSliceViewMacro(name: []const u8) bool {
+        return std.mem.eql(u8, name, "STR_PTR") or
+            std.mem.eql(u8, name, "STR_LEN") or
+            std.mem.eql(u8, name, "STRING_PTR") or
+            std.mem.eql(u8, name, "STRING_LEN") or
+            std.mem.eql(u8, name, "STR_AS_PTR") or
+            std.mem.eql(u8, name, "STR_AS_MUT_PTR") or
+            std.mem.eql(u8, name, "STRING_AS_PTR") or
+            std.mem.eql(u8, name, "STRING_AS_MUT_PTR") or
+            std.mem.eql(u8, name, "STR_AS_PTR_RANGE") or
+            std.mem.eql(u8, name, "STR_AS_MUT_PTR_RANGE") or
+            std.mem.eql(u8, name, "STRING_AS_PTR_RANGE") or
+            std.mem.eql(u8, name, "STRING_AS_MUT_PTR_RANGE");
+    }
+
+    /// True when the argument already is an explicit buffer->slice view.
+    /// Re-wrapping it would build a view of a view (p3-bufasstr.sla);
+    /// the explicit form is the caller's responsibility and is left as
+    /// written.
+    fn isExplicitStringBufView(node: *const ast.Node) bool {
+        if (node.* != .call_expr) return false;
+        const name = node.call_expr.func_name;
+        return std.mem.eql(u8, name, "STRING_BUF_AS_STR") or
+            std.mem.eql(u8, name, "STRING_BUF_AS_MUT_STR") or
+            std.mem.eql(u8, name, "STRING_BUF_AS_REF_STR") or
+            std.mem.eql(u8, name, "STRING_BUF_AS_MUT_REF_STR") or
+            std.mem.eql(u8, name, "STRING_BUF_DEREF_STR");
+    }
+
     fn genImportedMacroCall(self: *Codegen, call: *const ast.CallExpr, plan: lowering_rules.ImportedMacroCallPlan, hoisted_allocs: *const std.array_list.Managed([]const u8)) CodegenError![]const u8 {
         if (try self.genPlainTimeMacroCall(call, plan, hoisted_allocs)) |reg| return reg;
         const bridge = try self.mapMacroBridge(call, plan);
@@ -16489,6 +16528,8 @@ pub const Codegen = struct {
         defer arg_regs.deinit();
         var release_regs = std.array_list.Managed(?[]const u8).init(self.allocator);
         defer release_regs.deinit();
+        var view_temp_releases = std.array_list.Managed([]const u8).init(self.allocator);
+        defer view_temp_releases.deinit();
         var output_writebacks = std.array_list.Managed(AggregateOutputWriteback).init(self.allocator);
         defer output_writebacks.deinit();
         var output_writeback_tys = std.array_list.Managed(*const ast.Type).init(self.allocator);
@@ -16589,6 +16630,28 @@ pub const Codegen = struct {
             release_regs.append(passed_release) catch return CodegenError.OutOfMemory;
         }
 
+        // DEF-SLA-STRVIEW-FORMAT-LEN: resolve an owned String's buffer
+        // handle to a slice before any ptr/len header read. Gate on the
+        // String type only: string literals and slice-backed values
+        // must keep the direct form (STRING_BUF_AS_STR over-reads a
+        // literal's header -- the p3-bufasstr2 probe). This is the same
+        // gate genStringLikePathRegs uses for native String->Str views,
+        // so it fixes the view shape in every slot (call arg, struct
+        // field, return value) without touching format! call sites.
+        if (bridge == null and isStringSliceViewMacro(plan.macro_name) and arg_regs.items.len > 0) {
+            const view_idx = arg_regs.items.len - 1;
+            if (!isExplicitStringBufView(call.args[view_idx])) {
+                if (self.resolvedTypeForExpr(call.args[view_idx])) |arg_ty| {
+                    if (isFormatStringType(arg_ty)) {
+                        const view_reg = try self.newTmp();
+                        self.outPrint("    EXPAND STRING_BUF_AS_STR {s}, {s}\n", .{ view_reg, arg_regs.items[view_idx] }) catch return CodegenError.CodegenError;
+                        arg_regs.items[view_idx] = view_reg;
+                        view_temp_releases.append(view_reg) catch return CodegenError.OutOfMemory;
+                    }
+                }
+            }
+        }
+
         // D21: PTR_BYTE_AT assumes a data pointer, but a `ptr` holding a
         // string literal in the .sa backend is a Slice slot address (DM 27505:
         // string ptr = Slice struct {dataptr, len}). When the ptr argument
@@ -16619,6 +16682,12 @@ pub const Codegen = struct {
             }
             self.outPrint("\n", .{}) catch return CodegenError.CodegenError;
         }
+
+        // The STRING_BUF_AS_STR cells are borrowed slice views; retire
+        // them after the expansion has read their ptr/len slots. The
+        // underlying String buffer is still released by release_regs
+        // at its own scope boundary.
+        for (view_temp_releases.items) |view_reg| try self.emitRelease(view_reg);
 
         // DEF-E1-KEYS-DEL-KEYS: @sa_map_keys_vec fills the result Vec
         // with BORROWED pointers to the map's stored key objects, but

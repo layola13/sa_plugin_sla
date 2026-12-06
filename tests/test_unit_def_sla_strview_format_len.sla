@@ -1,0 +1,63 @@
+// DEF-SLA-STRVIEW-FORMAT-LEN (cx) — str_view_of reads the wrong length
+// for a String produced by parameterised format!.
+//
+// `str_view_of` (sarust S05/S06) emits the canonical view
+//   Str { ptr: STR_PTR(v) as u64, len: STR_LEN(v) }
+// at a Str parameter, a struct field, or a return slot. A parameterised
+// format! returns an owned buffer handle, not a slice; STR_PTR/STR_LEN
+// read the buffer record's raw slots, so the view carries the buffer
+// length (28 for "x=42") instead of the string length (4) and prints a
+// NUL tail. The print path was fixed translator-side with
+// STRING_BUF_AS_STR nesting; this corpus locks the SLA-side fix.
+//
+// Before (pristine 4ab3eda9): every one of the three view shapes reports
+// 28 and str_byte_at reads NUL past the string. After: 4 and "x=42".
+// No format! call site is special-cased: the plugin resolves any
+// String-typed operand of a ptr/len view macro through STRING_BUF_AS_STR.
+
+@import "sla_std/str.sla"
+@import "sa_std/string.sa"
+
+fn expect_x_eq_42(s: Str, code: i32) {
+    if str_len(s) != 4 { panic(code); };
+    if str_byte_at(s, 0) != 120 { panic(code + 1); }; // 'x'
+    if str_byte_at(s, 1) != 61 { panic(code + 2); }; // '='
+    if str_byte_at(s, 2) != 52 { panic(code + 3); }; // '4'
+    if str_byte_at(s, 3) != 50 { panic(code + 4); }; // '2'
+}
+
+struct Msg {
+    s: Str,
+}
+
+fn view_of(s: &String) -> Str {
+    return Str { ptr: STR_PTR(s) as u64, len: STR_LEN(s) };
+}
+
+@test "seg88 str_view_of at Str call arg reads buffer-backed String length"() {
+    let m = format("x={}", 42);
+    expect_x_eq_42(Str { ptr: STR_PTR(m) as u64, len: STR_LEN(m) }, 801);
+}
+
+@test "seg88 str_view_of at struct field reads buffer-backed String length"() {
+    let m = format("x={}", 42);
+    let msg = Msg { s: Str { ptr: STR_PTR(m) as u64, len: STR_LEN(m) } };
+    expect_x_eq_42(msg.s, 811);
+}
+
+@test "seg88 str_view_of at return slot reads buffer-backed String length"() {
+    let m = format("x={}", 42);
+    expect_x_eq_42(view_of(&m), 821);
+}
+
+@test "seg88 direct STR_LEN on a buffer-backed String reports string length"() {
+    let m = format("x={}", 42);
+    if STR_LEN(m) != 4 { panic(831); };
+}
+
+@test "seg88 no-param format! view stays correct"() {
+    let m = format("hi");
+    let s = Str { ptr: STR_PTR(m) as u64, len: STR_LEN(m) };
+    if str_len(s) != 2 { panic(841); };
+    if str_byte_at(s, 0) != 104 { panic(842); };
+}

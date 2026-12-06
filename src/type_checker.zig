@@ -4819,7 +4819,7 @@ pub const TypeChecker = struct {
         }
         if (params.len == 1) {
             if (params[0].* == .borrow) {
-                self.setError("go: spawned function `{s}` takes a borrowed parameter, which would dangle across the goroutine boundary; pass an owned value or a raw pointer instead", .{call.func_name});
+                self.setError("GoNonWordParam: spawned function `{s}` takes a borrowed parameter, which would dangle across the goroutine boundary; pass an owned value or a raw pointer instead", .{call.func_name});
                 return TypeError.TypeMismatch;
             }
             if (!goParamIsWordOrPtr(params[0])) {

@@ -1,0 +1,57 @@
+// seg-84 regression: a `.clone()` of Vec<T> (T a non-inline-POD struct of
+// scalars) must give the clone its own heap boxes. Before the fix, VEC_CLONE
+// copied the element box POINTERS, so the source and the clone both emitted
+// the seg-80 element-box free for the same box and the process aborted with
+// rc=134 ("free(): double free detected in tcache 2"). This is the exact
+// shape behind the task-170 Braille parse_73 XCHECK crash; the delivered
+// 1.65 MB minisplice was reduced to this handful of lines.
+//
+// The test fails (SIGABRT) on b491b00b and passes on pre-seg-80 257b49b6
+// and on the fixed b491b00b.
+
+struct Seg84Range {
+    lo: i64,
+    hi: i64,
+    stride: i64,
+}
+
+struct Seg84Table {
+    r16: Vec<Seg84Range>,
+    r32: Vec<Seg84Range>,
+    off: i64,
+}
+
+fn seg84_make_range(lo: i64, hi: i64, stride: i64) -> Seg84Range {
+    return Seg84Range { lo: lo, hi: hi, stride: stride };
+}
+
+fn seg84_make_table() -> Seg84Table {
+    let r16 = Vec::new();
+    r16.push(seg84_make_range(65, 90, 1));
+    r16.push(seg84_make_range(192, 214, 1));
+    let r32 = Vec::new();
+    return Seg84Table { r16: r16, r32: r32, off: 0 };
+}
+
+fn seg84_consume(v: Vec<Seg84Range>) -> i64 {
+    return len(v);
+}
+
+fn seg84_parse() -> i64 {
+    let tab = seg84_make_table();
+    // The clone shares nothing after the fix: both drops own their boxes.
+    return seg84_consume(tab.r16.clone());
+}
+
+@test "seg84 clone of vec of boxed structs owns its own element boxes"() {
+    let n = seg84_parse();
+    if n != 2 {
+        panic(8840);
+    };
+    // A second round makes the aliased free deterministic even if an
+    // allocator happens to tolerate the first one.
+    let n2 = seg84_parse();
+    if n2 != 2 {
+        panic(8841);
+    };
+}

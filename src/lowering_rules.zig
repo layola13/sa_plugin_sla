@@ -10638,4 +10638,10 @@ pub const DropPlan = union(enum) {
 pub const FieldDropPlan = struct {
     name: []const u8,
     plan: *const DropPlan,
+    /// DEF-DEMO-PARSE-ACCUM (CLAIMS c): the *value itself* owns a heap
+    /// box even though its source-level plan is `.none` (a struct of
+    /// scalar fields). Used only for the synthetic element plan of a
+    /// Vec of ABI-boxed structs, so the text backend's element loop
+    /// frees each box. SAB skips `.none` fields and is unchanged.
+    own_box: bool = false,
 };

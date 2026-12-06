@@ -2009,7 +2009,18 @@ pub const Codegen = struct {
 
     fn emitStructFieldDropsText(self: *Codegen, struct_reg: []const u8, struct_ty: *const ast.Type, fields: []const lowering_rules.FieldDropPlan, key: []const u8, taint_node: ?*const ast.Node) CodegenError!void {
         const decl = self.structDeclForType(struct_ty) orelse return;
+        // DEF-DEMO-PARSE-ACCUM (CLAIMS c): the synthetic own-box field
+        // is the only field of the element plan for a Vec of scalar
+        // structs. The value is a heap box even though its fields plan
+        // `.none`; free the box through a throwaway copy after the
+        // real field drops (none here). SAB skips `.none` fields, so
+        // this emission is text-backend-only.
+        var owns_box = false;
         for (fields) |field| {
+            if (field.own_box) {
+                owns_box = true;
+                continue;
+            }
             const layout = fieldLayout(decl, field.name) orelse continue;
             const field_ty = self.fieldTypeForType(struct_ty, field.name) orelse continue;
             // DEF-BOXDROP (ii): a fixed-array field plans .none but
@@ -2025,6 +2036,7 @@ pub const Codegen = struct {
             }
             try self.emitDeepValueDropText(val_reg, field_ty, field.plan, child_key, taint_node, true, true);
         }
+        if (owns_box) try self.emitAggregateCellFree(struct_reg);
     }
 
     /// (xli) codegen_scope_exit: deep-drop the owned elements of a heap

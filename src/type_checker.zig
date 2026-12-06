@@ -1545,6 +1545,31 @@ pub const TypeChecker = struct {
         return ptr;
     }
 
+    /// Does the SA-text ABI heap-allocate a value of this type? Scalar
+    /// primitives and exactly-one-word inline-POD structs are stored by
+    /// value; every other non-opaque struct is a heap box (the value
+    /// itself is the allocation even though its source-level drop plan
+    /// owns no children).
+    fn abiBoxesStructValue(self: *TypeChecker, ty: *const ast.Type) bool {
+        if (ty.* != .user_defined) return false;
+        const ud = ty.user_defined;
+        if (dropPlanExcludedType(ud.name)) return false;
+        const decl = self.structs.get(ud.name) orelse return false;
+        if (decl.is_opaque or decl.is_union) return false;
+        return !lowering_rules.structDeclIsInlinePod(decl);
+    }
+
+    /// Element plan for an ABI-boxed scalar struct: a non-`.none` plan
+    /// that triggers the Vec element walker, carrying one synthetic
+    /// field whose only meaning is "free the element box". The field is
+    /// `.none` for SAB, which skips `.none` fields and keeps its inline
+    /// representation untouched.
+    fn boxedValueDropPlan(self: *TypeChecker) TypeError!*const lowering_rules.DropPlan {
+        const fields = self.allocator.alloc(lowering_rules.FieldDropPlan, 1) catch return TypeError.OutOfMemory;
+        fields[0] = .{ .name = "", .plan = &drop_plan_none_singleton, .own_box = true };
+        return try self.internDropPlan(.{ .deep_struct = fields });
+    }
+
     pub fn planValueDrop(self: *TypeChecker, ty: *const ast.Type) TypeError!*const lowering_rules.DropPlan {
         if (self.drop_plan_cache.get(ty)) |cached| return cached;
         if (self.drop_plan_active.contains(ty)) {
@@ -1565,9 +1590,20 @@ pub const TypeChecker = struct {
                 if (std.mem.eql(u8, ud.name, "String")) return &drop_plan_buffer_singleton;
                 if (std.mem.eql(u8, ud.name, "Vec")) {
                     if (ud.generics.len != 1) return &drop_plan_buffer_singleton;
-                    const elem_plan = try self.planValueDrop(ud.generics[0]);
+                    const elem_ty = ud.generics[0];
+                    const elem_plan = try self.planValueDrop(elem_ty);
                     return switch (elem_plan.kind()) {
-                        .none => &drop_plan_buffer_singleton,
+                        // DEF-DEMO-PARSE-ACCUM (CLAIMS c): a struct of
+                        // scalars plans `.none` at source level, but the
+                        // ABI heap-boxes every non-inline-POD struct
+                        // value. Carry a synthetic own-box field so the
+                        // Vec plans `.deep_vec` and codegen emits the
+                        // L_DD_HEAD element loop (which frees each box).
+                        // Mirrors DEF-BOXDROP (ii) for fixed-array fields.
+                        .none => if (self.abiBoxesStructValue(elem_ty))
+                            try self.internDropPlan(.{ .deep_vec = try self.boxedValueDropPlan() })
+                        else
+                            &drop_plan_buffer_singleton,
                         else => try self.internDropPlan(.{ .deep_vec = elem_plan }),
                     };
                 }

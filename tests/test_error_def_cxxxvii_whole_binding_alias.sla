@@ -1,0 +1,24 @@
+@import "sa_std/vec.sa"
+@import "sa_std/string.sa"
+@import "sa_std/io/print.sai"
+
+// m67: WHOLE-BINDING alias control for m65/m66. let u = v is a DEEP
+// clone (R1394), so sink(u) frees only u own copy and the read of
+// v[0] must print seed. If this crashes, the R1394 deep-clone claim
+// itself is wrong; if it prints seed, the m65/m66 crashes are pinned
+// to the shallow copy-as-move of sub-position sources, not to aliasing
+// in general.
+fn sink(v: Vec<String>) -> i32 {
+    if len(v) != 2 { panic(1); };
+    return 0;
+}
+
+fn main() -> i32 {
+    let v = vec(format("seed"));
+    v.push(format("AAAA"));
+    let u = v;
+    let rc = sink(u);
+    if rc != 0 { panic(2); };
+    println("{}", v[0]);
+    return 0;
+}

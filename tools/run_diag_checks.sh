@@ -240,6 +240,14 @@ judge FieldMoveAggregate-branch-merge "UseAfterMove" \
 judge FieldMoveAggregate-loop-merge "UseAfterMove" \
     "$SA" sla check tests/test_error_def_cxxxvii_field_move_loop_merge.sla
 
+# SEC-1b (cxxxvii, m67) whole-binding alias. A bare Vec whole-binding let
+# is a shallow copy-as-move in both emitters (R1394 correction): one
+# VEC_CLONE, zero element clones. The deep-freeing sink then frees the
+# source's shared element buffers, so the later read of the source must
+# be rejected at check instead of crashing at run time.
+judge FieldMoveAggregate-whole-binding-alias "UseAfterMove" \
+    "$SA" sla check tests/test_error_def_cxxxvii_whole_binding_alias.sla
+
 # Positive control: the judging frontends must accept a legal program.
 judge_ok control-check "$SA" sla check tests/test_diag_control_ok.sla
 

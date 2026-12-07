@@ -9883,17 +9883,33 @@ pub const TypeChecker = struct {
                 }
                 if (let.value.* == .identifier) {
                     if (scope.lookup(let.value.identifier)) |source| {
-                        // R1394 (1009, zig_first): a Vec/GrowVec let-binding
-                        // shares the call-arg principle (consumeCallArgIfMoved):
-                        // the emitters clone the value when the source must
-                        // stay live for a later use, so the binding never
-                        // strands the source. A bare let b = v of a Vec
-                        // therefore does not consume v (the fmt.sla:848
-                        // let body = raw + len(raw) shape). Discard
-                        // bindings (let _ = v) keep the historical move:
-                        // the emitter forgets the discarded value.
-                        const let_vec_shared = !lowering_rules.isDiscardName(let.name) and (lowering_rules.vecElementType(source.ty) != null or lowering_rules.growVecElementType(source.ty) != null);
-                        if (!let_vec_shared and !self.typeIsCopy(source.ty) and !isBorrowLikeType(source.ty)) {
+                        // SEC-1b (m67, R1394 correction): a whole-binding
+                        // let of a bare Vec/GrowVec emits one VEC_CLONE with
+                        // zero CLONE_ELEM / STRING_BUF_CLONE -- a shallow
+                        // copy-as-move. When the element type owns heap
+                        // handles (String, Vec, ...), the clone shares those
+                        // element buffers with the source: a deep-freeing
+                        // sink then frees the source's storage and a later
+                        // read of the source crashes. Record that transfer
+                        // like any other owned whole-binding move.
+                        //
+                        // Scalar-element Vecs (u8/i64/... -- the fmt.sla:848
+                        // `let body = raw; len(raw)` shape) copy their element
+                        // slots by value; no buffer is shared, so the source
+                        // stays live (R1394 exemption preserved).
+                        //
+                        // Struct value moves (d11/d06 form, by-value struct
+                        // parameters) are untouched: those emit VEC_CLONE +
+                        // CLONE_ELEM and already go through this same branch.
+                        const vec_owns_elems = blk: {
+                            if (lowering_rules.vecElementType(source.ty)) |elem| break :blk self.literalFieldOwnsHandles(elem, 0);
+                            if (lowering_rules.growVecElementType(source.ty)) |elem| break :blk self.literalFieldOwnsHandles(elem, 0);
+                            break :blk false;
+                        };
+                        const vec_scalar_shared = !lowering_rules.isDiscardName(let.name) and
+                            (lowering_rules.vecElementType(source.ty) != null or lowering_rules.growVecElementType(source.ty) != null) and
+                            !vec_owns_elems;
+                        if (!vec_scalar_shared and !self.typeIsCopy(source.ty) and !isBorrowLikeType(source.ty)) {
                             if (self.rootHasLiveFieldBorrow(scope, let.value.identifier)) |conflict| {
                                 self.setError("BorrowConflict: cannot move `{s}` into `{s}` while `{s}` is still borrowed by `{s}`", .{ let.value.identifier, let.name, self.fieldPlaceDesc(conflict.place), conflict.borrower });
                                 return TypeError.InvalidBorrow;
@@ -9917,8 +9933,10 @@ pub const TypeChecker = struct {
                 // emitters -- the source's deep drop is suppressed and the
                 // new binding owns the element buffers (m32/m59/m60).
                 // Record the transfer so a later read of that exact source
-                // position is rejected loudly. Whole-binding let reads stay
-                // deep clones (R1394) and keep the source live.
+                // position is rejected loudly. Whole-binding let reads of
+                // owning values are tracked above (SEC-1b: bare Vec with
+                // owning element types included); Copy / borrow-like sources
+                // and scalar-element Vecs keep the binding live.
                 if (let.value.* != .identifier) {
                     const let_ctx = std.fmt.allocPrint(self.allocator, "let binding `{s}`", .{let.name}) catch return TypeError.OutOfMemory;
                     try self.consumeAggregatePlace(scope, let.value, val_ty, let_ctx);

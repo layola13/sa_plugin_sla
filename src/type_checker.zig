@@ -1813,6 +1813,62 @@ pub const TypeChecker = struct {
         return next == '.' or next == '[';
     }
 
+    /// SEC-LEAK (cxxxiv): exact-key ownership coverage. Unlike
+    /// dropTaintCoversAt (which treats a tainted sub-place such as
+    /// `v.0` as covering the whole `v`), this only answers true when
+    /// the whole place `key` itself was moved out. A value element read
+    /// is a borrow -- it taints `v.0` but never transfers `v`'s element
+    /// buffers -- so it must not discharge the deep-release obligation
+    /// of a Vec whose elements own buffers.
+    pub fn dropTaintCoversExactAt(self: *TypeChecker, node: ?*const ast.Node, key: []const u8) bool {
+        const set = if (node) |n| self.dropTaintSetAt(n) else &self.tainted_places_union;
+        return set.contains(key);
+    }
+
+    /// SEC-LEAK (cxxxiv): exact-key clone coverage. Only `clone:key`
+    /// itself (a clone of the whole place at a clone site) counts;
+    /// `clone:key.sub` does not. Mirrors dropCloneCoversAt's set and
+    /// node-identity rules.
+    pub fn dropCloneCoversExactAt(self: *TypeChecker, node: ?*const ast.Node, key: []const u8) bool {
+        const set = if (node) |n| self.dropTaintSetAt(n) else &self.tainted_places_union;
+        var iter = set.keyIterator();
+        while (iter.next()) |entry| {
+            const e = entry.*;
+            if (!std.mem.startsWith(u8, e, "clone:")) continue;
+            if (std.mem.eql(u8, e["clone:".len..], key)) return true;
+        }
+        return false;
+    }
+
+    /// SEC-LEAK (cxxxiv): "elemloan:<key>" marks a place that received
+    /// a SHALLOW copy of an owning Vec's element buffers (a let alias,
+    /// a second aggregate-literal holder). Its container is dropped,
+    /// but the element buffers belong to the original owner, so the
+    /// element loop must not run here. Exact-key only; the marker
+    /// rides the same per-node snapshots as the taint keys.
+    pub fn dropElemLoanCoversAt(self: *TypeChecker, node: ?*const ast.Node, key: []const u8) bool {
+        const set = if (node) |n| self.dropTaintSetAt(n) else &self.tainted_places_union;
+        return set.contains(std.fmt.allocPrint(self.allocator, "elemloan:{s}", .{key}) catch return false);
+    }
+
+    fn addElemLoan(self: *TypeChecker, taint: *std.StringHashMap(void), key: []const u8) TypeError!void {
+        const marker = std.fmt.allocPrint(self.allocator, "elemloan:{s}", .{key}) catch return TypeError.OutOfMemory;
+        try self.addDropTaint(taint, marker);
+    }
+
+    /// The counterpart marker: the ORIGINAL owner of shallow-copied
+    /// element buffers keeps the deep-release obligation, even though
+    /// the ordinary move/clone taint would otherwise suppress it.
+    pub fn dropElemLoanSrcAt(self: *TypeChecker, node: ?*const ast.Node, key: []const u8) bool {
+        const set = if (node) |n| self.dropTaintSetAt(n) else &self.tainted_places_union;
+        return set.contains(std.fmt.allocPrint(self.allocator, "elemloan_src:{s}", .{key}) catch return false);
+    }
+
+    fn addElemLoanSrc(self: *TypeChecker, taint: *std.StringHashMap(void), key: []const u8) TypeError!void {
+        const marker = std.fmt.allocPrint(self.allocator, "elemloan_src:{s}", .{key}) catch return TypeError.OutOfMemory;
+        try self.addDropTaint(taint, marker);
+    }
+
     /// Codegen drop decisions (DEF-VECCLONE-A): was `key` cloned (not
     /// moved out) at `node`? True when a "clone:"-prefixed key for
     /// `key`, or for a place overlapping it (an ancestor cloned whole,
@@ -1844,6 +1900,20 @@ pub const TypeChecker = struct {
         return self.fieldPlaceDesc(place);
     }
 
+    /// SEC-LEAK (cxxxiv): the place key of a Vec/GrowVec whose element
+    /// type owns resources (a non-.none drop plan). Only those places
+    /// carry an element-release obligation that a shallow copy can
+    /// accidentally discharge twice.
+    fn deepPlanPlaceKey(self: *TypeChecker, expr: *const ast.Node) ?[]const u8 {
+        const ty = self.expr_types.get(expr) orelse return null;
+        const plan = self.planValueDrop(ty) catch return null;
+        switch (plan.kind()) {
+            .deep_vec, .deep_growvec => {},
+            else => return null,
+        }
+        return self.taintKeyOfPlace(expr);
+    }
+
     fn snapshotDropTaint(self: *TypeChecker, node: *const ast.Node, taint: *const std.StringHashMap(void)) TypeError!void {
         if (self.drop_taint_snapshots.contains(node)) return;
         var copy = std.StringHashMap(void).init(self.allocator);
@@ -1867,15 +1937,25 @@ pub const TypeChecker = struct {
         // value that was never cloned.
         const clone_key = std.fmt.allocPrint(taint.allocator, "clone:{s}", .{key}) catch null;
         defer if (clone_key) |ck| taint.allocator.free(ck);
+        // SEC-LEAK (cxxxiv): a reassigned place is a fresh owner; its
+        // element-loan marker (if any) must not survive.
+        const loan_key = std.fmt.allocPrint(taint.allocator, "elemloan:{s}", .{key}) catch null;
+        defer if (loan_key) |lk| taint.allocator.free(lk);
+        const loan_src_key = std.fmt.allocPrint(taint.allocator, "elemloan_src:{s}", .{key}) catch null;
+        defer if (loan_src_key) |lk| taint.allocator.free(lk);
         var iter = taint.keyIterator();
         while (iter.next()) |entry| {
-            if (std.mem.eql(u8, entry.*, key) or taintKeyHasPrefix(entry.*, key)) {
-                doomed.append(entry.*) catch {};
-            } else if (clone_key) |ck| {
-                if (std.mem.eql(u8, entry.*, ck) or taintKeyHasPrefix(entry.*, ck)) {
-                    doomed.append(entry.*) catch {};
-                }
+            var remove = std.mem.eql(u8, entry.*, key) or taintKeyHasPrefix(entry.*, key);
+            if (clone_key) |ck| {
+                if (std.mem.eql(u8, entry.*, ck) or taintKeyHasPrefix(entry.*, ck)) remove = true;
             }
+            if (loan_key) |lk| {
+                if (std.mem.eql(u8, entry.*, lk) or taintKeyHasPrefix(entry.*, lk)) remove = true;
+            }
+            if (loan_src_key) |lk| {
+                if (std.mem.eql(u8, entry.*, lk) or taintKeyHasPrefix(entry.*, lk)) remove = true;
+            }
+            if (remove) doomed.append(entry.*) catch {};
         }
         for (doomed.items) |entry| {
             _ = taint.remove(entry);
@@ -1912,7 +1992,60 @@ pub const TypeChecker = struct {
 
     fn walkTaintStmt(self: *TypeChecker, node: *const ast.Node, taint: *std.StringHashMap(void)) TypeError!void {
         switch (node.*) {
-            .let_stmt => |let| try self.walkTaintExpr(let.value, true, taint, true),
+            .let_stmt => |let| {
+                // SEC-LEAK (cxxxiv): a second aggregate literal built
+                // from a place that was ALREADY moved out only borrows
+                // the element buffers (m75); its earlier sibling keeps
+                // the obligation. Snapshot the prior taint before the
+                // value walk, which taints the first move itself.
+                var second_holders = std.array_list.Managed([]const u8).init(self.allocator);
+                defer second_holders.deinit();
+                if (let.value.* == .struct_literal) {
+                    for (let.value.struct_literal.fields) |field| {
+                        // Only a field source (`Hold { v: h.v }`, m75)
+                        // is a second shallow holder of the same
+                        // buffer. A whole-binding source
+                        // (`Hold { v: v }`, m11) is a genuinely moved
+                        // value and must keep its old double-free
+                        // behaviour.
+                        if (field.value.* != .field_expr) continue;
+                        const src_key = self.deepPlanPlaceKey(field.value) orelse continue;
+                        if (!taint.contains(src_key)) continue;
+                        const loan_key = std.fmt.allocPrint(self.allocator, "{s}.{s}", .{ let.name, field.name }) catch return TypeError.OutOfMemory;
+                        try second_holders.append(loan_key);
+                    }
+                }
+                try self.walkTaintExpr(let.value, true, taint, true);
+                // A `let` that copies an owning Vec place takes only a
+                // SHALLOW copy of the element buffers. The new binding
+                // borrows those buffers (container-only drop) and the
+                // source keeps the element-release obligation (m68,
+                // m80).
+                if (self.deepPlanPlaceKey(let.value)) |src_key| {
+                    try self.addElemLoan(taint, let.name);
+                    try self.addElemLoanSrc(taint, src_key);
+                } else if (let.value.* == .call_expr) {
+                    // Only a call that actually forwards an owning
+                    // Vec argument (`keep(u)`) loans its buffers to
+                    // the result binding; constructors such as
+                    // `vec(...)` create fresh buffers and keep full
+                    // ownership.
+                    var forwards_vec = false;
+                    for (let.value.call_expr.args) |arg| {
+                        if (self.deepPlanPlaceKey(arg) != null) forwards_vec = true;
+                    }
+                    if (forwards_vec) {
+                        if (self.expr_types.get(let.value)) |result_ty| {
+                            const result_plan = try self.planValueDrop(result_ty);
+                            switch (result_plan.kind()) {
+                                .deep_vec, .deep_growvec => try self.addElemLoan(taint, let.name),
+                                else => {},
+                            }
+                        }
+                    }
+                }
+                for (second_holders.items) |loan_key| try self.addElemLoan(taint, loan_key);
+            },
             .arena_stmt => |a| try self.walkTaintStmts(a.body, taint),
             .let_else_stmt => |let_else| {
                 try self.walkTaintExpr(let_else.value, true, taint, false);
@@ -2313,7 +2446,17 @@ pub const TypeChecker = struct {
                 for (lit.elements) |elem| try self.walkTaintExpr(elem, true, taint, false);
             },
             .array_literal => |lit| {
-                for (lit.elements) |elem| try self.walkTaintExpr(elem, true, taint, false);
+                for (lit.elements) |elem| {
+                    // SEC-LEAK (cxxxiv): an array holder does not deep
+                    // release its Vec elements, so a move into an
+                    // array literal does not discharge the source's
+                    // element-release obligation (m62).
+                    if (self.deepPlanPlaceKey(elem) != null) {
+                        try self.walkTaintExpr(elem, false, taint, false);
+                    } else {
+                        try self.walkTaintExpr(elem, true, taint, false);
+                    }
+                }
             },
             .repeat_array_literal => |lit| try self.walkTaintExpr(lit.value, true, taint, false),
             .if_expr => |if_expr| {

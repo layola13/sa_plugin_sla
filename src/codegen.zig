@@ -648,6 +648,73 @@ pub const Codegen = struct {
         return self.dropCoversViaAlias(node, key, true);
     }
 
+    // SEC-LEAK (cxxxiv): exact-key variants. A taint on a sub-place
+    // (`v.0`, a value element read) must not discharge the whole Vec's
+    // element-release obligation; only whole-place ownership transfers
+    // do. The alias translation is kept -- a local emitted under a tmp
+    // alias still has to consult its source binding's taint.
+    fn dropTaintCoversExact(self: *Codegen, node: ?*const ast.Node, key: []const u8) bool {
+        if (self.tc.dropTaintCoversExactAt(node, key)) return true;
+        return self.dropCoversViaAliasExact(node, key, false);
+    }
+
+    fn dropCloneCoversExact(self: *Codegen, node: ?*const ast.Node, key: []const u8) bool {
+        if (self.tc.dropCloneCoversExactAt(node, key)) return true;
+        return self.dropCoversViaAliasExact(node, key, true);
+    }
+
+    // SEC-LEAK (cxxxiv): a shallow-copy binding borrows the element
+    // buffers; its source keeps the obligation. Both walk binding
+    // aliases so a tmp-emitted local is handled like its source.
+    fn dropElemLoanCovers(self: *Codegen, node: ?*const ast.Node, key: []const u8) bool {
+        if (self.tc.dropElemLoanCoversAt(node, key)) return true;
+        var it = self.binding_aliases.iterator();
+        while (it.next()) |entry| {
+            const source = entry.key_ptr.*;
+            for (entry.value_ptr.items) |alias| {
+                if (std.mem.eql(u8, key, alias) and self.tc.dropElemLoanCoversAt(node, source)) return true;
+            }
+        }
+        return false;
+    }
+
+    fn dropElemLoanSrc(self: *Codegen, node: ?*const ast.Node, key: []const u8) bool {
+        if (self.tc.dropElemLoanSrcAt(node, key)) return true;
+        var it = self.binding_aliases.iterator();
+        while (it.next()) |entry| {
+            const source = entry.key_ptr.*;
+            for (entry.value_ptr.items) |alias| {
+                if (std.mem.eql(u8, key, alias) and self.tc.dropElemLoanSrcAt(node, source)) return true;
+            }
+        }
+        return false;
+    }
+
+    fn dropCoversViaAliasExact(self: *Codegen, node: ?*const ast.Node, key: []const u8, clones: bool) bool {
+        var it = self.binding_aliases.iterator();
+        while (it.next()) |entry| {
+            const source = entry.key_ptr.*;
+            for (entry.value_ptr.items) |alias| {
+                var suffix: ?[]const u8 = null;
+                if (std.mem.eql(u8, key, alias)) {
+                    suffix = "";
+                } else if (key.len > alias.len and std.mem.startsWith(u8, key, alias)) {
+                    const next = key[alias.len];
+                    if (next == '.' or next == '[') suffix = key[alias.len..];
+                }
+                if (suffix) |s| {
+                    const alt = std.fmt.allocPrint(self.allocator, "{s}{s}", .{ source, s }) catch continue;
+                    const covered = if (clones)
+                        self.tc.dropCloneCoversExactAt(node, alt)
+                    else
+                        self.tc.dropTaintCoversExactAt(node, alt);
+                    if (covered) return true;
+                }
+            }
+        }
+        return false;
+    }
+
     fn dropCoversViaAlias(self: *Codegen, node: ?*const ast.Node, key: []const u8, clones: bool) bool {
         var it = self.binding_aliases.iterator();
         while (it.next()) |entry| {
@@ -1730,15 +1797,28 @@ pub const Codegen = struct {
                 }
             },
             .deep_vec => |elem_plan| {
-                if (may_alias and self.dropTaintCovers(taint_node, key)) {
+                // SEC-LEAK (cxxxiv): a shallow-copy recipient only
+                // borrows the element buffers; its container dies with
+                // the scope but the buffers belong to the source.
+                if (self.dropElemLoanCovers(taint_node, key)) {
                     try self.emitRelease(value_reg);
                     return;
                 }
-                // DEF-VECCLONE-A: a cloned place shares its elements
-                // with the clone; skip the element loop (the clone's
-                // deep drop frees them) but still free the container
-                // below.
-                if (!self.dropTaintCovers(taint_node, key) and !self.dropCloneCovers(taint_node, key)) {
+                // Only a WHOLE-place transfer discharges the
+                // element-release obligation; a value element read
+                // (`v.0`) is a borrow and leaves the loop intact.
+                // elemloan_src marks the original owner of shallow
+                // copies: it keeps the obligation despite the taint.
+                const src_owns = self.dropElemLoanSrc(taint_node, key);
+                if (may_alias and !src_owns and self.dropTaintCoversExact(taint_node, key)) {
+                    try self.emitRelease(value_reg);
+                    return;
+                }
+                // DEF-VECCLONE-A: a whole-place clone shares its
+                // elements with the clone; skip the element loop (the
+                // clone's deep drop frees them) but still free the
+                // container below.
+                if (src_owns or (!self.dropTaintCoversExact(taint_node, key) and !self.dropCloneCoversExact(taint_node, key))) {
                     try self.emitVecElementDropsText(value_reg, ty, elem_plan, key, taint_node);
                 }
                 if (free_container) {
@@ -1761,12 +1841,18 @@ pub const Codegen = struct {
                 }
             },
             .deep_growvec => |elem_plan| {
-                if (may_alias and self.dropTaintCovers(taint_node, key)) {
+                // SEC-LEAK (cxxxiv): see .deep_vec above.
+                if (self.dropElemLoanCovers(taint_node, key)) {
+                    try self.emitRelease(value_reg);
+                    return;
+                }
+                const src_owns = self.dropElemLoanSrc(taint_node, key);
+                if (may_alias and !src_owns and self.dropTaintCoversExact(taint_node, key)) {
                     try self.emitRelease(value_reg);
                     return;
                 }
                 // DEF-VECCLONE-A: see .deep_vec above.
-                if (!self.dropTaintCovers(taint_node, key) and !self.dropCloneCovers(taint_node, key)) {
+                if (src_owns or (!self.dropTaintCoversExact(taint_node, key) and !self.dropCloneCoversExact(taint_node, key))) {
                     try self.emitGrowVecElementDropsText(value_reg, ty, elem_plan, key, taint_node);
                 }
                 if (free_container) {
@@ -2093,10 +2179,14 @@ pub const Codegen = struct {
     fn emitDeepBindingElementsText(self: *Codegen, resolved_name: []const u8) CodegenError!void {
         const ty = self.local_binding_types.get(resolved_name) orelse return;
         const plan = self.tc.planValueDrop(ty) catch return;
-        // DEF-VECCLONE-A: a cloned binding shares its elements with
+        // DEF-VECCLONE-A: a whole-place clone shares its elements with
         // the clone; skip the element loop (the caller still frees the
-        // container with VEC_FREE / GROWVEC_FREE).
-        if (self.dropTaintCovers(self.current_drop_node, resolved_name) or self.dropCloneCovers(self.current_drop_node, resolved_name)) return;
+        // container with VEC_FREE / GROWVEC_FREE). SEC-LEAK (cxxxiv):
+        // exact-key only -- a value element read (`v.0`) is a borrow and
+        // does not discharge the element-release obligation.
+        if (self.dropElemLoanCovers(self.current_drop_node, resolved_name)) return;
+        const src_owns = self.dropElemLoanSrc(self.current_drop_node, resolved_name);
+        if (!src_owns and (self.dropTaintCoversExact(self.current_drop_node, resolved_name) or self.dropCloneCoversExact(self.current_drop_node, resolved_name))) return;
         switch (plan.*) {
             .deep_vec => try self.emitVecElementDropsText(resolved_name, ty, plan.deep_vec, resolved_name, self.current_drop_node),
             .deep_growvec => try self.emitGrowVecElementDropsText(resolved_name, ty, plan.deep_growvec, resolved_name, self.current_drop_node),

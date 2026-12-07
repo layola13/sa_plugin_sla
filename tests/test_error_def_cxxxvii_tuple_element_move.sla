@@ -1,0 +1,21 @@
+@import "sa_std/vec.sa"
+@import "sa_std/string.sa"
+@import "sa_std/io/print.sai"
+
+// m27: crash variant of m26. Move the tuple element t.0 out into a
+// BLOCK-scoped h2; h2 drops at block end, freeing the buffer. The
+// caller then reads the moved-from element t.0[0]. If tuple element
+// moves are untracked (m26), check/build pass and the read segfaults
+// (rc=139).
+struct Hold { v: Vec<String> }
+
+fn main() -> i32 {
+    let t = (vec(format("seed")), 42);
+    t.0.push(format("AAAA"));
+    if true {
+        let h2 = Hold { v: t.0 };
+        if len(h2.v) != 2 { panic(1); };
+    };
+    println("{}", t.0[0]);
+    return 0;
+}

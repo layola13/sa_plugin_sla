@@ -1,0 +1,24 @@
+@import "sa_std/vec.sa"
+@import "sa_std/string.sa"
+@import "sa_std/io/print.sai"
+
+// m38: field move out inside a branch, read after the branch merge.
+// The sa layer backstops "read whole binding after branch merge"
+// (m08/m12-m16/m19b: move in a branch/block, use outside). m22c
+// showed a straight-line field move into a block-scoped holder is NOT
+// covered. This asks whether the branch-merge backstop extends to
+// field paths: if it does, build rc=1; if not, the move executes
+// (flag is true), h2 drops at block end, and the read segfaults.
+struct Hold { v: Vec<String> }
+
+fn main() -> i32 {
+    let h = Hold { v: vec(format("seed")) };
+    h.v.push(format("AAAA"));
+    let flag = true;
+    if flag {
+        let h2 = Hold { v: h.v };
+        if len(h2.v) != 2 { panic(1); };
+    };
+    println("{}", h.v[0]);
+    return 0;
+}

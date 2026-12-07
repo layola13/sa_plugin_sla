@@ -1,0 +1,27 @@
+@import "sa_std/vec.sa"
+@import "sa_std/string.sa"
+@import "sa_std/io/print.sai"
+
+// m42: field move inside a LOOP body, read after the loop merge. The
+// sa layer backstops "read whole binding after branch merge" (m08/
+// m12-m16/m19b) but NOT field paths after branch merge (m38, rc=139).
+// This asks whether the loop merge is covered instead: the move runs
+// once (while i < 1), h2 drops at iteration end, freeing the buffer.
+// If loop merges are likewise uncovered for fields, check/build pass
+// and the read segfaults (rc=139). If the checker rejects it, the
+// loop merge is covered (or loop-body moves are conservatively
+// rejected) — the check error text will say which.
+struct Hold { v: Vec<String> }
+
+fn main() -> i32 {
+    let h = Hold { v: vec(format("seed")) };
+    h.v.push(format("AAAA"));
+    let i: i64 = 0;
+    while i < 1 {
+        let h2 = Hold { v: h.v };
+        if len(h2.v) != 2 { panic(1); };
+        i = i + 1;
+    }
+    println("{}", h.v[0]);
+    return 0;
+}

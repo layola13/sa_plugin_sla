@@ -1,0 +1,23 @@
+@import "sa_std/vec.sa"
+@import "sa_std/string.sa"
+@import "sa_std/io/print.sai"
+
+// m25: crash variant of m24. Move the nested field h.inner.v out into
+// a BLOCK-scoped h2; h2 drops at block end, freeing the buffer. The
+// caller then reads the moved-from nested field h.inner.v[0]. If nested
+// field moves are untracked (m24), check/build pass and the read
+// segfaults (rc=139).
+struct Inner { v: Vec<String> }
+struct Outer { inner: Inner }
+struct Hold { v: Vec<String> }
+
+fn main() -> i32 {
+    let h = Outer { inner: Inner { v: vec(format("seed")) } };
+    h.inner.v.push(format("AAAA"));
+    if true {
+        let h2 = Hold { v: h.inner.v };
+        if len(h2.v) != 2 { panic(1); };
+    };
+    println("{}", h.inner.v[0]);
+    return 0;
+}

@@ -224,6 +224,22 @@ judge FieldMoveUnmodelledPlace "FieldMoveUnmodelledPlace" \
     "$SA" sla check tests/test_error_field_move_unmodelled_place.sla
 judge_ok field-move-partial-ok "$SA" sla check tests/test_diag_field_move_partial_ok.sla
 
+# SEG1 (cxxxvii) DEF-SLA-FIELD-MOVE-NOT-TRACKED. The five deterministic
+# audit minims, byte-identical copies in tests/test_error_def_cxxxvii_*.sla.
+# At base ea98b334 each check/build passed and the binary segfaulted at
+# run time; the aggregate-literal path must now feed the place tracker
+# and name the moved field path in a UseAfterMove diagnostic.
+judge FieldMoveAggregate-plain "UseAfterMove" \
+    "$SA" sla check tests/test_error_def_cxxxvii_field_move.sla
+judge FieldMoveAggregate-nested "UseAfterMove" \
+    "$SA" sla check tests/test_error_def_cxxxvii_nested_field_move.sla
+judge FieldMoveAggregate-tuple-element "UseAfterMove" \
+    "$SA" sla check tests/test_error_def_cxxxvii_tuple_element_move.sla
+judge FieldMoveAggregate-branch-merge "UseAfterMove" \
+    "$SA" sla check tests/test_error_def_cxxxvii_field_move_branch_merge.sla
+judge FieldMoveAggregate-loop-merge "UseAfterMove" \
+    "$SA" sla check tests/test_error_def_cxxxvii_field_move_loop_merge.sla
+
 # Positive control: the judging frontends must accept a legal program.
 judge_ok control-check "$SA" sla check tests/test_diag_control_ok.sla
 

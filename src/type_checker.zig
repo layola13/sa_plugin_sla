@@ -75,6 +75,11 @@ pub const Symbol = struct {
     // on every place rooted at the binding (design section 3: the
     // label lives at place-key level, beside the drop taint).
     arena_domain: u32 = 0,
+    // SEG1 (cxxxvii): stable identity for place-move tracking. A Symbol
+    // value moves when its enclosing scope's symbol map grows, so a raw
+    // `*Symbol` in a recorded move can dangle; the uid travels with the
+    // value and keeps shadowed bindings distinct.
+    uid: u64 = 0,
     // F2+F10 (X_checker_unified): the initializer node this binding
     // was declared with (let/const value), or null for parameters and
     // other bindings. The struct-literal expected-type unification
@@ -443,6 +448,7 @@ pub const TypeChecker = struct {
     // after `s.f` was moved is legal, so an intermediate field base is
     // not itself a use of the moved place.
     checking_place_base: usize = 0,
+    next_symbol_uid: u64 = 1,
     global_scope: ?*Scope,
     unsafe_depth: usize,
     injected_scope_bindings: []const InjectedScopeBinding,
@@ -684,11 +690,13 @@ pub const TypeChecker = struct {
         def_scope: *Scope,
     };
 
-    // SEG93: a recorded by-value move of a place. The root symbol
-    // pointer disambiguates shadowed bindings that share a source name.
+    // SEG93: a recorded by-value move of a place. The root binding's
+    // stable uid disambiguates shadowed bindings that share a source
+    // name without relying on a Symbol pointer that can be invalidated
+    // by a later symbol-map insertion in the same scope.
     const FieldMove = struct {
         place: FieldPlace,
-        root_sym: *Symbol,
+        root_uid: u64,
         moved_by: []const u8,
     };
 
@@ -2501,15 +2509,27 @@ pub const TypeChecker = struct {
     fn fieldPlaceConsumed(self: *TypeChecker, scope: *Scope, place: FieldPlace) bool {
         const sym = scope.lookup(place.root) orelse return false;
         for (self.field_moves.items) |entry| {
-            if (entry.root_sym != sym) continue;
+            if (entry.root_uid != sym.uid) continue;
             if (fieldPlacesOverlap(entry.place, place)) return true;
         }
         return false;
     }
 
+    /// Give a binding a uid the first time it takes part in place-move
+    /// tracking. The uid lives in the Symbol value, so it survives a
+    /// scope-map reallocation and still distinguishes shadowed names.
+    fn moveRootUid(self: *TypeChecker, sym: *Symbol) u64 {
+        if (sym.uid == 0) {
+            sym.uid = self.next_symbol_uid;
+            self.next_symbol_uid += 1;
+        }
+        return sym.uid;
+    }
+
     fn registerFieldMove(self: *TypeChecker, scope: *Scope, place: FieldPlace, moved_by: []const u8) TypeError!void {
         const sym = scope.lookup(place.root) orelse return;
-        self.pending_field_moves.append(.{ .place = place, .root_sym = sym, .moved_by = moved_by }) catch return TypeError.OutOfMemory;
+        const uid = self.moveRootUid(sym);
+        self.pending_field_moves.append(.{ .place = place, .root_uid = uid, .moved_by = moved_by }) catch return TypeError.OutOfMemory;
     }
 
     /// Commit the current call's staged moves. Called after that call's
@@ -2517,6 +2537,68 @@ pub const TypeChecker = struct {
     fn flushFieldMoves(self: *TypeChecker) void {
         for (self.pending_field_moves.items) |entry| self.field_moves.append(entry) catch {};
         self.pending_field_moves.clearRetainingCapacity();
+    }
+
+    /// SEG1 (cxxxvii): commit a sub-position move immediately. Aggregate
+    /// literal construction and let bindings have no call-argument staging
+    /// phase, so their moves go straight into the committed set.
+    fn commitFieldMove(self: *TypeChecker, scope: *Scope, place: FieldPlace, moved_by: []const u8) TypeError!void {
+        const sym = scope.lookup(place.root) orelse return;
+        const uid = self.moveRootUid(sym);
+        self.field_moves.append(.{ .place = place, .root_uid = uid, .moved_by = moved_by }) catch return TypeError.OutOfMemory;
+    }
+
+    /// SEG1 (cxxxvii): record a by-value move of a sub-position -- a
+    /// struct field, nested field, tuple element or array element -- into
+    /// an aggregate literal or a let binding.
+    ///
+    /// The checker already tracked whole-binding moves and places passed
+    /// as call arguments (which is why `take(h.v)` was rejected with a
+    /// full path diagnostic), but the aggregate-literal construction path
+    /// never fed the place tracker. A field moved into `Hold { v: h.v }`
+    /// or `(h.v, 42)` was therefore still readable afterwards; check and
+    /// build passed and the later read dereferenced freed storage.
+    ///
+    /// Ownership-carrying values are moves. Copy / borrow-like values and
+    /// freshly constructed values have no source place to consume. Vec /
+    /// Slice / GrowVec element reads stay clones (R1394 and the index-place
+    /// ruling); only an array element is an owned sub-position whose let
+    /// read is a shallow copy-as-move.
+    fn consumeAggregatePlace(
+        self: *TypeChecker,
+        scope: *Scope,
+        value: *const ast.Node,
+        value_ty: *const ast.Type,
+        moved_by: []const u8,
+    ) TypeError!void {
+        if (!self.literalFieldOwnsHandles(value_ty, 0)) return;
+        if (!nodeHasPlaceShape(value)) return;
+        if (value.* == .index_expr) {
+            const target_ty = self.expr_types.get(value.index_expr.target) orelse return;
+            if (arrayType(target_ty) == null) return;
+        }
+        const place = self.placeOfExpr(value) orelse {
+            self.setError("FieldMoveUnmodelledPlace: {s} receives a place whose projection cannot be modelled precisely; refusing to accept a possibly-untracked by-value field move", .{moved_by});
+            return TypeError.CompileError;
+        };
+        // Whole-root transfers keep the existing symbol-level machinery
+        // (struct literals already call consumeBinding for those).
+        if (place.segs.len == 0) return;
+        if (self.fieldPlaceConsumed(scope, place)) {
+            self.setError("UseAfterMove: field `{s}` was already moved by value and cannot be moved into {s}", .{ self.fieldPlaceDesc(place), moved_by });
+            return TypeError.UseAfterMove;
+        }
+        if (scope.lookup(place.root)) |sym| {
+            if (isBorrowLikeType(sym.ty)) {
+                self.setError("BorrowUseAfterInvalidation: {s} cannot move `{s}` out of borrowed content", .{ moved_by, self.fieldPlaceDesc(place) });
+                return TypeError.BorrowUseAfterInvalidation;
+            }
+        }
+        if (self.liveFieldBorrowConflict(scope, place)) |conflict| {
+            self.setError("BorrowUseAfterInvalidation: {s} moves `{s}` while `{s}` is still borrowed by `{s}`", .{ moved_by, self.fieldPlaceDesc(place), self.fieldPlaceDesc(conflict.place), conflict.borrower });
+            return TypeError.BorrowUseAfterInvalidation;
+        }
+        try self.commitFieldMove(scope, place, moved_by);
     }
 
     /// Evaluate the base of a field projection. The base is only a
@@ -9687,6 +9769,17 @@ pub const TypeChecker = struct {
                         }
                     }
                 }
+                // SEG1 (cxxxvii): a field / array element / tuple element
+                // read into a let is a shallow copy-as-move in both
+                // emitters -- the source's deep drop is suppressed and the
+                // new binding owns the element buffers (m32/m59/m60).
+                // Record the transfer so a later read of that exact source
+                // position is rejected loudly. Whole-binding let reads stay
+                // deep clones (R1394) and keep the source live.
+                if (let.value.* != .identifier) {
+                    const let_ctx = std.fmt.allocPrint(self.allocator, "let binding `{s}`", .{let.name}) catch return TypeError.OutOfMemory;
+                    try self.consumeAggregatePlace(scope, let.value, val_ty, let_ctx);
+                }
                 if (!isDiscardName(let.name)) {
                     try self.defineSymbol(scope, let.name, declared_ty, false);
                     // F2+F10 (X_checker_unified): remember the
@@ -10798,6 +10891,13 @@ pub const TypeChecker = struct {
                             }
                         }
                     }
+                    // SEG1 (cxxxvii): a field / nested field / tuple or
+                    // array sub-position filled into this literal is a
+                    // by-value move as well. Whole-root identifier fills
+                    // were already consumed above; feed the place tracker
+                    // for every sub-position so a later read is rejected.
+                    const fill_ctx = std.fmt.allocPrint(self.allocator, "struct literal field `{s}.{s}`", .{ ud.name, literal_field.name }) catch return TypeError.OutOfMemory;
+                    try self.consumeAggregatePlace(scope, literal_field.value, value_ty, fill_ctx);
                 }
 
                 if (decl.is_union) {
@@ -10854,7 +10954,11 @@ pub const TypeChecker = struct {
 
                 var elems = std.array_list.Managed(*ast.Type).init(self.allocator);
                 for (lit.elements) |elem| {
-                    try elems.append(try self.checkExpr(elem, scope));
+                    const elem_ty = try self.checkExpr(elem, scope);
+                    // SEG1 (cxxxvii): tuple literal elements take ownership
+                    // of owned sub-positions (m33, m35, m47, m49).
+                    try self.consumeAggregatePlace(scope, elem, elem_ty, "tuple literal element");
+                    try elems.append(elem_ty);
                 }
 
                 const ty = try self.allocator.create(ast.Type);
@@ -10868,6 +10972,9 @@ pub const TypeChecker = struct {
                 }
 
                 const elem_ty = try self.checkExpr(lit.elements[0], scope);
+                // SEG1 (cxxxvii): array literal elements take ownership of
+                // owned sub-positions (m34, m41, m47, m49).
+                try self.consumeAggregatePlace(scope, lit.elements[0], elem_ty, "array literal element");
                 // E_res: a view stored into an array element escapes.
                 if (self.isViewExpr(lit.elements[0])) {
                     self.setError("BorrowEscape: a borrow view may not be stored into an array element (v1 borrows are non-escaping)", .{});
@@ -10875,6 +10982,7 @@ pub const TypeChecker = struct {
                 }
                 for (lit.elements[1..]) |elem| {
                     const curr_ty = try self.checkExpr(elem, scope);
+                    try self.consumeAggregatePlace(scope, elem, curr_ty, "array literal element");
                     if (self.isViewExpr(elem)) {
                         self.setError("BorrowEscape: a borrow view may not be stored into an array element (v1 borrows are non-escaping)", .{});
                         return TypeError.BorrowEscape;
@@ -10902,6 +11010,19 @@ pub const TypeChecker = struct {
             },
             .index_expr => |idx| {
                 const target_ty = try self.checkExpr(idx.target, scope);
+                // SEG1 (cxxxvii): a moved sub-position may not be read
+                // through an index either (`let x = arr[0]` followed by
+                // `arr[0][0]`). Run this after checking the base so a
+                // moved field is reported with its own path (`h.v`, not
+                // `h.v.0`) by the field_expr guard.
+                if (self.checking_place_base == 0) {
+                    if (self.placeOfExpr(expr)) |place| {
+                        if (self.fieldPlaceConsumed(scope, place)) {
+                            self.setError("UseAfterMove: field `{s}` was already moved by value and cannot be read again", .{self.fieldPlaceDesc(place)});
+                            return TypeError.UseAfterMove;
+                        }
+                    }
+                }
                 const raw_index_ty = try self.checkExpr(idx.index, scope);
 
                 if (target_ty.* == .infer) return try self.makeInferType();

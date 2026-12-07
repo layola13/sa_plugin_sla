@@ -1,0 +1,22 @@
+@import "sa_std/vec.sa"
+@import "sa_std/string.sa"
+@import "sa_std/io/print.sai"
+
+// m22c: crash variant of the m22b plain field-move gap. Move the field
+// h.v out into a BLOCK-scoped h2; h2 drops at block end, freeing the
+// buffer. The caller then reads the moved-from field h.v[0]. If plain
+// field moves are untracked (m22b), check/build pass and the read
+// segfaults (rc=139) — turning the latent field-move gap into a
+// deterministic crash in PLAIN code, no macro involved.
+struct Hold { v: Vec<String> }
+
+fn main() -> i32 {
+    let h = Hold { v: vec(format("seed")) };
+    h.v.push(format("AAAA"));
+    if true {
+        let h2 = Hold { v: h.v };
+        if len(h2.v) != 2 { panic(1); };
+    };
+    println("{}", h.v[0]);
+    return 0;
+}

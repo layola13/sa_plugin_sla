@@ -735,6 +735,19 @@ test "sla check diagnoses repeated by-value call use with the consuming call" {
     try expectSlaCheckUseAfterMoveCallDiagnostic("tests/test_error_use_after_move_call.sla");
 }
 
+test "sla check accepts D8 transitive read-only forwarding" {
+    // D8 (muse 37928): fwd only forwards its borrow params to the
+    // read-only read_it, so fwd(&x, &x) must be accepted.
+    try expectSlaCheckOk("tests/test_d8_transitive_readonly_ok.sla");
+}
+
+test "sla check rejects D8 transitive write forwarding" {
+    // D8 control: mid writes through its param, so fwd forwarding to
+    // mid stays may-write and fwd(&x, &x) is still a BorrowConflict.
+    try expectSlaCheckNamedDiagnostic("tests/test_error_d8_transitive_write.sla", "BorrowConflict");
+}
+
+
 test "sla check uses imported signatures without checking imported function bodies" {
     var original_cwd = try sio.cwd().openDir(".", .{});
     defer original_cwd.close();

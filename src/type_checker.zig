@@ -323,6 +323,13 @@ pub const TypeChecker = struct {
 
     // Tracks internal Sla functions for validation
     funcs: std.StringHashMap(*ast.FuncDecl),
+    // D8 (muse 37928): cached parametric per-function summaries,
+    // computed once per FuncDecl to a fixpoint over the call graph
+    // (see ensureFuncSummaries). Keyed by declaration pointer so
+    // overload members sharing a name keep distinct summaries.
+    func_summaries: std.AutoHashMap(*const ast.FuncDecl, FuncSummary),
+    func_summaries_computed: bool = false,
+    func_summaries_func_count: usize = 0,
     function_aliases: std.StringHashMap([]const u8),
     function_alias_metadata: std.StringHashMap(FunctionAliasMetadata),
     imported_function_signatures: std.StringHashMap(FunctionSignature),
@@ -483,6 +490,7 @@ pub const TypeChecker = struct {
             .arena_frames = std.array_list.Managed(ArenaFrame).init(allocator),
             .arena_assign_domains = std.AutoHashMap(*const ast.Node, ArenaAssignDomains).init(allocator),
             .funcs = std.StringHashMap(*ast.FuncDecl).init(allocator),
+            .func_summaries = std.AutoHashMap(*const ast.FuncDecl, FuncSummary).init(allocator),
             .function_aliases = std.StringHashMap([]const u8).init(allocator),
             .function_alias_metadata = std.StringHashMap(FunctionAliasMetadata).init(allocator),
             .imported_function_signatures = std.StringHashMap(FunctionSignature).init(allocator),
@@ -2567,28 +2575,596 @@ pub const TypeChecker = struct {
         };
     }
 
+    /// D8 (muse 37928): parametric per-function summary (ANALYSIS-D §5.2).
+    /// One record per FuncDecl, computed once to a fixpoint over the call
+    /// graph (see ensureFuncSummaries) and cached in `func_summaries`.
+    /// Fields are per-parameter, parallel to FuncDecl.params:
+    /// - writes_through: the body may write through this parameter
+    ///   (direct assignment, an escaping reborrow, or forwarding it to a
+    ///   callee parameter that may write / to an unknown callee).
+    /// - return_origin: a borrow returned by this function may derive
+    ///   from this parameter.
+    /// - escapes: a borrow of this parameter may escape the function
+    ///   (returned, stored into a field/global, forwarded to an escaping
+    ///   callee parameter or an unknown callee, captured by a closure
+    ///   that may escape, or passed to a spawn/go call).
+    /// - no_spawn_capture: this parameter is never captured by a spawn/go
+    ///   closure body, directly or through a callee.
+    /// All four are may-properties (over-approximation is the sound
+    /// direction); unknown shapes count as writes / escapes / captures.
+    const FuncSummary = struct {
+        writes_through: []bool,
+        return_origin: []bool,
+        escapes: []bool,
+        no_spawn_capture: []bool,
+    };
+
+    /// Context threaded through the summary-aware write scan: the
+    /// checker (to resolve callee declarations by name) plus the
+    /// summaries of the current fixpoint iteration. Null means the
+    /// pre-D8 direct scan (no summary consulted).
+    const SummaryCtx = struct {
+        checker: *const TypeChecker,
+        summaries: *const std.AutoHashMap(*const ast.FuncDecl, FuncSummary),
+    };
+
+    /// D8: compute (or refresh) the per-function summary cache to a
+    /// fixpoint. Every function in `self.funcs` is summarized; a body-less
+    /// declaration (prototype) takes the conservative top at once and never
+    /// moves. In-place chaotic iteration: each bit only moves toward the
+    /// conservative top (writes / origins / escapes false -> true,
+    /// no_spawn_capture true -> false), so a pass with no change means
+    /// stability. The pass cap (function count + 2) provably exceeds the
+    /// longest call chain; hitting it forces every summary to the top
+    /// rather than trusting a partial fixpoint. Slices are allocated once
+    /// per function from the checker allocator (arena discipline, like the
+    /// rest of the checker) and mutated in place across passes.
+    fn ensureFuncSummaries(self: *TypeChecker) TypeError!void {
+        var needs_rebuild = !self.func_summaries_computed or self.func_summaries_func_count != self.funcs.count();
+        if (!needs_rebuild) {
+            var it = self.funcs.valueIterator();
+            while (it.next()) |func| {
+                if (!self.func_summaries.contains(func.*)) {
+                    needs_rebuild = true;
+                    break;
+                }
+            }
+        }
+        if (!needs_rebuild) return;
+        self.func_summaries.clearRetainingCapacity();
+        self.func_summaries_computed = false;
+        var fit = self.funcs.valueIterator();
+        while (fit.next()) |func| {
+            const n = func.*.params.len;
+            const writes = try self.allocator.alloc(bool, n);
+            const origins = try self.allocator.alloc(bool, n);
+            const escapes = try self.allocator.alloc(bool, n);
+            const no_spawn = try self.allocator.alloc(bool, n);
+            if (func.*.is_decl_only) {
+                @memset(writes, true);
+                @memset(escapes, true);
+                @memset(no_spawn, false);
+                @memset(origins, func.*.ret_ty.* == .borrow);
+            } else {
+                @memset(writes, false);
+                @memset(origins, false);
+                @memset(escapes, false);
+                @memset(no_spawn, true);
+            }
+            try self.func_summaries.put(func.*, .{
+                .writes_through = writes,
+                .return_origin = origins,
+                .escapes = escapes,
+                .no_spawn_capture = no_spawn,
+            });
+        }
+        const cap = self.funcs.count() + 2;
+        var pass: usize = 0;
+        while (pass < cap) : (pass += 1) {
+            var changed = false;
+            var it = self.func_summaries.iterator();
+            while (it.next()) |entry| {
+                if (entry.key_ptr.*.is_decl_only) continue;
+                changed = try self.computeFuncSummaryInto(entry.key_ptr.*, entry.value_ptr) or changed;
+            }
+            if (!changed) break;
+        }
+        if (pass >= cap) {
+            var it = self.func_summaries.iterator();
+            while (it.next()) |entry| {
+                @memset(entry.value_ptr.writes_through, true);
+                @memset(entry.value_ptr.escapes, true);
+                @memset(entry.value_ptr.no_spawn_capture, false);
+                @memset(entry.value_ptr.return_origin, entry.key_ptr.*.ret_ty.* == .borrow);
+            }
+        }
+        self.func_summaries_computed = true;
+        self.func_summaries_func_count = self.funcs.count();
+    }
+
+    /// D8: one fixpoint step for a single function: recompute its summary
+    /// from the current cache and merge the result into the cached record
+    /// (monotone: bits only move toward the conservative top). Returns
+    /// true when any bit moved; the caller repeats passes until stable.
+    fn computeFuncSummaryInto(self: *TypeChecker, func: *const ast.FuncDecl, summary: *FuncSummary) TypeError!bool {
+        var changed = false;
+        const ctx = SummaryCtx{ .checker = self, .summaries = &self.func_summaries };
+        // Writes: the summary-aware scan, per parameter.
+        for (func.params, 0..) |param, i| {
+            if (i >= summary.writes_through.len) break;
+            if (summary.writes_through[i]) continue;
+            for (func.body) |stmt| {
+                if (nodeMayWriteThroughParam(stmt, param.name, ctx)) {
+                    summary.writes_through[i] = true;
+                    changed = true;
+                    break;
+                }
+            }
+        }
+        // Origins / escapes / spawn capture: one ordered walk over the
+        // body. Aliases are built as the walk goes (a use always follows
+        // its binding in checkable code); an assignment to an aliased
+        // name drops the alias, so later uses resolve to unknown.
+        var walk = SummaryWalk{
+            .checker = self,
+            .summaries = &self.func_summaries,
+            .summary = summary,
+            .func = func,
+            .returns_borrow = func.ret_ty.* == .borrow,
+            .param_index = std.StringHashMap(usize).init(self.allocator),
+            .aliases = std.StringHashMap(?usize).init(self.allocator),
+            .not_borrow = std.StringHashMap(void).init(self.allocator),
+        };
+        defer walk.param_index.deinit();
+        defer walk.aliases.deinit();
+        defer walk.not_borrow.deinit();
+        for (func.params, 0..) |param, i| {
+            try walk.param_index.put(param.name, i);
+        }
+        for (func.body) |stmt| {
+            try summaryWalkNode(stmt, &walk);
+        }
+        return changed or walk.changed;
+    }
+
+    /// D8: per-function walk state for the origin / escape / spawn
+    /// scan. Aliases (`let`/`const` bindings resolving to one parameter)
+    /// and definitely-not-a-borrow locals are built as the walk goes, in
+    /// source order; an assignment to an aliased name drops the alias.
+    /// `changed` records whether any cached summary bit moved (monotone).
+    const SummaryWalk = struct {
+        checker: *const TypeChecker,
+        summaries: *const std.AutoHashMap(*const ast.FuncDecl, FuncSummary),
+        summary: *FuncSummary,
+        func: *const ast.FuncDecl,
+        returns_borrow: bool,
+        param_index: std.StringHashMap(usize),
+        aliases: std.StringHashMap(?usize),
+        not_borrow: std.StringHashMap(void),
+        changed: bool = false,
+        in_spawn: bool = false,
+        in_closure: bool = false,
+
+        /// Only parameters whose type has external storage (borrow /
+        /// pointer / raw_ptr) can carry a borrow out of the frame; the
+        /// origin / escape / spawn bits are meaningless for the rest.
+        fn isEscapeRelevant(w: *const SummaryWalk, i: usize) bool {
+            if (i >= w.func.params.len) return false;
+            return typeHasExternalStorage(w.func.params[i].ty);
+        }
+
+        fn resolveName(w: *const SummaryWalk, name: []const u8) ?usize {
+            if (w.param_index.get(name)) |i| return i;
+            if (w.aliases.get(name)) |aliased| return aliased;
+            return null;
+        }
+
+        fn setOrigin(w: *SummaryWalk, i: usize) void {
+            if (!w.isEscapeRelevant(i) or i >= w.summary.return_origin.len) return;
+            if (!w.summary.return_origin[i]) {
+                w.summary.return_origin[i] = true;
+                w.changed = true;
+            }
+            // A returned borrow escapes the function by definition
+            // (DESIGN section 2.3: return_origin is an escape rule).
+            w.setEscape(i);
+        }
+
+        fn setEscape(w: *SummaryWalk, i: usize) void {
+            if (!w.isEscapeRelevant(i) or i >= w.summary.escapes.len) return;
+            if (!w.summary.escapes[i]) {
+                w.summary.escapes[i] = true;
+                w.changed = true;
+            }
+        }
+
+        fn clearNoSpawn(w: *SummaryWalk, i: usize) void {
+            if (!w.isEscapeRelevant(i) or i >= w.summary.no_spawn_capture.len) return;
+            if (w.summary.no_spawn_capture[i]) {
+                w.summary.no_spawn_capture[i] = false;
+                w.changed = true;
+            }
+        }
+
+        fn markAllOrigins(w: *SummaryWalk) void {
+            for (w.func.params, 0..) |_, i| w.setOrigin(i);
+        }
+
+        fn markAllEscapes(w: *SummaryWalk) void {
+            for (w.func.params, 0..) |_, i| w.setEscape(i);
+        }
+
+        fn markAllNoSpawn(w: *SummaryWalk) void {
+            for (w.func.params, 0..) |_, i| w.clearNoSpawn(i);
+        }
+    };
+
+    /// D8: root binding of a place expression, walking borrow / move /
+    /// field / index wrappers but NOT deref: `*a` is the pointee value,
+    /// not the borrow `a` itself, so it must not resolve to the parameter.
+    /// (Contrast placeRootName, which does walk deref.)
+    fn summaryPlaceRoot(node: *const ast.Node) ?[]const u8 {
+        return switch (node.*) {
+            .identifier => |n| n,
+            .field_expr => |f| summaryPlaceRoot(f.expr),
+            .index_expr => |ix| summaryPlaceRoot(ix.target),
+            .borrow_expr => |b| summaryPlaceRoot(b.expr),
+            .move_expr => |m| summaryPlaceRoot(m.expr),
+            else => null,
+        };
+    }
+
+    /// D8: resolve a place expression to the parameter index it is rooted
+    /// at (direct parameter or a let-alias of one). Null when the root is
+    /// not a parameter/alias, or the alias is ambiguous.
+    fn summaryResolveRoot(walk: *SummaryWalk, node: *const ast.Node) ?usize {
+        const root = summaryPlaceRoot(node) orelse return null;
+        return walk.resolveName(root);
+    }
+
+    /// D8: the single parameter an expression's value may derive from: a
+    /// place rooted at a parameter/alias, or a call whose callee summary
+    /// names exactly one return origin whose argument resolves to one
+    /// parameter. Null means unknown (or not a borrow at all); callers
+    /// treat null conservatively.
+    fn summaryExprOrigin(walk: *SummaryWalk, expr: *const ast.Node) ?usize {
+        switch (expr.*) {
+            .identifier, .field_expr, .index_expr, .deref_expr, .borrow_expr, .move_expr => {
+                return summaryResolveRoot(walk, expr);
+            },
+            .call_expr => |c| {
+                const callee = walk.checker.funcs.get(c.func_name) orelse return null;
+                const summary = walk.summaries.get(callee) orelse return null;
+                var found: ?usize = null;
+                for (summary.return_origin, 0..) |is_origin, j| {
+                    if (!is_origin) continue;
+                    if (j >= c.args.len) continue;
+                    const p = summaryResolveRoot(walk, c.args[j]) orelse return null;
+                    if (found) |prev| {
+                        if (prev != p) return null;
+                    } else {
+                        found = p;
+                    }
+                }
+                return found;
+            },
+            else => return null,
+        }
+    }
+
+    /// D8: true when an expression definitely cannot be a borrow of a
+    /// parameter (a literal, or arithmetic / cast / try over such
+    /// values). Used to keep definitely-plain locals out of the
+    /// conservative mark-all paths.
+    fn summaryValueDefinitelyNotBorrow(node: *const ast.Node) bool {
+        return switch (node.*) {
+            .literal => true,
+            .binary_expr => |b| summaryValueDefinitelyNotBorrow(b.left) and summaryValueDefinitelyNotBorrow(b.right),
+            .cast_expr => |c| summaryValueDefinitelyNotBorrow(c.expr),
+            .try_expr => |t| summaryValueDefinitelyNotBorrow(t.expr),
+            else => false,
+        };
+    }
+
+    /// D8: true when an expression value may carry a borrow of a
+    /// parameter (a place, a call result, or a composite literal whose
+    /// fields may). Only these shapes trigger the conservative mark-all
+    /// paths when their origin cannot be resolved.
+    fn summaryValueMayCarryBorrow(node: *const ast.Node) bool {
+        return switch (node.*) {
+            .identifier, .field_expr, .index_expr, .deref_expr, .borrow_expr, .move_expr, .call_expr, .struct_literal, .enum_literal, .tuple_literal, .array_literal => true,
+            else => false,
+        };
+    }
+
+    /// D8: record one let/const binding in the walk's alias table (only
+    /// outside closures and spawn arguments, where bindings are scoped
+    /// inside). A binding whose value resolves to one parameter aliases
+    /// it; a second binding of the same name to a different origin (or
+    /// to an unknown origin) makes the name ambiguous. A binding whose
+    /// value definitely cannot be a borrow is recorded as such.
+    fn summaryRecordBinding(walk: *SummaryWalk, name: []const u8, value: *const ast.Node) TypeError!void {
+        if (walk.in_closure or walk.in_spawn) return;
+        if (summaryExprOrigin(walk, value)) |p| {
+            if (walk.aliases.get(name)) |prev| {
+                if (prev != null and prev.? != p) try walk.aliases.put(name, null);
+            } else {
+                try walk.aliases.put(name, p);
+            }
+            return;
+        }
+        if (walk.aliases.contains(name)) try walk.aliases.put(name, null);
+        if (summaryValueDefinitelyNotBorrow(value)) try walk.not_borrow.put(name, {});
+    }
+
+    /// D8: with a summary context, forwarding an argument to a callee
+    /// counts as a write unless the callee is known and the
+    /// corresponding callee parameter is provably read-only. Without a
+    /// context (direct scan) every forward counts as a write. Method
+    /// calls and unknown callees keep the direct rule: their names do
+    /// not resolve in `funcs`, so no summary is consulted.
+    fn summaryForwardIsWrite(ctx: ?SummaryCtx, call: ast.CallExpr, arg_index: usize) bool {
+        const cx = ctx orelse return true;
+        const callee_decl = cx.checker.funcs.get(call.func_name) orelse return true;
+        const callee_summary = cx.summaries.get(callee_decl) orelse return true;
+        if (arg_index >= callee_decl.params.len) return true;
+        return callee_summary.writes_through[arg_index];
+    }
+
+    /// D8: true when a name may refer to one parameter (directly, or
+    /// through a let-alias; an ambiguous alias may refer to any
+    /// parameter). Used for the closure / spawn mention checks.
+    fn summaryNameMayBeParam(walk: *SummaryWalk, name: []const u8, param_idx: usize) bool {
+        if (walk.param_index.get(name)) |i| return i == param_idx;
+        if (walk.aliases.get(name)) |aliased| {
+            if (aliased) |idx| return idx == param_idx;
+            return true; // ambiguous alias: possibly any parameter
+        }
+        return false;
+    }
+
+    /// D8: one pass of the origin / escape / spawn walk over a subtree.
+    /// Origin and escape bits are only ever set (never cleared); the
+    /// caller repeats fixpoint passes until the cached summary stops
+    /// moving. Returns inside a closure body do not mark the enclosing
+    /// function's return origin (they return from the closure).
+    fn summaryWalkNode(node: *const ast.Node, walk: *SummaryWalk) TypeError!void {
+        switch (node.*) {
+            .identifier => |name| {
+                if (walk.in_closure or walk.in_spawn) {
+                    for (walk.func.params, 0..) |_, i| {
+                        if (!walk.isEscapeRelevant(i)) continue;
+                        if (summaryNameMayBeParam(walk, name, i)) {
+                            walk.setEscape(i);
+                            if (walk.in_spawn) walk.clearNoSpawn(i);
+                        }
+                    }
+                }
+            },
+            .literal, .generic_func_ref, .break_stmt, .continue_stmt, .var_stmt => {},
+            .release_stmt => {},
+            .assign_stmt => |a| {
+                if (a.target.* == .field_expr or a.target.* == .index_expr or a.target.* == .deref_expr) {
+                    if (summaryExprOrigin(walk, a.value)) |p| {
+                        walk.setEscape(p);
+                    } else if (summaryValueMayCarryBorrow(a.value)) {
+                        walk.markAllEscapes();
+                    }
+                }
+                if (a.target.* == .identifier) {
+                    try summaryRecordBinding(walk, a.target.identifier, a.value);
+                }
+                try summaryWalkNode(a.target, walk);
+                try summaryWalkNode(a.value, walk);
+            },
+            .call_expr => |c| {
+                for (c.args, 0..) |arg, j| {
+                    const p = summaryResolveRoot(walk, arg) orelse continue;
+                    if (!walk.isEscapeRelevant(p)) continue;
+                    if (c.callee != null) {
+                        walk.setEscape(p);
+                        walk.clearNoSpawn(p);
+                        continue;
+                    }
+                    const callee = walk.checker.funcs.get(c.func_name) orelse {
+                        walk.setEscape(p);
+                        walk.clearNoSpawn(p);
+                        continue;
+                    };
+                    const callee_summary = walk.summaries.get(callee) orelse {
+                        walk.setEscape(p);
+                        walk.clearNoSpawn(p);
+                        continue;
+                    };
+                    if (j < callee.params.len) {
+                        if (callee_summary.escapes[j]) walk.setEscape(p);
+                        if (!callee_summary.no_spawn_capture[j]) walk.clearNoSpawn(p);
+                    } else {
+                        walk.setEscape(p);
+                        walk.clearNoSpawn(p);
+                    }
+                }
+                if (c.callee) |callee_node| try summaryWalkNode(callee_node, walk);
+                for (c.args) |arg| try summaryWalkNode(arg, walk);
+            },
+            .borrow_expr => |b| try summaryWalkNode(b.expr, walk),
+            .move_expr => |m| try summaryWalkNode(m.expr, walk),
+            .let_stmt => |l| {
+                try summaryRecordBinding(walk, l.name, l.value);
+                try summaryWalkNode(l.value, walk);
+            },
+            .const_stmt => |c| {
+                try summaryRecordBinding(walk, c.name, c.value);
+                try summaryWalkNode(c.value, walk);
+            },
+            .let_else_stmt => |l| {
+                for (l.pattern.bindings) |b| {
+                    try summaryRecordBinding(walk, b, l.value);
+                }
+                try summaryWalkNode(l.value, walk);
+                for (l.else_block) |s| try summaryWalkNode(s, walk);
+            },
+            .let_destructure_stmt => |l| {
+                for (l.names) |b| {
+                    try summaryRecordBinding(walk, b, l.value);
+                }
+                if (l.rest_name) |b| try summaryRecordBinding(walk, b, l.value);
+                if (l.rest_alias) |b| try summaryRecordBinding(walk, b, l.value);
+                try summaryWalkNode(l.value, walk);
+            },
+            .expr_stmt => |e| try summaryWalkNode(e, walk),
+            .return_stmt => |r| {
+                if (walk.returns_borrow and !walk.in_closure) {
+                    if (r.value) |v| {
+                        if (summaryExprOrigin(walk, v)) |p| {
+                            walk.setOrigin(p);
+                        } else if (summaryValueMayCarryBorrow(v)) {
+                            walk.markAllOrigins();
+                        }
+                    }
+                }
+                if (r.value) |v| try summaryWalkNode(v, walk);
+            },
+            .block_stmt => |b| {
+                for (b.body) |s| try summaryWalkNode(s, walk);
+            },
+            .arena_stmt => |a| {
+                for (a.body) |s| try summaryWalkNode(s, walk);
+            },
+            .if_expr => |e| {
+                try summaryWalkNode(e.cond, walk);
+                if (e.let_chain) |chain| {
+                    for (chain) |cond| {
+                        for (cond.pattern.bindings) |b| {
+                            try summaryRecordBinding(walk, b, cond.value);
+                        }
+                        try summaryWalkNode(cond.value, walk);
+                    }
+                }
+                for (e.then_block) |s| try summaryWalkNode(s, walk);
+                if (e.else_block) |eb| for (eb) |s| try summaryWalkNode(s, walk);
+            },
+            .while_stmt => |w| {
+                try summaryWalkNode(w.cond, walk);
+                if (w.let_pattern) |pat| {
+                    for (pat.bindings) |b| {
+                        try summaryRecordBinding(walk, b, w.cond);
+                    }
+                }
+                for (w.body) |s| try summaryWalkNode(s, walk);
+            },
+            .for_stmt => |f| {
+                try summaryWalkNode(f.start, walk);
+                if (f.end) |e| try summaryWalkNode(e, walk);
+                for (f.body) |s| try summaryWalkNode(s, walk);
+            },
+            .select_stmt => |s| {
+                for (s.cases) |c| {
+                    try summaryWalkNode(c.call, walk);
+                    for (c.body) |b| try summaryWalkNode(b, walk);
+                }
+                if (s.default_body) |db| for (db) |b| try summaryWalkNode(b, walk);
+                if (s.timeout_expr) |t| try summaryWalkNode(t, walk);
+                if (s.timeout_body) |tb| for (tb) |b| try summaryWalkNode(b, walk);
+            },
+            .switch_expr => |e| {
+                try summaryWalkNode(e.val, walk);
+                for (e.cases) |c| {
+                    try summaryWalkNode(c.pattern, walk);
+                    for (c.body) |b| try summaryWalkNode(b, walk);
+                }
+            },
+            .match_expr => |e| {
+                try summaryWalkNode(e.val, walk);
+                for (e.cases) |c| {
+                    for (c.pattern.bindings) |b| {
+                        try summaryRecordBinding(walk, b, e.val);
+                    }
+                    if (c.guard) |g| try summaryWalkNode(g, walk);
+                    for (c.body) |b| try summaryWalkNode(b, walk);
+                }
+            },
+            .unsafe_expr => |e| {
+                for (e.body) |s| try summaryWalkNode(s, walk);
+            },
+            .await_expr => |a| try summaryWalkNode(a.expr, walk),
+            .inline_asm_expr => {},
+            .binary_expr => |b| {
+                try summaryWalkNode(b.left, walk);
+                try summaryWalkNode(b.right, walk);
+            },
+            .field_expr => |f| try summaryWalkNode(f.expr, walk),
+            .index_expr => |ix| {
+                try summaryWalkNode(ix.target, walk);
+                try summaryWalkNode(ix.index, walk);
+            },
+            .slice_expr => |sl| {
+                try summaryWalkNode(sl.target, walk);
+                try summaryWalkNode(sl.start, walk);
+                try summaryWalkNode(sl.end, walk);
+            },
+            .deref_expr => |d| try summaryWalkNode(d.expr, walk),
+            .cast_expr => |c| try summaryWalkNode(c.expr, walk),
+            .try_expr => |t| try summaryWalkNode(t.expr, walk),
+            .struct_literal => |lit| {
+                if (lit.update_expr) |u| try summaryWalkNode(u, walk);
+                for (lit.fields) |fld| try summaryWalkNode(fld.value, walk);
+            },
+            .enum_literal => |lit| {
+                for (lit.fields) |fld| try summaryWalkNode(fld.value, walk);
+            },
+            .tuple_literal => |t| {
+                for (t.elements) |e| try summaryWalkNode(e, walk);
+            },
+            .array_literal => |a| {
+                for (a.elements) |e| try summaryWalkNode(e, walk);
+            },
+            .repeat_array_literal => |a| try summaryWalkNode(a.value, walk),
+            .closure_literal => |c| {
+                const was_closure = walk.in_closure;
+                walk.in_closure = true;
+                try summaryWalkNode(c.body, walk);
+                walk.in_closure = was_closure;
+            },
+            .defer_stmt => |d| try summaryWalkNode(d.call, walk),
+            .go_expr => |g| {
+                const was_spawn = walk.in_spawn;
+                walk.in_spawn = true;
+                try summaryWalkNode(g.call, walk);
+                walk.in_spawn = was_spawn;
+            },
+            else => {
+                // Declaration shapes and anything unlisted: be
+                // conservative — every escape-relevant parameter may
+                // escape and be captured.
+                walk.markAllEscapes();
+                walk.markAllNoSpawn();
+            },
+        }
+    }
+
     /// Conservative scan: true when a function body may write through
     /// the named parameter (direct assignment, borrow creation that can
     /// escape into another binding, or forwarding the parameter's place
     /// into any call). Unknown node shapes count as writes.
-    fn nodeMayWriteThroughParam(node: *const ast.Node, name: []const u8) bool {
+    fn nodeMayWriteThroughParam(node: *const ast.Node, name: []const u8, ctx: ?SummaryCtx) bool {
         switch (node.*) {
             .identifier, .literal => return false,
             .assign_stmt => |a| {
                 if (placeRootName(a.target)) |r| {
                     if (std.mem.eql(u8, r, name)) return true;
                 }
-                return nodeMayWriteThroughParam(a.target, name) or nodeMayWriteThroughParam(a.value, name);
+                return nodeMayWriteThroughParam(a.target, name, ctx) or nodeMayWriteThroughParam(a.value, name, ctx);
             },
             .call_expr => |c| {
                 if (c.callee) |callee| {
-                    if (nodeMayWriteThroughParam(callee, name)) return true;
+                    if (nodeMayWriteThroughParam(callee, name, ctx)) return true;
                 }
-                for (c.args) |arg| {
+                for (c.args, 0..) |arg, j| {
                     if (rootIdentifier(arg)) |r| {
-                        if (std.mem.eql(u8, r, name)) return true;
+                        if (std.mem.eql(u8, r, name) and summaryForwardIsWrite(ctx, c, j)) return true;
                     }
-                    if (nodeMayWriteThroughParam(arg, name)) return true;
+                    if (nodeMayWriteThroughParam(arg, name, ctx)) return true;
                 }
                 return false;
             },
@@ -2596,102 +3172,114 @@ pub const TypeChecker = struct {
                 if (placeRootName(b.expr)) |r| {
                     if (std.mem.eql(u8, r, name)) return true;
                 }
-                return nodeMayWriteThroughParam(b.expr, name);
+                return nodeMayWriteThroughParam(b.expr, name, ctx);
             },
             .move_expr => |m| {
                 if (placeRootName(m.expr)) |r| {
                     if (std.mem.eql(u8, r, name)) return true;
                 }
-                return nodeMayWriteThroughParam(m.expr, name);
+                return nodeMayWriteThroughParam(m.expr, name, ctx);
             },
-            .let_stmt => |l| return nodeMayWriteThroughParam(l.value, name),
-            .const_stmt => |c| return nodeMayWriteThroughParam(c.value, name),
+            .let_stmt => |l| return nodeMayWriteThroughParam(l.value, name, ctx),
+            .const_stmt => |c| return nodeMayWriteThroughParam(c.value, name, ctx),
             .let_else_stmt => |l| {
-                if (nodeMayWriteThroughParam(l.value, name)) return true;
+                if (nodeMayWriteThroughParam(l.value, name, ctx)) return true;
                 for (l.else_block) |s| {
-                    if (nodeMayWriteThroughParam(s, name)) return true;
+                    if (nodeMayWriteThroughParam(s, name, ctx)) return true;
                 }
                 return false;
             },
-            .expr_stmt => |e| return nodeMayWriteThroughParam(e, name),
+            .expr_stmt => |e| return nodeMayWriteThroughParam(e, name, ctx),
             .return_stmt => |r| {
-                if (r.value) |v| return nodeMayWriteThroughParam(v, name);
+                if (r.value) |v| return nodeMayWriteThroughParam(v, name, ctx);
                 return false;
             },
             .block_stmt => |b| {
                 for (b.body) |s| {
-                    if (nodeMayWriteThroughParam(s, name)) return true;
+                    if (nodeMayWriteThroughParam(s, name, ctx)) return true;
                 }
                 return false;
             },
             .if_expr => |e| {
-                if (nodeMayWriteThroughParam(e.cond, name)) return true;
+                if (nodeMayWriteThroughParam(e.cond, name, ctx)) return true;
                 for (e.then_block) |s| {
-                    if (nodeMayWriteThroughParam(s, name)) return true;
+                    if (nodeMayWriteThroughParam(s, name, ctx)) return true;
                 }
                 if (e.else_block) |eb| {
                     for (eb) |s| {
-                        if (nodeMayWriteThroughParam(s, name)) return true;
+                        if (nodeMayWriteThroughParam(s, name, ctx)) return true;
                     }
                 }
                 return false;
             },
             .while_stmt => |w| {
-                if (nodeMayWriteThroughParam(w.cond, name)) return true;
+                if (nodeMayWriteThroughParam(w.cond, name, ctx)) return true;
                 for (w.body) |s| {
-                    if (nodeMayWriteThroughParam(s, name)) return true;
+                    if (nodeMayWriteThroughParam(s, name, ctx)) return true;
                 }
                 return false;
             },
             .for_stmt => |f| {
-                if (nodeMayWriteThroughParam(f.start, name)) return true;
+                if (nodeMayWriteThroughParam(f.start, name, ctx)) return true;
                 if (f.end) |e| {
-                    if (nodeMayWriteThroughParam(e, name)) return true;
+                    if (nodeMayWriteThroughParam(e, name, ctx)) return true;
                 }
                 for (f.body) |s| {
-                    if (nodeMayWriteThroughParam(s, name)) return true;
+                    if (nodeMayWriteThroughParam(s, name, ctx)) return true;
                 }
                 return false;
             },
-            .binary_expr => |b| return nodeMayWriteThroughParam(b.left, name) or nodeMayWriteThroughParam(b.right, name),
-            .field_expr => |f| return nodeMayWriteThroughParam(f.expr, name),
-            .index_expr => |ix| return nodeMayWriteThroughParam(ix.target, name) or nodeMayWriteThroughParam(ix.index, name),
-            .deref_expr => |d| return nodeMayWriteThroughParam(d.expr, name),
-            .cast_expr => |c| return nodeMayWriteThroughParam(c.expr, name),
-            .try_expr => |t| return nodeMayWriteThroughParam(t.expr, name),
+            .binary_expr => |b| return nodeMayWriteThroughParam(b.left, name, ctx) or nodeMayWriteThroughParam(b.right, name, ctx),
+            .field_expr => |f| return nodeMayWriteThroughParam(f.expr, name, ctx),
+            .index_expr => |ix| return nodeMayWriteThroughParam(ix.target, name, ctx) or nodeMayWriteThroughParam(ix.index, name, ctx),
+            .deref_expr => |d| return nodeMayWriteThroughParam(d.expr, name, ctx),
+            .cast_expr => |c| return nodeMayWriteThroughParam(c.expr, name, ctx),
+            .try_expr => |t| return nodeMayWriteThroughParam(t.expr, name, ctx),
             .struct_literal => |lit| {
                 if (lit.update_expr) |u| {
-                    if (nodeMayWriteThroughParam(u, name)) return true;
+                    if (nodeMayWriteThroughParam(u, name, ctx)) return true;
                 }
                 for (lit.fields) |fld| {
-                    if (nodeMayWriteThroughParam(fld.value, name)) return true;
+                    if (nodeMayWriteThroughParam(fld.value, name, ctx)) return true;
                 }
                 return false;
             },
             .tuple_literal => |t| {
                 for (t.elements) |e| {
-                    if (nodeMayWriteThroughParam(e, name)) return true;
+                    if (nodeMayWriteThroughParam(e, name, ctx)) return true;
                 }
                 return false;
             },
             .array_literal => |a| {
                 for (a.elements) |e| {
-                    if (nodeMayWriteThroughParam(e, name)) return true;
+                    if (nodeMayWriteThroughParam(e, name, ctx)) return true;
                 }
                 return false;
             },
-            .closure_literal => |c| return nodeMayWriteThroughParam(c.body, name),
-            .defer_stmt => |d| return nodeMayWriteThroughParam(d.call, name),
+            .closure_literal => |c| return nodeMayWriteThroughParam(c.body, name, ctx),
+            .defer_stmt => |d| return nodeMayWriteThroughParam(d.call, name, ctx),
             else => return true,
         }
     }
 
-    fn paramMayBeWritten(func: *const ast.FuncDecl, param_name: []const u8) bool {
+    fn paramMayBeWrittenDirect(func: *const ast.FuncDecl, param_name: []const u8) bool {
         if (func.is_decl_only) return true;
         for (func.body) |stmt| {
-            if (nodeMayWriteThroughParam(stmt, param_name)) return true;
+            if (nodeMayWriteThroughParam(stmt, param_name, null)) return true;
         }
         return false;
+    }
+
+    /// D8 (muse 37928): cached summary lookup for one parameter.
+    /// Falls back to the direct scan when the callee has no cached
+    /// summary (not in `funcs`, or the cache could not be computed).
+    fn paramMayBeWritten(self: *TypeChecker, func: *const ast.FuncDecl, param_name: []const u8) bool {
+        self.ensureFuncSummaries() catch return paramMayBeWrittenDirect(func, param_name);
+        const summary = self.func_summaries.get(func) orelse return paramMayBeWrittenDirect(func, param_name);
+        for (func.params, 0..) |param, i| {
+            if (std.mem.eql(u8, param.name, param_name)) return summary.writes_through[i];
+        }
+        return paramMayBeWrittenDirect(func, param_name);
     }
 
     /// Pure (side-effect-free) type of a place expression, resolved
@@ -2857,7 +3445,7 @@ pub const TypeChecker = struct {
                     if (fieldPlacesIdentical(ab, bb)) {
                         var read_only = false;
                         if (callee != null and params != null and i < params.?.len and j < params.?.len) {
-                            read_only = !paramMayBeWritten(callee.?, params.?[i].name) and !paramMayBeWritten(callee.?, params.?[j].name);
+                            read_only = !self.paramMayBeWritten(callee.?, params.?[i].name) and !self.paramMayBeWritten(callee.?, params.?[j].name);
                         }
                         if (read_only) continue;
                     }
@@ -3564,6 +4152,7 @@ pub const TypeChecker = struct {
         while (eos_it.next()) |list| list.deinit();
         self.extern_overload_sets.deinit();
         self.funcs.deinit();
+        self.func_summaries.deinit();
         self.macros.deinit();
         self.imported_macros.deinit();
         var overload_it = self.overloads.valueIterator();
@@ -4155,6 +4744,31 @@ pub const TypeChecker = struct {
             if (sig.ret_borrow_origin) |origin_name| {
                 for (sig.params, 0..) |param, i| {
                     if (std.mem.eql(u8, param.name, origin_name)) origin_param_index = i;
+                }
+            }
+        }
+        // D8 (muse 37928): no annotation: fall back to the computed
+        // summary. Exempt the origin argument only when the callee
+        // returns a borrow of exactly one parameter and that parameter
+        // is read-only (the read-only gate is deliberate: a parameter
+        // that is both returned and written through must not be
+        // mistaken for a pure borrow origin).
+        if (origin_param_index == null) {
+            if (self.funcs.get(call.func_name)) |func| {
+                self.ensureFuncSummaries() catch {};
+                if (self.func_summaries.get(func)) |summary| {
+                    var found: ?usize = null;
+                    var count: usize = 0;
+                    for (func.params, 0..) |_, i| {
+                        if (summary.return_origin[i]) {
+                            count += 1;
+                            found = i;
+                        }
+                    }
+                    if (count == 1) {
+                        const idx = found.?;
+                        if (!summary.writes_through[idx]) origin_param_index = idx;
+                    }
                 }
             }
         }
@@ -13078,4 +13692,172 @@ test "type checker rejects scalar btreemap keys" {
     var ok_tc = TypeChecker.init(arena.allocator());
     defer ok_tc.deinit();
     try ok_tc.checkProgram(ok_program);
+}
+
+test "d8 summary: transitive read-only forwarding is read-only" {
+    const parser_mod = @import("parser.zig");
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    const source =
+        \\fn read_it(x: &i32) -> i32 {
+        \\    return *x;
+        \\}
+        \\
+        \\fn fwd(a: &i32, b: &i32) -> i32 {
+        \\    let u = read_it(a);
+        \\    let v = read_it(b);
+        \\    return u + v;
+        \\}
+        \\
+        \\fn main() -> i32 {
+        \\    let x = 5;
+        \\    let y = fwd(&x, &x);
+        \\    return y;
+        \\}
+    ;
+    var parser = parser_mod.Parser.init(arena.allocator(), source);
+    const program = try parser.parseProgram();
+    var tc = TypeChecker.init(arena.allocator());
+    defer tc.deinit();
+    // D8 (muse 37928): fwd only forwards a/b to the read-only read_it,
+    // so fwd(&x, &x) must be accepted. Before D8 the forwarding counted
+    // as a write and the identical-place rule rejected the call.
+    try tc.checkProgram(program);
+}
+
+test "d8 summary: transitive write through a call stays a write" {
+    const parser_mod = @import("parser.zig");
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    const source =
+        \\fn mid(m: &i32) -> i32 {
+        \\    *m = 1;
+        \\    return 0;
+        \\}
+        \\
+        \\fn fwd(a: &i32, b: &i32) -> i32 {
+        \\    let u = mid(a);
+        \\    let v = mid(b);
+        \\    return u + v;
+        \\}
+        \\
+        \\fn main() -> i32 {
+        \\    let x = 5;
+        \\    let y = fwd(&x, &x);
+        \\    return y;
+        \\}
+    ;
+    var parser = parser_mod.Parser.init(arena.allocator(), source);
+    const program = try parser.parseProgram();
+    var tc = TypeChecker.init(arena.allocator());
+    defer tc.deinit();
+    // D8 control: mid writes through its param (*m = 1 is legal SLA),
+    // so fwd forwarding to mid stays may-write and fwd(&x, &x) must
+    // still be rejected with BorrowConflict after D8.
+    try std.testing.expectError(error.InvalidBorrow, tc.checkProgram(program));
+}
+
+test "d8 summary: forwarding to an unknown callee stays a write" {
+    const parser_mod = @import("parser.zig");
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    const source =
+        \\fn fwd(a: &i32, b: &i32) -> i32 {
+        \\    let u = ext_read(a);
+        \\    let v = ext_read(b);
+        \\    return u + v;
+        \\}
+        \\
+        \\fn main() -> i32 {
+        \\    let x = 5;
+        \\    let y = fwd(&x, &x);
+        \\    return y;
+        \\}
+    ;
+    var parser = parser_mod.Parser.init(arena.allocator(), source);
+    const program = try parser.parseProgram();
+    var tc = TypeChecker.init(arena.allocator());
+    defer tc.deinit();
+    // D8 control: ext_read is an extern (no body, no summary), so the
+    // forward counts as a write (unknown -> reject) and fwd(&x, &x)
+    // must still be rejected with BorrowConflict after D8.
+    try tc.loadContracts(
+        \\@extern ext_read(x: &i32) -> i32
+    , "");
+    try std.testing.expectError(error.InvalidBorrow, tc.checkProgram(program));
+}
+
+test "d8 summary: borrow origin through a call" {
+    const parser_mod = @import("parser.zig");
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    const source =
+        \\fn read_it(x: &i32) -> i32 {
+        \\    return *x;
+        \\}
+        \\
+        \\fn get(m: &i32) -> &i32 {
+        \\    return m;
+        \\}
+        \\
+        \\fn via(m: &i32) -> &i32 {
+        \\    return get(m);
+        \\}
+        \\
+        \\fn writer(m: &i32) -> &i32 {
+        \\    *m = 1;
+        \\    return m;
+        \\}
+        \\
+        \\fn main() -> i32 {
+        \\    let x = 5;
+        \\    let a = get(&x);
+        \\    let b = via(&x);
+        \\    let c = writer(&x);
+        \\    return *a + *b + *c;
+        \\}
+    ;
+    var parser = parser_mod.Parser.init(arena.allocator(), source);
+    const program = try parser.parseProgram();
+    var tc = TypeChecker.init(arena.allocator());
+    defer tc.deinit();
+    try tc.checkProgram(program);
+    // D8 (muse 37928): inspect the computed summaries directly.
+    try tc.ensureFuncSummaries();
+    const get_decl = tc.funcs.get("get") orelse return error.TestUnexpectedResult;
+    const via_decl = tc.funcs.get("via") orelse return error.TestUnexpectedResult;
+    const writer_decl = tc.funcs.get("writer") orelse return error.TestUnexpectedResult;
+    const read_it_decl = tc.funcs.get("read_it") orelse return error.TestUnexpectedResult;
+    const get_sum = tc.func_summaries.get(get_decl) orelse return error.TestUnexpectedResult;
+    const via_sum = tc.func_summaries.get(via_decl) orelse return error.TestUnexpectedResult;
+    const writer_sum = tc.func_summaries.get(writer_decl) orelse return error.TestUnexpectedResult;
+    const read_it_sum = tc.func_summaries.get(read_it_decl) orelse return error.TestUnexpectedResult;
+    // get returns its parameter directly: origin, read-only, escapes.
+    try std.testing.expect(get_sum.return_origin[0]);
+    try std.testing.expect(!get_sum.writes_through[0]);
+    try std.testing.expect(get_sum.escapes[0]);
+    try std.testing.expect(get_sum.no_spawn_capture[0]);
+    // via returns get(m): the origin propagates through the call.
+    try std.testing.expect(via_sum.return_origin[0]);
+    try std.testing.expect(!via_sum.writes_through[0]);
+    try std.testing.expect(via_sum.escapes[0]);
+    // writer returns its parameter but also writes through it: origin
+    // is set, and the read-only gate in noteCallInvalidation must not
+    // treat it as a pure borrow origin.
+    try std.testing.expect(writer_sum.return_origin[0]);
+    try std.testing.expect(writer_sum.writes_through[0]);
+    try std.testing.expect(writer_sum.escapes[0]);
+    // read_it returns i32: no origin, no write, no escape.
+    try std.testing.expect(!read_it_sum.return_origin[0]);
+    try std.testing.expect(!read_it_sum.writes_through[0]);
+    try std.testing.expect(!read_it_sum.escapes[0]);
+    try std.testing.expect(read_it_sum.no_spawn_capture[0]);
 }

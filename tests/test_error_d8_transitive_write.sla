@@ -1,0 +1,20 @@
+// expect: BorrowConflict
+// D8 control (muse 37928): mid writes through its param (*m = 1 is legal
+// SLA), so fwd forwarding to mid stays may-write and fwd(&x, &x) must
+// still be rejected with BorrowConflict.
+fn mid(m: &i32) -> i32 {
+    *m = 1;
+    return 0;
+}
+
+fn fwd(a: &i32, b: &i32) -> i32 {
+    let u = mid(a);
+    let v = mid(b);
+    return u + v;
+}
+
+fn main() -> i32 {
+    let x = 5;
+    let y = fwd(&x, &x);
+    return y;
+}

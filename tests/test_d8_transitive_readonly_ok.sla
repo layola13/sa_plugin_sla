@@ -1,0 +1,17 @@
+// D8 (muse 37928): fwd only forwards its borrow params to the
+// read-only read_it, so fwd(&x, &x) must be accepted.
+fn read_it(x: &i32) -> i32 {
+    return *x;
+}
+
+fn fwd(a: &i32, b: &i32) -> i32 {
+    let u = read_it(a);
+    let v = read_it(b);
+    return u + v;
+}
+
+fn main() -> i32 {
+    let x = 5;
+    let y = fwd(&x, &x);
+    return y;
+}

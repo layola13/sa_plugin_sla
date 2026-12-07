@@ -1,0 +1,68 @@
+// DEF-SLA-LOOP-CALLSITE-SHALLOW-CLONE (cxxxviii) regression.
+//
+// A whole binding passed by value to a consuming (^) parameter inside a
+// loop body, a branch body, or a macro-expanded call site must keep the
+// original binding alive across the join. Codegen inserts a clone for
+// this; before the fix the clone was a bare VEC_CLONE (header + element
+// buffer array only), so sink's deep free released the String elements
+// still owned by the caller and the read after the join was a UAF
+// (segfault, or NUL bytes). The clone now goes through the shared
+// recursive deep-clone dispatcher, so the two Vec<String> values own
+// separate element buffers and the read after the join is "seed".
+
+@import "sa_std/vec.sa"
+@import "sa_std/string.sa"
+
+fn cxxxviii_sink(v: Vec<String>) -> i32 {
+    if len(v) != 2 { panic(1); };
+    return 0;
+}
+
+macro cxxxviii_call_sink(x) {
+    let rc = cxxxviii_sink(x);
+    if rc != 0 { panic(2); };
+}
+
+@test "cxxxviii loop-body whole-binding call site deep-clones"() {
+    let v = vec(format("seed"));
+    v.push(format("AAAA"));
+    let i: i64 = 0;
+    while i < 1 {
+        let rc = cxxxviii_sink(v);
+        if rc != 0 { panic(3); };
+        i = i + 1;
+    }
+    if !str_eq(format("{}", v[0]), "seed") { panic(4); };
+}
+
+@test "cxxxviii branch-body whole-binding call site deep-clones"() {
+    let v = vec(format("seed"));
+    v.push(format("AAAA"));
+    let flag = true;
+    if flag {
+        let rc = cxxxviii_sink(v);
+        if rc != 0 { panic(5); };
+    };
+    if !str_eq(format("{}", v[0]), "seed") { panic(6); };
+}
+
+@test "cxxxviii macro-expanded loop call site deep-clones"() {
+    let v = vec(format("seed"));
+    v.push(format("AAAA"));
+    let i: i64 = 0;
+    while i < 1 {
+        cxxxviii_call_sink(v);
+        i = i + 1;
+    }
+    if !str_eq(format("{}", v[0]), "seed") { panic(7); };
+}
+
+@test "cxxxviii literal-true branch call site deep-clones"() {
+    let v = vec(format("seed"));
+    v.push(format("AAAA"));
+    if true {
+        let rc = cxxxviii_sink(v);
+        if rc != 0 { panic(8); };
+    };
+    if !str_eq(format("{}", v[0]), "seed") { panic(9); };
+}

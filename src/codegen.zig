@@ -15376,19 +15376,20 @@ pub const Codegen = struct {
                     // call (typechecker does not consume it). The SA ABI still uses
                     // ^ and the callee frees, so keep the source live by cloning
                     // when the binding is still needed after this call.
+                    // DEF-SLA-LOOP-CALLSITE-SHALLOW-CLONE (cxxxviii): this is the
+                    // join-preservation clone inserted for whole-binding args in
+                    // loop bodies, branch bodies and macro-expanded call sites.
+                    // It must hand the callee an independently owned value: the old
+                    // Vec/GrowVec path emitted a bare VEC_CLONE (header + element
+                    // buffer only), so a callee that deep-frees its parameter also
+                    // freed the elements still owned by the original binding and
+                    // the read after the join used freed memory. Route the copy
+                    // through the shared recursive deep-clone dispatcher used by
+                    // the struct-parameter clone path. Types with no clone path
+                    // still fall through to the historical move-out below.
                     if (!move_out and arg.* == .identifier and self.identifierMustStayLiveForLaterUse(arg.identifier)) {
                         if (self.resolvedTypeForExpr(arg) orelse self.tc.expr_types.get(arg)) |ty| {
-                            if (lowering_rules.growVecElementType(ty)) |elem_ty| {
-                                const cloned = try self.genGrowVecCloneValue(arg_reg, elem_ty);
-                                const move_arg = std.fmt.allocPrint(self.allocator, "^{s}", .{cloned}) catch return CodegenError.OutOfMemory;
-                                break :blk .{
-                                    .reg = move_arg,
-                                    .release_after_call = false,
-                                    .consume_reg = move_arg,
-                                };
-                            }
-                            if (vecElementType(ty)) |elem_ty| {
-                                const cloned = try self.genVecCloneValue(arg_reg, elem_ty);
+                            if (try self.genDeepCloneValue(arg_reg, ty)) |cloned| {
                                 const move_arg = std.fmt.allocPrint(self.allocator, "^{s}", .{cloned}) catch return CodegenError.OutOfMemory;
                                 break :blk .{
                                     .reg = move_arg,

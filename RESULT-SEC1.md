@@ -101,6 +101,22 @@ Base snapshot for A/B: `/media/vdb/sec1-work/base-tree` via `git archive
 ea98b334 | tar -x`. Runner scripts and full logs live in
 `/media/vdb/sec1-work/`.
 
+Exact A/B invocation lines used for the three verification batches:
+
+```
+bash /media/vdb/sec1-work/run_minims.sh base /media/vdb/sec1-work/home-base /media/vdb/sec1-work/plhome-base
+bash /media/vdb/sec1-work/run_minims.sh fixed /media/vdb/sec1-work/home-fixed /media/vdb/sec1-work/plhome-fixed
+
+bash /media/vdb/sec1-work/run_diag.sh base /media/vdb/sec1-work/base-tree /media/vdb/sec1-work/plhome-base
+bash /media/vdb/sec1-work/run_diag.sh fixed /media/vdb/cb-sec1-work/sa_plugin_sla /media/vdb/sec1-work/plhome-fixed
+
+bash /media/vdb/sec1-work/run_corpus.sh base /media/vdb/sec1-work/base-tree
+bash /media/vdb/sec1-work/run_corpus.sh fixed /media/vdb/cb-sec1-work/sa_plugin_sla
+
+bash /media/vdb/sec1-work/build_install_fixed.sh
+bash /media/vdb/sec1-work/final_rebuild_verify.sh
+```
+
 Installed `.so` change (final rebuild/reinstall, log
 `/media/vdb/sec1-work/logs/final-rebuild.txt`):
 

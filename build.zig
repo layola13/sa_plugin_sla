@@ -1,4 +1,5 @@
 const std = @import("std");
+const sa_std_digest = @import("build/sa_std_digest.zig");
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
@@ -36,6 +37,14 @@ pub fn build(b: *std.Build) void {
     sci_build_options.addOption([]const u8, "sa_std_archive_name", sa_std_archive_rel);
     sci_build_options.addOption([]const u8, "sa_std_archive_path", pathFromRoot(b, sa_std_archive_path));
     sci_build_options.addOption([]const u8, "version", "dev");
+    // SEG-100 (cxxiii): sci's pkg/resolver.zig requires these two options
+    // (SEG-89). Precompute them from the same sa_std tree sci is built
+    // against, mirroring sci/build/steps_options.zig:113-116, so the
+    // resolver's fingerprint check can reuse the embedded digest.
+    const std_digest = sa_std_digest.compute(b.allocator, b.graph.io, b.pathJoin(&.{ repo_root, "sa_std" })) catch
+        @panic("SEG-100: cannot precompute sa_std tree digest for plugin build");
+    sci_build_options.addOption([]const u8, "sa_std_tree_digest", std_digest.tree_digest_hex);
+    sci_build_options.addOption([]const u8, "sa_std_tree_fingerprint", std_digest.fingerprint_hex);
     const sla_build_options = b.addOptions();
     sla_build_options.addOption([]const u8, "sa_std_dir", sa_std_dir);
     sla_build_options.addOption([]const u8, "version", sla_version);

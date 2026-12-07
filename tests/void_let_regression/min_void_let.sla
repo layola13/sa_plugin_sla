@@ -1,0 +1,8 @@
+fn do_nothing() {
+}
+
+fn main() -> i32 {
+    let _x = do_nothing();
+    println("minimal ok");
+    return 0;
+}

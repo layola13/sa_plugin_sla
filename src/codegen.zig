@@ -296,6 +296,10 @@ pub const Codegen = struct {
     clone_helper_keys: std.array_list.Managed([]const u8),
     thread_capture_regs: std.StringHashMap([]const u8),
     inline_thread_handles: std.StringHashMap(void),
+    /// SEG-100 (xcix)(A): let bindings of a void-returning call own no
+    /// register (the call is emitted bare), so their scope-exit drop
+    /// must be skipped exactly like an iterator-chain alias.
+    void_call_bindings: std.StringHashMap(void),
     consumed_bindings: std.StringHashMap(void),
     /// SCATTER-3 (7b): bindings whose consumption was a store-move of the
     /// value into a memory cell (markMovedExprBinding). The SA verifier's
@@ -460,6 +464,7 @@ pub const Codegen = struct {
             .clone_helper_keys = std.array_list.Managed([]const u8).init(allocator),
             .thread_capture_regs = std.StringHashMap([]const u8).init(allocator),
             .inline_thread_handles = std.StringHashMap(void).init(allocator),
+            .void_call_bindings = std.StringHashMap(void).init(allocator),
             .consumed_bindings = std.StringHashMap(void).init(allocator),
             .store_moved_bindings = std.StringHashMap(void).init(allocator),
             .load_class_bindings = std.StringHashMap(void).init(allocator),
@@ -558,6 +563,7 @@ pub const Codegen = struct {
         self.clone_helper_done.deinit();
         self.thread_capture_regs.deinit();
         self.inline_thread_handles.deinit();
+        self.void_call_bindings.deinit();
         self.consumed_bindings.deinit();
         self.store_moved_bindings.deinit();
         self.load_class_bindings.deinit();
@@ -1357,6 +1363,9 @@ pub const Codegen = struct {
 
     fn emitRelease(self: *Codegen, name: []const u8) CodegenError!void {
         const resolved_name = self.resolveBindingName(name);
+        // SEG-100 (xcix)(A): a let-bound void call has no register to
+        // retire, whichever cleanup path reaches it.
+        if (self.void_call_bindings.contains(name) or self.void_call_bindings.contains(resolved_name)) return;
         if (lowering_rules.isInternalSymbol(resolved_name)) return;
         try self.flushMutexGuardsForReceiver(resolved_name);
         // SCATTER-3 (7b): a real release settles the register, so the
@@ -2417,6 +2426,9 @@ pub const Codegen = struct {
         // `!name` for a register that was never declared (trap 1007).
         // Skip it -- the underlying Vec is released by its own cleanup.
         if (self.iter_chain_bindings.contains(name)) return;
+        // SEG-100 (xcix)(A): a let-bound void call materializes no
+        // register, so its scope-exit `!name` must not be emitted.
+        if (self.void_call_bindings.contains(name)) return;
         const resolved_name = self.resolveBindingName(name);
         try self.emitRelease(resolved_name);
     }
@@ -17490,6 +17502,12 @@ pub const Codegen = struct {
                 if (lowering_rules.isDiscardName(let.name)) {
                     const discard_reg = try self.genExpr(let.value, hoisted_allocs);
                     if (self.async_pending_return_emitted) return;
+                    // SEG-100 (xcix)(A): a discarded void call emits no
+                    // register, so there is nothing to release.
+                    if (let.value.* == .call_expr and isVoidType(let_ty)) {
+                        try self.emitStmtExitCleanups(stmt);
+                        return;
+                    }
                     // Match type-checker discard moves: `let _ = owner` must
                     // consume by-value non-Copy identifiers so if-branch merges
                     // do not leave Active vs Consumed PhiStateConflict.
@@ -17797,6 +17815,15 @@ pub const Codegen = struct {
                 } else {
                     const raw_val_reg = try self.genExpr(let.value, hoisted_allocs);
                     if (self.async_pending_return_emitted) return;
+                    // SEG-100 (xcix)(A): genExpr emits a void call bare and
+                    // returns the void sentinel. There is no value to copy
+                    // into the binding and no tmp to retire; record the
+                    // binding as register-less so the scope-exit drop is
+                    // skipped too (same discipline as an iterator alias).
+                    if (let.value.* == .call_expr and isVoidType(let_ty)) {
+                        self.void_call_bindings.put(let.name, {}) catch return CodegenError.OutOfMemory;
+                        return;
+                    }
                     // DEF-5 clone_on_extract: bind a deep clone when the
                     // value is a handle field read through a borrow/deref.
                     var val_reg = (try self.cloneBorrowedHandleFieldValue(let.value, raw_val_reg)) orelse raw_val_reg;
@@ -25819,17 +25846,34 @@ pub const Codegen = struct {
                         arg_regs.append(lowered_arg.reg) catch return CodegenError.OutOfMemory;
                         try self.appendLoweredCallArgCleanups(&arg_release_regs, &arg_consume_regs, lowered_arg);
                     }
-                    const reg = try self.newTmp();
+                    // SEG-100 (xcix)(A): a void-returning call has no value
+                    // to bind. Emit it exactly like a bare call statement
+                    // (no tmp, no `dst = call`) and return the established
+                    // void sentinel so a let binding will not copy or drop
+                    // a register that was never declared.
+                    const expr_ret_ty = self.tc.expr_types.get(expr);
+                    const returns_void = if (expr_ret_ty) |ty|
+                        isVoidType(ty)
+                    else if (maybe_func) |func|
+                        !func.is_async and isVoidType(func.ret_ty)
+                    else
+                        false;
+                    const reg = if (returns_void) "return_ty_sentinel" else try self.newTmp();
                     const lowered_call = try self.loweredFuncSymbol(call.func_name);
                     defer self.allocator.free(lowered_call);
-                    self.outPrint("    {s} = call @{s}(", .{ reg, lowered_call }) catch return CodegenError.CodegenError;
+                    if (returns_void) {
+                        self.outPrint("    call @{s}(", .{lowered_call}) catch return CodegenError.CodegenError;
+                    } else {
+                        self.outPrint("    {s} = call @{s}(", .{ reg, lowered_call }) catch return CodegenError.CodegenError;
+                    }
                     for (arg_regs.items, 0..) |ar, i| {
                         if (i > 0) self.outPrint(", ", .{}) catch return CodegenError.CodegenError;
                         self.outPrint("{s}", .{ar}) catch return CodegenError.CodegenError;
                     }
                     self.outPrint(")\n", .{}) catch return CodegenError.CodegenError;
                     try self.emitLoweredCallArgCleanups(arg_release_regs.items, arg_consume_regs.items);
-                    if (maybe_func) |func| {
+                    if (!returns_void) {
+                      if (maybe_func) |func| {
                         if (lowering_rules.planAsyncJoin2AwaitContinuation(func) != null) {
                             try self.future_state_vtables.put(reg, try self.asyncJoin2AwaitVTableName(call.func_name));
                             try self.recordFutureReadiness(reg, .unknown);
@@ -25849,6 +25893,7 @@ pub const Codegen = struct {
                             try self.future_state_vtables.put(reg, try self.asyncSingleAwaitVTableName(call.func_name));
                             try self.recordFutureReadiness(reg, .unknown);
                         }
+                      }
                     }
                     return reg;
                 }

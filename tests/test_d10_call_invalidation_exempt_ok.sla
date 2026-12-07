@@ -1,0 +1,24 @@
+// D10 Step 1c (Q4, D8-L14(a)): the §2.5 noteCallInvalidation fallback
+// exempts the origin argument of an unannotated borrow-returning call
+// whose single origin parameter is read-only, so a view of the owner
+// survives the call and `view.len()` still checks.
+@import "sa_std/fs.sai"
+
+struct FsReadBuffer {
+    raw: u64,
+}
+
+fn sla_fs_read_buffer_data(buffer: &FsReadBuffer) -> &[u8][buffer] {
+    return __slice_view(sa_fs_read_buffer_data(buffer.raw), sa_fs_read_buffer_len(buffer.raw));
+}
+
+fn get(m: &FsReadBuffer) -> &FsReadBuffer {
+    return m;
+}
+
+fn ok() -> u64 {
+    let owner = FsReadBuffer { raw: 7 };
+    let view = sla_fs_read_buffer_data(&owner);
+    let g = get(&owner);
+    return view.len();
+}

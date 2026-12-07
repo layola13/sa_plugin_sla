@@ -2606,6 +2606,16 @@ pub const TypeChecker = struct {
     const SummaryCtx = struct {
         checker: *const TypeChecker,
         summaries: *const std.AutoHashMap(*const ast.FuncDecl, FuncSummary),
+        /// D10 Step 1b: the flow-insensitive alias table for the
+        /// writes scan (let/const binding name -> param index,
+        /// null = ambiguous). Null = the pre-D10 direct scan: bare
+        /// name comparison only. The table lives in the caller's
+        /// computeFuncSummaryInto frame.
+        aliases: ?*const std.StringHashMap(?usize) = null,
+        /// D10 Step 1b: the function's parameters, for resolving a
+        /// table index back to the name nodeMayWriteThroughParam
+        /// compares. Only consulted when aliases is set.
+        params: []const ast.Param = &.{},
     };
 
     /// D8: compute (or refresh) the per-function summary cache to a
@@ -2682,13 +2692,321 @@ pub const TypeChecker = struct {
         self.func_summaries_func_count = self.funcs.count();
     }
 
+    /// D10 Step 1b: what a value expression may derive from, for the
+    /// flow-insensitive writes alias table. `.param(i)` = one
+    /// parameter, `.ambiguous` = the value may alias any parameter,
+    /// `.none` = not a borrow of a parameter.
+    const SummaryAliasSrc = union(enum) {
+        none,
+        ambiguous,
+        param: usize,
+    };
+
+    /// D10 Step 1b: resolve a root name through the alias table
+    /// (aliases first — a let binding shadows a parameter of the
+    /// same name — then the parameter list), like rsa
+    /// d8_resolve_name.
+    fn summaryResolveAliasName(
+        name: []const u8,
+        aliases: *const std.StringHashMap(?usize),
+        param_index: *const std.StringHashMap(usize),
+    ) SummaryAliasSrc {
+        if (aliases.get(name)) |aliased| {
+            if (aliased) |idx| return .{ .param = idx };
+            return .ambiguous;
+        }
+        if (param_index.get(name)) |i| return .{ .param = i };
+        return .none;
+    }
+
+    /// D10 Step 1b: merge a newly observed source for a name into the
+    /// alias table (rsa alias_merge同形). The table is flow-insensitive
+    /// (whole body): the same name bound from two different sources is
+    /// ambiguous. A binding that shadows a parameter name is ambiguous
+    /// too, unless it re-derives from that same parameter. A
+    /// definitely-not-a-borrow source leaves an absent name absent
+    /// (absent == not a borrow), but conflicts with any earlier borrow
+    /// source, which is also ambiguous.
+    fn summaryAliasMerge(
+        aliases: *std.StringHashMap(?usize),
+        param_index: *const std.StringHashMap(usize),
+        name: []const u8,
+        src: SummaryAliasSrc,
+    ) TypeError!void {
+        var candidate: ?usize = null;
+        var is_none = false;
+        switch (src) {
+            .param => |i| candidate = i,
+            .ambiguous => candidate = null,
+            .none => is_none = true,
+        }
+        if (param_index.get(name)) |i| {
+            // Shadowing a parameter name: only a re-derivation from
+            // that same parameter keeps the index.
+            switch (src) {
+                .param => |p| {
+                    if (p == i) {
+                        candidate = i;
+                        is_none = false;
+                    } else {
+                        candidate = null;
+                        is_none = false;
+                    }
+                },
+                .ambiguous, .none => {
+                    candidate = null;
+                    is_none = false;
+                },
+            }
+        }
+        if (aliases.get(name)) |old| {
+            if (is_none) {
+                // A later non-borrow binding conflicts with the
+                // earlier borrow source.
+                try aliases.put(name, null);
+            } else if (old != candidate) {
+                try aliases.put(name, null);
+            }
+        } else if (!is_none) {
+            try aliases.put(name, candidate);
+        }
+    }
+
+    /// D10 Step 1b: the parameter a value expression may derive from,
+    /// for the flow-insensitive writes alias table (see
+    /// SummaryAliasSrc). Mirrors rsa alias_source: borrow / move /
+    /// field / index / deref chains peel to the root name, and a call
+    /// contributes its callee summary's single return origin, mapped
+    /// back through the argument at that index. A borrow-returning
+    /// callee with no single origin, an unresolvable callee (method /
+    /// import / macro / extern), or origin arguments that disagree is
+    /// Ambiguous — the conservative direction for the writes scan. A
+    /// callee known not to return a borrow contributes nothing. Note
+    /// the deliberate divergence from summaryPlaceRoot (which does NOT
+    /// walk deref): a value origin is about what the value IS, so
+    /// `&*r` is a reborrow of r, while a place root is about the
+    /// stored value.
+    fn summaryAliasValueOrigin(
+        self: *TypeChecker,
+        expr: *const ast.Node,
+        aliases: *const std.StringHashMap(?usize),
+        param_index: *const std.StringHashMap(usize),
+    ) SummaryAliasSrc {
+        switch (expr.*) {
+            .identifier => |n| return summaryResolveAliasName(n, aliases, param_index),
+            .field_expr => |f| return self.summaryAliasValueOrigin(f.expr, aliases, param_index),
+            .index_expr => |ix| return self.summaryAliasValueOrigin(ix.target, aliases, param_index),
+            .deref_expr => |d| return self.summaryAliasValueOrigin(d.expr, aliases, param_index),
+            .borrow_expr => |b| return self.summaryAliasValueOrigin(b.expr, aliases, param_index),
+            .move_expr => |m| return self.summaryAliasValueOrigin(m.expr, aliases, param_index),
+            .call_expr => |c| {
+                if (c.callee != null) return .ambiguous;
+                const callee = self.funcs.get(c.func_name) orelse return .ambiguous;
+                const summary = self.func_summaries.get(callee) orelse return .ambiguous;
+                if (callee.ret_ty.* != .borrow) return .none;
+                var found: ?usize = null;
+                var any_origin = false;
+                for (summary.return_origin, 0..) |is_origin, j| {
+                    if (!is_origin) continue;
+                    any_origin = true;
+                    if (j >= c.args.len) return .ambiguous;
+                    switch (self.summaryAliasValueOrigin(c.args[j], aliases, param_index)) {
+                        .param => |idx| {
+                            if (found) |prev| {
+                                if (prev != idx) return .ambiguous;
+                            } else {
+                                found = idx;
+                            }
+                        },
+                        else => return .ambiguous,
+                    }
+                }
+                if (!any_origin) return .ambiguous;
+                return .{ .param = found.? };
+            },
+            else => return .none,
+        }
+    }
+
+    /// D10 Step 1b: build the flow-insensitive alias table for one
+    /// function body (rsa build_alias_table同形): every let/const
+    /// binding and every plain-identifier rebinding, mapped to the
+    /// parameter its value may derive from. Bindings inside nested
+    /// blocks count too (the table is whole-body). Bindings inside
+    /// closure / go bodies are NOT recorded (separate scopes, like
+    /// summaryRecordBinding's in_closure/in_spawn guard); match /
+    /// switch / destructure pattern bindings are NOT recorded either
+    /// (rsa hole (c), carried to D11 as D10-L*). The table is built in
+    /// a single source-order pass: a binding whose value refers to a
+    /// name bound later in the body does not resolve (same limitation
+    /// as rsa).
+    fn buildSummaryAliasTable(
+        self: *TypeChecker,
+        stmts: []const *ast.Node,
+        aliases: *std.StringHashMap(?usize),
+        param_index: *const std.StringHashMap(usize),
+    ) TypeError!void {
+        for (stmts) |stmt| {
+            switch (stmt.*) {
+                .let_stmt => |l| {
+                    const src = self.summaryAliasValueOrigin(l.value, aliases, param_index);
+                    try summaryAliasMerge(aliases, param_index, l.name, src);
+                },
+                .const_stmt => |c| {
+                    const src = self.summaryAliasValueOrigin(c.value, aliases, param_index);
+                    try summaryAliasMerge(aliases, param_index, c.name, src);
+                },
+                .assign_stmt => |a| {
+                    if (a.target.* == .identifier) {
+                        const src = self.summaryAliasValueOrigin(a.value, aliases, param_index);
+                        try summaryAliasMerge(aliases, param_index, a.target.identifier, src);
+                    }
+                },
+                else => {},
+            }
+            try self.buildSummaryAliasTableNode(stmt, aliases, param_index);
+        }
+    }
+
+    /// D10 Step 1b: recurse into the statement lists / expressions
+    /// nested inside one statement, applying the alias-table build to
+    /// each (rsa build_alias_table_nested /
+    /// build_alias_table_expr同形).
+    fn buildSummaryAliasTableNode(
+        self: *TypeChecker,
+        node: *const ast.Node,
+        aliases: *std.StringHashMap(?usize),
+        param_index: *const std.StringHashMap(usize),
+    ) TypeError!void {
+        switch (node.*) {
+            .let_stmt => |l| try self.buildSummaryAliasTableNode(l.value, aliases, param_index),
+            .const_stmt => |c| try self.buildSummaryAliasTableNode(c.value, aliases, param_index),
+            .assign_stmt => |a| {
+                try self.buildSummaryAliasTableNode(a.target, aliases, param_index);
+                try self.buildSummaryAliasTableNode(a.value, aliases, param_index);
+            },
+            .return_stmt => |r| {
+                if (r.value) |v| try self.buildSummaryAliasTableNode(v, aliases, param_index);
+            },
+            .expr_stmt => |e| try self.buildSummaryAliasTableNode(e, aliases, param_index),
+            .block_stmt => |b| try self.buildSummaryAliasTable(b.body, aliases, param_index),
+            .arena_stmt => |a| try self.buildSummaryAliasTable(a.body, aliases, param_index),
+            .if_expr => |e| {
+                try self.buildSummaryAliasTableNode(e.cond, aliases, param_index);
+                if (e.let_chain) |chain| {
+                    for (chain) |cond| try self.buildSummaryAliasTableNode(cond.value, aliases, param_index);
+                }
+                try self.buildSummaryAliasTable(e.then_block, aliases, param_index);
+                if (e.else_block) |eb| try self.buildSummaryAliasTable(eb, aliases, param_index);
+            },
+            .while_stmt => |w| {
+                try self.buildSummaryAliasTableNode(w.cond, aliases, param_index);
+                try self.buildSummaryAliasTable(w.body, aliases, param_index);
+            },
+            .for_stmt => |f| {
+                try self.buildSummaryAliasTableNode(f.start, aliases, param_index);
+                if (f.end) |e| try self.buildSummaryAliasTableNode(e, aliases, param_index);
+                try self.buildSummaryAliasTable(f.body, aliases, param_index);
+            },
+            .let_else_stmt => |l| {
+                try self.buildSummaryAliasTableNode(l.value, aliases, param_index);
+                try self.buildSummaryAliasTable(l.else_block, aliases, param_index);
+            },
+            .let_destructure_stmt => |l| {
+                try self.buildSummaryAliasTableNode(l.value, aliases, param_index);
+            },
+            .switch_expr => |e| {
+                try self.buildSummaryAliasTableNode(e.val, aliases, param_index);
+                for (e.cases) |c| {
+                    try self.buildSummaryAliasTableNode(c.pattern, aliases, param_index);
+                    try self.buildSummaryAliasTable(c.body, aliases, param_index);
+                }
+            },
+            .match_expr => |e| {
+                try self.buildSummaryAliasTableNode(e.val, aliases, param_index);
+                for (e.cases) |c| {
+                    if (c.guard) |g| try self.buildSummaryAliasTableNode(g, aliases, param_index);
+                    try self.buildSummaryAliasTable(c.body, aliases, param_index);
+                }
+            },
+            .select_stmt => |s| {
+                for (s.cases) |c| {
+                    try self.buildSummaryAliasTableNode(c.call, aliases, param_index);
+                    try self.buildSummaryAliasTable(c.body, aliases, param_index);
+                }
+                if (s.default_body) |db| try self.buildSummaryAliasTable(db, aliases, param_index);
+                if (s.timeout_expr) |t| try self.buildSummaryAliasTableNode(t, aliases, param_index);
+                if (s.timeout_body) |tb| try self.buildSummaryAliasTable(tb, aliases, param_index);
+            },
+            .call_expr => |c| {
+                if (c.callee) |callee| try self.buildSummaryAliasTableNode(callee, aliases, param_index);
+                for (c.args) |arg| try self.buildSummaryAliasTableNode(arg, aliases, param_index);
+            },
+            .field_expr => |f| try self.buildSummaryAliasTableNode(f.expr, aliases, param_index),
+            .index_expr => |ix| {
+                try self.buildSummaryAliasTableNode(ix.target, aliases, param_index);
+                try self.buildSummaryAliasTableNode(ix.index, aliases, param_index);
+            },
+            .slice_expr => |sl| {
+                try self.buildSummaryAliasTableNode(sl.target, aliases, param_index);
+                try self.buildSummaryAliasTableNode(sl.start, aliases, param_index);
+                try self.buildSummaryAliasTableNode(sl.end, aliases, param_index);
+            },
+            .deref_expr => |d| try self.buildSummaryAliasTableNode(d.expr, aliases, param_index),
+            .borrow_expr => |b| try self.buildSummaryAliasTableNode(b.expr, aliases, param_index),
+            .move_expr => |m| try self.buildSummaryAliasTableNode(m.expr, aliases, param_index),
+            .cast_expr => |c| try self.buildSummaryAliasTableNode(c.expr, aliases, param_index),
+            .try_expr => |t| try self.buildSummaryAliasTableNode(t.expr, aliases, param_index),
+            .binary_expr => |b| {
+                try self.buildSummaryAliasTableNode(b.left, aliases, param_index);
+                try self.buildSummaryAliasTableNode(b.right, aliases, param_index);
+            },
+            .struct_literal => |lit| {
+                if (lit.update_expr) |u| try self.buildSummaryAliasTableNode(u, aliases, param_index);
+                for (lit.fields) |fld| try self.buildSummaryAliasTableNode(fld.value, aliases, param_index);
+            },
+            .enum_literal => |lit| {
+                for (lit.fields) |fld| try self.buildSummaryAliasTableNode(fld.value, aliases, param_index);
+            },
+            .tuple_literal => |t| {
+                for (t.elements) |e| try self.buildSummaryAliasTableNode(e, aliases, param_index);
+            },
+            .array_literal => |a| {
+                for (a.elements) |e| try self.buildSummaryAliasTableNode(e, aliases, param_index);
+            },
+            .repeat_array_literal => |a| try self.buildSummaryAliasTableNode(a.value, aliases, param_index),
+            .unsafe_expr => |e| try self.buildSummaryAliasTable(e.body, aliases, param_index),
+            .await_expr => |a| try self.buildSummaryAliasTableNode(a.expr, aliases, param_index),
+            .defer_stmt => |d| try self.buildSummaryAliasTableNode(d.call, aliases, param_index),
+            // Closure / go bodies are separate scopes: their bindings
+            // are not the enclosing function's bindings.
+            .closure_literal, .go_expr => {},
+            else => {},
+        }
+    }
+
     /// D8: one fixpoint step for a single function: recompute its summary
     /// from the current cache and merge the result into the cached record
     /// (monotone: bits only move toward the conservative top). Returns
     /// true when any bit moved; the caller repeats passes until stable.
     fn computeFuncSummaryInto(self: *TypeChecker, func: *const ast.FuncDecl, summary: *FuncSummary) TypeError!bool {
         var changed = false;
-        const ctx = SummaryCtx{ .checker = self, .summaries = &self.func_summaries };
+        // D10 Step 1b: flow-insensitive alias table for the writes
+        // scan (rsa build_alias_table同形), rebuilt fresh each
+        // fixpoint pass from the current-round callee summaries.
+        // The origin/escape walk below keeps its own source-order
+        // table: the two tables are deliberately separate — the walk
+        // drops an alias on assignment, which would lose writes that
+        // happen after the drop.
+        var param_index = std.StringHashMap(usize).init(self.allocator);
+        defer param_index.deinit();
+        var aliases = std.StringHashMap(?usize).init(self.allocator);
+        defer aliases.deinit();
+        for (func.params, 0..) |param, i| {
+            try param_index.put(param.name, i);
+        }
+        try self.buildSummaryAliasTable(func.body, &aliases, &param_index);
+        const ctx = SummaryCtx{ .checker = self, .summaries = &self.func_summaries, .aliases = &aliases, .params = func.params };
         // Writes: the summary-aware scan, per parameter.
         for (func.params, 0..) |param, i| {
             if (i >= summary.writes_through.len) break;
@@ -3143,6 +3461,24 @@ pub const TypeChecker = struct {
         }
     }
 
+    /// D10 Step 1b: does the root name `root` possibly denote the
+    /// parameter named `name`? With an alias table the table wins (a
+    /// let binding shadows a parameter of the same name); an ambiguous
+    /// entry may denote any parameter. Without a table (the direct
+    /// scan, ctx null) only the bare name compares.
+    fn summaryRootMayBeParam(ctx: ?SummaryCtx, root: []const u8, name: []const u8) bool {
+        const cx = ctx orelse return std.mem.eql(u8, root, name);
+        const aliases = cx.aliases orelse return std.mem.eql(u8, root, name);
+        if (aliases.get(root)) |aliased| {
+            if (aliased) |idx| {
+                if (idx < cx.params.len) return std.mem.eql(u8, cx.params[idx].name, name);
+                return false;
+            }
+            return true; // ambiguous alias: possibly any parameter
+        }
+        return std.mem.eql(u8, root, name);
+    }
+
     /// Conservative scan: true when a function body may write through
     /// the named parameter (direct assignment, borrow creation that can
     /// escape into another binding, or forwarding the parameter's place
@@ -3152,7 +3488,7 @@ pub const TypeChecker = struct {
             .identifier, .literal => return false,
             .assign_stmt => |a| {
                 if (placeRootName(a.target)) |r| {
-                    if (std.mem.eql(u8, r, name)) return true;
+                    if (summaryRootMayBeParam(ctx, r, name)) return true;
                 }
                 return nodeMayWriteThroughParam(a.target, name, ctx) or nodeMayWriteThroughParam(a.value, name, ctx);
             },
@@ -3162,7 +3498,7 @@ pub const TypeChecker = struct {
                 }
                 for (c.args, 0..) |arg, j| {
                     if (rootIdentifier(arg)) |r| {
-                        if (std.mem.eql(u8, r, name) and summaryForwardIsWrite(ctx, c, j)) return true;
+                        if (summaryRootMayBeParam(ctx, r, name) and summaryForwardIsWrite(ctx, c, j)) return true;
                     }
                     if (nodeMayWriteThroughParam(arg, name, ctx)) return true;
                 }
@@ -3170,13 +3506,13 @@ pub const TypeChecker = struct {
             },
             .borrow_expr => |b| {
                 if (placeRootName(b.expr)) |r| {
-                    if (std.mem.eql(u8, r, name)) return true;
+                    if (summaryRootMayBeParam(ctx, r, name)) return true;
                 }
                 return nodeMayWriteThroughParam(b.expr, name, ctx);
             },
             .move_expr => |m| {
                 if (placeRootName(m.expr)) |r| {
-                    if (std.mem.eql(u8, r, name)) return true;
+                    if (summaryRootMayBeParam(ctx, r, name)) return true;
                 }
                 return nodeMayWriteThroughParam(m.expr, name, ctx);
             },
@@ -13860,4 +14196,78 @@ test "d8 summary: borrow origin through a call" {
     try std.testing.expect(!read_it_sum.writes_through[0]);
     try std.testing.expect(!read_it_sum.escapes[0]);
     try std.testing.expect(read_it_sum.no_spawn_capture[0]);
+}
+
+test "d10 summary: alias write through a reborrowed parameter" {
+    const parser_mod = @import("parser.zig");
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    const source =
+        \\fn f(r: &i32, q: &i32) -> i32 {
+        \\    let s = &*r;
+        \\    *s = 1;
+        \\    return 0;
+        \\}
+        \\
+        \\fn main() -> i32 {
+        \\    return 0;
+        \\}
+    ;
+    var parser = parser_mod.Parser.init(arena.allocator(), source);
+    const program = try parser.parseProgram();
+    var tc = TypeChecker.init(arena.allocator());
+    defer tc.deinit();
+    try tc.checkProgram(program);
+    // D10 Step 1b (D8-L9): the writes scan resolves s through the
+    // flow-insensitive alias table to r, so f writes through r only.
+    try tc.ensureFuncSummaries();
+    const f_decl = tc.funcs.get("f") orelse return error.TestUnexpectedResult;
+    const f_sum = tc.func_summaries.get(f_decl) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(f_sum.writes_through[0]);
+    try std.testing.expect(!f_sum.writes_through[1]);
+}
+
+test "d10 summary: unknown-origin call result writes through all parameters" {
+    const parser_mod = @import("parser.zig");
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    const source =
+        \\fn pick(c: i32, a: &i32, b: &i32) -> &i32 {
+        \\    if c > 0 {
+        \\        return a;
+        \\    };
+        \\    return b;
+        \\}
+        \\
+        \\fn f(r: &i32, q: &i32) -> i32 {
+        \\    let s = pick(1, r, q);
+        \\    *s = 1;
+        \\    return 0;
+        \\}
+        \\
+        \\fn main() -> i32 {
+        \\    return 0;
+        \\}
+    ;
+    var parser = parser_mod.Parser.init(arena.allocator(), source);
+    const program = try parser.parseProgram();
+    var tc = TypeChecker.init(arena.allocator());
+    defer tc.deinit();
+    try tc.checkProgram(program);
+    // D10 Step 1b (D8-L9 (a)): pick returns a borrow of unknown origin
+    // (two return sites), so s is ambiguous and `*s = 1` writes
+    // through every parameter.
+    try tc.ensureFuncSummaries();
+    const pick_decl = tc.funcs.get("pick") orelse return error.TestUnexpectedResult;
+    const pick_sum = tc.func_summaries.get(pick_decl) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(pick_sum.return_origin[1]);
+    try std.testing.expect(pick_sum.return_origin[2]);
+    const f_decl = tc.funcs.get("f") orelse return error.TestUnexpectedResult;
+    const f_sum = tc.func_summaries.get(f_decl) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(f_sum.writes_through[0]);
+    try std.testing.expect(f_sum.writes_through[1]);
 }

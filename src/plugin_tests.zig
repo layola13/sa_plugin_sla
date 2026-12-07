@@ -747,6 +747,21 @@ test "sla check rejects D8 transitive write forwarding" {
     try expectSlaCheckNamedDiagnostic("tests/test_error_d8_transitive_write.sla", "BorrowConflict");
 }
 
+test "sla check exempts D10 read-only borrow-origin call from view invalidation" {
+    // D10 Step 1c (Q4, D8-L14(a)): the §2.5 noteCallInvalidation
+    // fallback exempts the origin argument of an unannotated
+    // borrow-returning call whose single origin is read-only, so a
+    // view of the owner survives the call.
+    try expectSlaCheckOk("tests/test_d10_call_invalidation_exempt_ok.sla");
+}
+
+test "sla check does not exempt a D10 writing borrow-origin call from view invalidation" {
+    // D10 Step 1c (Q4, D8-L14(a)) control: a callee that both returns
+    // and writes through its parameter is not exempt, so the view dies
+    // with BorrowUseAfterInvalidation.
+    try expectSlaCheckNamedDiagnostic("tests/test_error_d10_call_invalidation_writer.sla", "BorrowUseAfterInvalidation");
+}
+
 
 test "sla check uses imported signatures without checking imported function bodies" {
     var original_cwd = try sio.cwd().openDir(".", .{});

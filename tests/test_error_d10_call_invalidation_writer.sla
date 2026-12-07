@@ -1,0 +1,25 @@
+// expect: BorrowUseAfterInvalidation
+// D10 Step 1c (Q4, D8-L14(a)) control: writer returns its parameter but
+// also writes through it, so the read-only gate in noteCallInvalidation
+// must NOT exempt the call — the view dies and `view.len()` is rejected.
+@import "sa_std/fs.sai"
+
+struct FsReadBuffer {
+    raw: u64,
+}
+
+fn sla_fs_read_buffer_data(buffer: &FsReadBuffer) -> &[u8][buffer] {
+    return __slice_view(sa_fs_read_buffer_data(buffer.raw), sa_fs_read_buffer_len(buffer.raw));
+}
+
+fn writer(m: &FsReadBuffer) -> &FsReadBuffer {
+    *m = FsReadBuffer { raw: 9 };
+    return m;
+}
+
+fn bad() -> u64 {
+    let owner = FsReadBuffer { raw: 7 };
+    let view = sla_fs_read_buffer_data(&owner);
+    let w = writer(&owner);
+    return view.len();
+}

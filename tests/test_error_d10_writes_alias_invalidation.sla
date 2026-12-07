@@ -1,0 +1,31 @@
+// expect: BorrowUseAfterInvalidation
+// D10 Step 6 (muse 38375, §2 Step 1b): writer_pick writes through s, a
+// call-result alias of unknown origin (pick returns a or b), so the Step 1b
+// alias table marks every parameter may-write and the caller's view dies.
+// Pre-Step-1 (no alias table) the write through s would not attribute to
+// any parameter and the view would wrongly survive: this test pins Step 1b.
+@import "sa_std/fs.sai"
+struct FsReadBuffer {
+    raw: u64,
+}
+fn sla_fs_read_buffer_data(buffer: &FsReadBuffer) -> &[u8][buffer] {
+    return __slice_view(sa_fs_read_buffer_data(buffer.raw), sa_fs_read_buffer_len(buffer.raw));
+}
+fn pick(c: i32, a: &FsReadBuffer, b: &FsReadBuffer) -> &FsReadBuffer {
+    if c > 0 {
+        return a;
+    };
+    return b;
+}
+fn writer_pick(m: &FsReadBuffer, n: &FsReadBuffer) -> &FsReadBuffer {
+    let s = pick(1, m, n);
+    *s = FsReadBuffer { raw: 9 };
+    return m;
+}
+fn bad() -> u64 {
+    let owner = FsReadBuffer { raw: 7 };
+    let other = FsReadBuffer { raw: 8 };
+    let view = sla_fs_read_buffer_data(&owner);
+    let w = writer_pick(&owner, &other);
+    return view.len();
+}

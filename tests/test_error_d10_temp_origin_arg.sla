@@ -1,0 +1,18 @@
+// expect: BorrowOriginNotABinding
+// D10 Step 6 (muse 38375, §2 (b)): the origin argument of an annotated
+// call must be a place rooted at a binding; a call-result temporary is not.
+@import sa_std/fs.sai
+struct FsReadBuffer {
+    raw: u64,
+}
+fn sla_fs_read_buffer_data(buffer: &FsReadBuffer) -> &[u8][buffer] {
+    return __slice_view(sa_fs_read_buffer_data(buffer.raw), sa_fs_read_buffer_len(buffer.raw));
+}
+fn get(m: &FsReadBuffer) -> &FsReadBuffer {
+    return m;
+}
+fn bad() -> u64 {
+    let owner = FsReadBuffer { raw: 7 };
+    let m = sla_fs_read_buffer_data(get(&owner));
+    return m.len();
+}

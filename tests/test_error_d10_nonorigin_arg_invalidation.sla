@@ -1,0 +1,20 @@
+// expect: BorrowUseAfterInvalidation
+// D10 Step 6 (muse 38375, §2 (c)): only the origin argument is exempt; a
+// view rooted at a non-origin argument dies at the call.
+@import sa_std/fs.sai
+struct FsReadBuffer {
+    raw: u64,
+}
+fn sla_fs_read_buffer_data(buffer: &FsReadBuffer) -> &[u8][buffer] {
+    return __slice_view(sa_fs_read_buffer_data(buffer.raw), sa_fs_read_buffer_len(buffer.raw));
+}
+fn mix(a: &FsReadBuffer, b: &FsReadBuffer) -> &[u8][a] {
+    return sla_fs_read_buffer_data(a);
+}
+fn bad() -> u64 {
+    let owner = FsReadBuffer { raw: 7 };
+    let other = FsReadBuffer { raw: 8 };
+    let view = sla_fs_read_buffer_data(&other);
+    let m = mix(&owner, &other);
+    return view.len();
+}

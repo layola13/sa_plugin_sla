@@ -1,0 +1,8 @@
+// expect: BorrowConflict
+// D10 Step 6 (muse 38375, §2 (d)): checkReturnedBorrowEscape rejects a
+// borrow of function-local storage.
+fn bad() -> &i32 {
+    let x: i32 = 5;
+    return &x;
+}
+fn main() -> i32 { return 0; }

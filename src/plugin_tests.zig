@@ -762,6 +762,65 @@ test "sla check does not exempt a D10 writing borrow-origin call from view inval
     try expectSlaCheckNamedDiagnostic("tests/test_error_d10_call_invalidation_writer.sla", "BorrowUseAfterInvalidation");
 }
 
+test "sla check rejects D10 scalar borrow annotation" {
+    // D10 Step 6 (Q1=A): the v1 contract accepts annotations only for
+    // &[u8]/&ptr; a scalar borrow annotation is rejected at the declaration.
+    try expectSlaCheckNamedDiagnostic("tests/test_error_d10_scalar_borrow_annotation.sla", "BorrowAnnotationInvalid");
+}
+
+test "sla check accepts D10 field-place origin argument" {
+    // D10 Step 6 (Sec 2 (b)): an annotated call whose origin argument is a
+    // field place (&h.buf) is binding-rooted and checks.
+    try expectSlaCheckOk("tests/test_d10_field_origin_arg_ok.sla");
+}
+
+test "sla check rejects D10 temporary origin argument" {
+    // D10 Step 6 (Sec 2 (b)): the origin argument of an annotated call must
+    // be a place rooted at a binding; a call-result temporary is not.
+    try expectSlaCheckNamedDiagnostic("tests/test_error_d10_temp_origin_arg.sla", "BorrowOriginNotABinding");
+}
+
+test "sla check exempts D10 annotated-call origin argument from view invalidation" {
+    // D10 Step 6 (Sec 2 (c)): the annotation path of noteCallInvalidation
+    // exempts the origin argument of an annotated call, so a view of the
+    // owner survives it.
+    try expectSlaCheckOk("tests/test_d10_annotated_call_exempt_ok.sla");
+}
+
+test "sla check does not exempt a D10 non-origin call argument from view invalidation" {
+    // D10 Step 6 (Sec 2 (c)): only the origin argument is exempt; a view
+    // rooted at a non-origin argument dies at the call.
+    try expectSlaCheckNamedDiagnostic("tests/test_error_d10_nonorigin_arg_invalidation.sla", "BorrowUseAfterInvalidation");
+}
+
+test "sla check rejects D10 cell-backed call-result borrow return" {
+    // D10 Step 6 (D10-L22): rsa accepts return-m2 (3a, logical origin is
+    // param p) but the emitted .sla is cell-backed, so SLA rejects the
+    // return - the borrow's root is the function-local m2.
+    try expectSlaCheckNamedDiagnostic("tests/test_error_d10_cell_backed_return.sla", "BorrowConflict");
+}
+
+test "sla check rejects D10 return of a local borrow" {
+    // D10 Step 6 (Sec 2 (d)): checkReturnedBorrowEscape rejects a borrow of
+    // function-local storage.
+    try expectSlaCheckNamedDiagnostic("tests/test_error_d10_return_local_borrow.sla", "BorrowConflict");
+}
+
+test "sla check does not exempt a D10 alias-writing borrow-origin call from view invalidation" {
+    // D10 Step 6 (Sec 2 Step 1b): writer_pick writes through s, a call-result
+    // alias of unknown origin, so the Step 1b alias table marks every
+    // parameter may-write and the caller's view dies.
+    try expectSlaCheckNamedDiagnostic("tests/test_error_d10_writes_alias_invalidation.sla", "BorrowUseAfterInvalidation");
+}
+
+test "sla check exempts D10 alias-reading borrow-origin call from view invalidation" {
+    // D10 Step 6 (Sec 2 Step 1b): reader_pick only reads through s, a
+    // call-result alias of unknown origin, and never writes, so both
+    // parameters stay read-only and the caller's view survives.
+    try expectSlaCheckOk("tests/test_d10_reads_alias_exempt_ok.sla");
+}
+
+
 
 test "sla check uses imported signatures without checking imported function bodies" {
     var original_cwd = try sio.cwd().openDir(".", .{});

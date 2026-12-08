@@ -1,0 +1,24 @@
+@import "sa_std/vec.sa"
+@import "sa_std/string.sa"
+@import "sa_std/io/print.sai"
+
+// fuzz seed=1078 gen=v1.0.1 track=A parent=none op=combo:alias_sink/field/branch_merge/none holder=field scope=branch_merge use=none depth=2 borrow=elem
+
+struct Hold { v: Vec<String> }
+fn sink(v: Vec<String>) -> i32 {
+    if len(v) != 2 { panic(1); };
+    return 0;
+}
+fn main() -> i32 {
+    let h = Hold { v: vec(format("seed")) };
+    h.v.push(format("AAAA"));
+    let flag = true;
+    if flag {
+        let u = h.v;
+        let u2 = u;
+        let rc = sink(u2);
+        if rc != 0 { panic(2); };
+    };
+    println("ok");
+    return 0;
+}

@@ -1,0 +1,19 @@
+@import "sa_std/vec.sa"
+@import "sa_std/string.sa"
+@import "sa_std/io/print.sai"
+
+// fuzz seed=1010 gen=v1.0.0 track=A parent=none op=combo:alias_return/field/fn_tail/elem_read holder=field scope=fn_tail use=elem_read depth=1 borrow=elem
+
+struct Hold { v: Vec<String> }
+fn get_field(h: Hold) -> Vec<String> {
+    let u = h.v;
+    return u;
+}
+fn main() -> i32 {
+    let h = Hold { v: vec(format("seed")) };
+    h.v.push(format("AAAA"));
+    let w = get_field(h);
+    println("{}", w[0]);
+    println("{}", h.v[0]);
+    return 0;
+}

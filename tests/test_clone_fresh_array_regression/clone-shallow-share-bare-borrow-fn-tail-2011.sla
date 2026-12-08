@@ -1,0 +1,14 @@
+@import "sa_std/vec.sa"
+@import "sa_std/string.sa"
+@import "sa_std/io/print.sai"
+
+// fuzz seed=2011 gen=v1.0.0 track=B parent=m135 op=op3:scope:loop_body->fn_tail holder=bare scope=fn_tail use=elem_read depth=1 borrow=elem
+
+fn main() -> i32 {
+    let v = vec(format("seed"));
+    v.push(format("AAAA"));
+    let r = &v[0];
+    println("{}", r);
+    println("{}", v[0]);
+    return 0;
+}

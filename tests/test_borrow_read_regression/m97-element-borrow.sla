@@ -1,0 +1,17 @@
+@import "sa_std/vec.sa"
+@import "sa_std/string.sa"
+@import "sa_std/io/print.sai"
+
+// m97: borrow-read (&v[0]) instead of an element-read, then return.
+// Direction 1: is a borrow-read equivalent to an element-read for L_DD
+// suppression? If &v[0] parses and the tail HAS the L_DD loop, borrows
+// do NOT suppress (only value-reads do); if the tail has NO loop, a
+// borrow suppresses exactly like a read. If &v[0] does not parse, that
+// is a language limitation to record, not a hole.
+fn main() -> i32 {
+    let v = vec(format("seed"));
+    v.push(format("AAAA"));
+    let r = &v[0];
+    println("{}", r);
+    return 0;
+}

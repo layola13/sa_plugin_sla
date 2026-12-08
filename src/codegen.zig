@@ -17676,7 +17676,18 @@ pub const Codegen = struct {
                         try self.closure_bindings.put(let.name, aliased_closure);
                     }
                 }
-                if (isFormatStringType(let_ty)) {
+                // (cxxxix) SEC-BORROW: only an *owned* String binding
+                // carries a release obligation. isFormatStringType peels
+                // borrow/pointer tags, so `let r = &v[0]` (type &String)
+                // used to be registered here and retired with
+                // EXPAND STRING_BUF_FREE at scope exit -- the L_DD loop
+                // had already freed the borrowed element's buffer, so
+                // the same String buffer was freed twice (m97) or freed
+                // once and read afterwards (m118, block-tail drop).
+                // Match the by-value parameter discipline above
+                // (isOwnedStringType + !p.is_borrow): borrow-typed
+                // results only get the generic `!r` register retire.
+                if (isOwnedStringType(let_ty)) {
                     self.string_buf_bindings.put(let.name, {}) catch return CodegenError.OutOfMemory;
                 }
                 if (let.value.* == .literal and let.value.literal == .string_val) {

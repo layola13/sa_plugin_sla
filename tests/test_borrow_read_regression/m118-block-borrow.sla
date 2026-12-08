@@ -1,0 +1,18 @@
+@import "sa_std/vec.sa"
+@import "sa_std/string.sa"
+@import "sa_std/io/print.sai"
+
+// m118 reconstructed from probes/m118.sa (the original minim is root:root
+// 0640 and unreadable in this harness). Shape: element borrow &v[0] lives
+// only inside an `if true` block; the block-tail drop frees the borrowed
+// String buffer; the block-external read of v[0] is a use-after-free.
+fn main() -> i32 {
+    let v = vec(format("seed"));
+    v.push(format("AAAA"));
+    if true {
+        let r = &v[0];
+        println("{}", r);
+    };
+    println("{}", v[0]);
+    return 0;
+}

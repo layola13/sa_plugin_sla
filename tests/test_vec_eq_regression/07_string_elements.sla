@@ -1,0 +1,12 @@
+@import "sa_std/vec.sa"
+@import "sa_std/fmt.sai"
+
+// String elements compare by content (EXPAND STR_EQ), not by the
+// Slice-record pointer stored in each Vec slot.
+@test "vec eq string elements"() {
+    let a: Vec<String> = Vec::new();
+    a.push(format("ab"));
+    let b: Vec<String> = Vec::new();
+    b.push(format("ab"));
+    if a == b { } else { panic(3108); };
+}

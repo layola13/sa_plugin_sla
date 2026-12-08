@@ -1,0 +1,14 @@
+@import "sa_std/vec.sa"
+
+// Vec-of-Vec elements recurse into the same content-equality rule.
+@test "vec eq nested vec elements"() {
+    let ia: Vec<i32> = Vec::new();
+    ia.push(1);
+    let ib: Vec<i32> = Vec::new();
+    ib.push(1);
+    let a: Vec<Vec<i32>> = Vec::new();
+    a.push(ia);
+    let b: Vec<Vec<i32>> = Vec::new();
+    b.push(ib);
+    if a == b { } else { panic(3109); };
+}

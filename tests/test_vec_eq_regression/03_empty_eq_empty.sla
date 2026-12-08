@@ -1,0 +1,8 @@
+@import "sa_std/vec.sa"
+
+// Two independently created empty Vecs must compare equal (was false).
+@test "vec eq empty empty"() {
+    let a: Vec<i32> = Vec::new();
+    let b: Vec<i32> = Vec::new();
+    if a == b { } else { panic(3103); };
+}

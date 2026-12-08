@@ -1,0 +1,12 @@
+@import "sa_std/vec.sa"
+
+// Same length, different element content must compare false.
+@test "vec eq diff content"() {
+    let a: Vec<i32> = Vec::new();
+    a.push(1);
+    a.push(2);
+    let b: Vec<i32> = Vec::new();
+    b.push(1);
+    b.push(3);
+    if a == b { panic(3102); };
+}

@@ -1,0 +1,15 @@
+@import "sa_std/vec.sa"
+
+// A clone and an independently built Vec both compare equal to the
+// original by content, despite distinct buffers.
+@test "vec eq clone independent"() {
+    let a: Vec<i32> = Vec::new();
+    a.push(9);
+    a.push(8);
+    let c: Vec<i32> = a.clone();
+    if c == a { } else { panic(3106); };
+    let b: Vec<i32> = Vec::new();
+    b.push(9);
+    b.push(8);
+    if b == a { } else { panic(3107); };
+}

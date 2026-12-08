@@ -1,0 +1,11 @@
+@import "sa_std/vec.sa"
+
+// Different lengths must compare false without reading elements.
+@test "vec eq diff length"() {
+    let a: Vec<i32> = Vec::new();
+    a.push(1);
+    a.push(2);
+    let b: Vec<i32> = Vec::new();
+    b.push(1);
+    if a == b { panic(3104); };
+}

@@ -1,0 +1,16 @@
+@import "sa_std/vec.sa"
+
+// Vec<i32> same shape with repeated / negative / zero elements.
+@test "vec eq i32 same shape"() {
+    let a: Vec<i32> = Vec::new();
+    a.push(-7);
+    a.push(0);
+    a.push(42);
+    a.push(-7);
+    let b: Vec<i32> = Vec::new();
+    b.push(-7);
+    b.push(0);
+    b.push(42);
+    b.push(-7);
+    if a == b { } else { panic(3105); };
+}

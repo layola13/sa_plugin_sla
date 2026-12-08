@@ -7126,6 +7126,216 @@ pub const Codegen = struct {
         return result;
     }
 
+    /// DEF-PLUGIN-VEC-EQ-HEADER-ONLY (cxliv): `Vec ==` used to lower to a
+    /// bare `eq` on the two Vec record words, i.e. pointer identity of the
+    /// headers (same-content distinct Vecs and two empty Vecs both compared
+    /// false). Content equality checks lengths first, then walks both
+    /// buffers element by element, comparing each pair with the element
+    /// type's own `==` semantics: String -> EXPAND STR_EQ (same shape as
+    /// the `str_eq` call precedent), Vec -> recursion into this rule,
+    /// everything else -> scalar `eq`. Only Vec is touched; arrays keep
+    /// reference identity (demo 167).
+    fn genVecEqualityExpr(
+        self: *Codegen,
+        bin: *const ast.BinaryExpr,
+        left_ty: *const ast.Type,
+        right_ty: *const ast.Type,
+        hoisted_allocs: *const std.array_list.Managed([]const u8),
+    ) CodegenError!?[]const u8 {
+        if (!(bin.op == .eq or bin.op == .ne)) return null;
+        const elem_ty = vecElementType(left_ty) orelse return null;
+        if (vecElementType(right_ty) == null) return null;
+
+        const left_reg = try self.genExpr(bin.left, hoisted_allocs);
+        const right_reg = try self.genExpr(bin.right, hoisted_allocs);
+        const eq_reg = try self.newTmp();
+        try self.emitVecRecordEq(eq_reg, left_reg, right_reg, elem_ty, bin.left, bin.right, hoisted_allocs);
+        if (callArgNeedsRelease(bin.left)) try self.emitRelease(left_reg);
+        if (callArgNeedsRelease(bin.right)) try self.emitRelease(right_reg);
+
+        if (bin.op == .ne) {
+            const ne_reg = try self.newTmp();
+            self.outPrint("    {s} = ne {s}, 1\n", .{ ne_reg, eq_reg }) catch return CodegenError.CodegenError;
+            try self.emitRelease(eq_reg);
+            return ne_reg;
+        }
+        return eq_reg;
+    }
+
+    /// Core of Vec content equality, operating on two Vec record registers
+    /// (so nested Vec elements can recurse without synthesizing AST nodes).
+    /// Emits a length check followed by an element loop; the result is a
+    /// boolean register (0/1). The result slot and the index slot are frame
+    /// slots, so they are retired implicitly at scope exit.
+    fn emitVecRecordEq(
+        self: *Codegen,
+        out_reg: []const u8,
+        left_reg: []const u8,
+        right_reg: []const u8,
+        elem_ty: *const ast.Type,
+        left_node: *const ast.Node,
+        right_node: *const ast.Node,
+        hoisted_allocs: *const std.array_list.Managed([]const u8),
+    ) CodegenError!void {
+        const slot = try self.newTmp();
+        self.stack_alloc_bindings.put(slot, {}) catch return CodegenError.OutOfMemory;
+        self.outPrint("    {s} = stack_alloc 1\n", .{slot}) catch return CodegenError.CodegenError;
+
+        const llen = try self.newTmp();
+        const rlen = try self.newTmp();
+        const len_eq = try self.newTmp();
+        self.outPrint("    {s} = load {s}+Vec_len as u64\n", .{ llen, left_reg }) catch return CodegenError.CodegenError;
+        self.outPrint("    {s} = load {s}+Vec_len as u64\n", .{ rlen, right_reg }) catch return CodegenError.CodegenError;
+        self.outPrint("    {s} = eq {s}, {s}\n", .{ len_eq, llen, rlen }) catch return CodegenError.CodegenError;
+        try self.emitRelease(rlen);
+
+        const elems_label = try self.newLabel("L_VECEQ_ELEMS");
+        const mismatch_label = try self.newLabel("L_VECEQ_MISMATCH");
+        const done_label = try self.newLabel("L_VECEQ_DONE");
+        self.outPrint("    br {s} -> {s}, {s}\n\n", .{ len_eq, elems_label, mismatch_label }) catch return CodegenError.CodegenError;
+
+        // Unequal lengths: seed the result with false.
+        self.outPrint("{s}:\n", .{mismatch_label}) catch return CodegenError.CodegenError;
+        try self.emitRelease(len_eq);
+        const zero = try self.newTmp();
+        try self.emitIntConst(zero, 0);
+        self.outPrint("    store {s}+0, {s} as u8\n", .{ slot, zero }) catch return CodegenError.CodegenError;
+        try self.emitRelease(zero);
+        self.outPrint("    jmp {s}\n\n", .{done_label}) catch return CodegenError.CodegenError;
+
+        // Equal lengths: seed true, then walk every element.
+        // These temps were already retired by emitRelease on the mismatch
+        // arm; emit the second arm's `!` directly because the compile-time
+        // consumed bookkeeping suppresses a repeated emitRelease.
+        self.outPrint("{s}:\n", .{elems_label}) catch return CodegenError.CodegenError;
+        self.outPrint("    !{s}\n", .{len_eq}) catch return CodegenError.CodegenError;
+        const one = try self.newTmp();
+        try self.emitIntConst(one, 1);
+        self.outPrint("    store {s}+0, {s} as u8\n", .{ slot, one }) catch return CodegenError.CodegenError;
+        try self.emitRelease(one);
+
+        const i_slot = try self.newTmp();
+        self.stack_alloc_bindings.put(i_slot, {}) catch return CodegenError.OutOfMemory;
+        self.outPrint("    {s} = stack_alloc 1\n", .{i_slot}) catch return CodegenError.CodegenError;
+        const izero = try self.newTmp();
+        try self.emitIntConst(izero, 0);
+        self.outPrint("    store {s}+0, {s} as u64\n", .{ i_slot, izero }) catch return CodegenError.CodegenError;
+        try self.emitRelease(izero);
+
+        const head_label = try self.newLabel("L_VECEQ_HEAD");
+        const body_label = try self.newLabel("L_VECEQ_BODY");
+        const all_eq_label = try self.newLabel("L_VECEQ_ALL_EQ");
+        const next_label = try self.newLabel("L_VECEQ_NEXT");
+        const elem_diff_label = try self.newLabel("L_VECEQ_ELEM_DIFF");
+        self.outPrint("    jmp {s}\n\n", .{head_label}) catch return CodegenError.CodegenError;
+
+        self.outPrint("{s}:\n", .{head_label}) catch return CodegenError.CodegenError;
+        const idx = try self.newTmp();
+        self.outPrint("    {s} = load {s}+0 as u64\n", .{ idx, i_slot }) catch return CodegenError.CodegenError;
+        const in_range = try self.newTmp();
+        self.outPrint("    {s} = ult {s}, {s}\n", .{ in_range, idx, llen }) catch return CodegenError.CodegenError;
+        self.outPrint("    br {s} -> {s}, {s}\n\n", .{ in_range, body_label, all_eq_label }) catch return CodegenError.CodegenError;
+
+        self.outPrint("{s}:\n", .{body_label}) catch return CodegenError.CodegenError;
+        try self.emitRelease(in_range);
+        const slot_size = self.vecElementSlotSize(elem_ty);
+        const lbase = try self.newTmp();
+        const loff = try self.newTmp();
+        const lslot = try self.newTmp();
+        self.outPrint("    {s} = load {s}+Vec_ptr as ptr\n", .{ lbase, left_reg }) catch return CodegenError.CodegenError;
+        self.outPrint("    {s} = mul {s}, {}\n", .{ loff, idx, slot_size }) catch return CodegenError.CodegenError;
+        self.outPrint("    {s} = ptr_add {s}, {s}\n", .{ lslot, lbase, loff }) catch return CodegenError.CodegenError;
+        try self.emitRelease(loff);
+        try self.emitRelease(lbase);
+        const lelem = try self.genLoadSlotValue(lslot, elem_ty);
+        try self.emitRelease(lslot);
+
+        const rbase = try self.newTmp();
+        const roff = try self.newTmp();
+        const rslot = try self.newTmp();
+        self.outPrint("    {s} = load {s}+Vec_ptr as ptr\n", .{ rbase, right_reg }) catch return CodegenError.CodegenError;
+        self.outPrint("    {s} = mul {s}, {}\n", .{ roff, idx, slot_size }) catch return CodegenError.CodegenError;
+        self.outPrint("    {s} = ptr_add {s}, {s}\n", .{ rslot, rbase, roff }) catch return CodegenError.CodegenError;
+        try self.emitRelease(roff);
+        try self.emitRelease(rbase);
+        const relem = try self.genLoadSlotValue(rslot, elem_ty);
+        try self.emitRelease(rslot);
+
+        const elem_eq = try self.newTmp();
+        try self.emitVecElemEq(elem_eq, lelem, relem, elem_ty, left_node, right_node, hoisted_allocs);
+        try self.retireVecElem(lelem, elem_ty);
+        try self.retireVecElem(relem, elem_ty);
+        self.outPrint("    br {s} -> {s}, {s}\n\n", .{ elem_eq, next_label, elem_diff_label }) catch return CodegenError.CodegenError;
+
+        self.outPrint("{s}:\n", .{next_label}) catch return CodegenError.CodegenError;
+        try self.emitRelease(elem_eq);
+        const idx_next = try self.newTmp();
+        self.outPrint("    {s} = add {s}, 1\n", .{ idx_next, idx }) catch return CodegenError.CodegenError;
+        self.outPrint("    store {s}+0, {s} as u64\n", .{ i_slot, idx_next }) catch return CodegenError.CodegenError;
+        try self.emitRelease(idx_next);
+        try self.emitRelease(idx);
+        self.outPrint("    jmp {s}\n\n", .{head_label}) catch return CodegenError.CodegenError;
+
+        self.outPrint("{s}:\n", .{elem_diff_label}) catch return CodegenError.CodegenError;
+        // elem_eq / idx were retired on the NEXT arm above; emit the
+        // matching releases on this arm directly (see elems_label note).
+        self.outPrint("    !{s}\n", .{elem_eq}) catch return CodegenError.CodegenError;
+        self.outPrint("    !{s}\n", .{idx}) catch return CodegenError.CodegenError;
+        const z2 = try self.newTmp();
+        try self.emitIntConst(z2, 0);
+        self.outPrint("    store {s}+0, {s} as u8\n", .{ slot, z2 }) catch return CodegenError.CodegenError;
+        try self.emitRelease(z2);
+        self.outPrint("    jmp {s}\n\n", .{done_label}) catch return CodegenError.CodegenError;
+
+        self.outPrint("{s}:\n", .{all_eq_label}) catch return CodegenError.CodegenError;
+        // in_range was retired on the BODY arm; idx was retired on the
+        // NEXT/ELEM_DIFF arms. Emit the matching releases directly.
+        self.outPrint("    !{s}\n", .{in_range}) catch return CodegenError.CodegenError;
+        self.outPrint("    !{s}\n", .{idx}) catch return CodegenError.CodegenError;
+        self.outPrint("    jmp {s}\n\n", .{done_label}) catch return CodegenError.CodegenError;
+
+        self.outPrint("{s}:\n", .{done_label}) catch return CodegenError.CodegenError;
+        try self.emitRelease(llen);
+        self.outPrint("    {s} = load {s}+0 as u8\n", .{ out_reg, slot }) catch return CodegenError.CodegenError;
+    }
+
+    /// Element `==` for the Vec content-equality loop, recursively using
+    /// the element type's own comparison semantics.
+    fn emitVecElemEq(
+        self: *Codegen,
+        out_reg: []const u8,
+        left_reg: []const u8,
+        right_reg: []const u8,
+        elem_ty: *const ast.Type,
+        left_node: *const ast.Node,
+        right_node: *const ast.Node,
+        hoisted_allocs: *const std.array_list.Managed([]const u8),
+    ) CodegenError!void {
+        if (lowering_rules.isStringType(elem_ty)) {
+            const left_arg = try self.materializeStrEqSliceFromReg(left_reg, left_node, elem_ty);
+            const right_arg = try self.materializeStrEqSliceFromReg(right_reg, right_node, elem_ty);
+            self.outPrint("    EXPAND STR_EQ {s}, {s}, {s}\n", .{ out_reg, left_arg.reg, right_arg.reg }) catch return CodegenError.CodegenError;
+            if (left_arg.needs_release) try self.emitRelease(left_arg.reg);
+            if (right_arg.needs_release) try self.emitRelease(right_arg.reg);
+            return;
+        }
+        if (vecElementType(elem_ty)) |inner| {
+            return try self.emitVecRecordEq(out_reg, left_reg, right_reg, inner, left_node, right_node, hoisted_allocs);
+        }
+        self.outPrint("    {s} = eq {s}, {s}\n", .{ out_reg, left_reg, right_reg }) catch return CodegenError.CodegenError;
+    }
+
+    /// Retire a Vec element register loaded from a borrowed buffer slot.
+    /// Heap-handle elements are owned by the Vec, so their borrowed handle
+    /// is forgotten (never released); scalar/inline-POD values use the
+    /// ordinary release.
+    fn retireVecElem(self: *Codegen, reg: []const u8, elem_ty: *const ast.Type) CodegenError!void {
+        if (lowering_rules.isHeapHandleType(elem_ty) and !self.inlinePodElement(elem_ty)) {
+            return try self.emitForgetMovedValue(reg);
+        }
+        return try self.emitRelease(reg);
+    }
+
     /// String evidence for ordering: a string literal, an inferred-slice
     /// binding, or a String-typed operand. A bare raw_ptr without such
     /// evidence keeps the scalar path (it may be a genuine pointer
@@ -22478,6 +22688,10 @@ pub const Codegen = struct {
                 acc = reg;
                 break;
             }
+            if (try self.genVecEqualityExpr(cbin, lty, rty, hoisted_allocs)) |reg| {
+                acc = reg;
+                break;
+            }
             if (try self.genStructEqualityExpr(cbin, lty, rty, hoisted_allocs)) |reg| {
                 acc = reg;
                 break;
@@ -22782,6 +22996,7 @@ pub const Codegen = struct {
                     return reg;
                 }
                 if (try self.genSpaceshipExpr(&bin, left_ty, right_ty, hoisted_allocs)) |reg| return reg;
+                if (try self.genVecEqualityExpr(&bin, left_ty, right_ty, hoisted_allocs)) |reg| return reg;
                 if (try self.genStructEqualityExpr(&bin, left_ty, right_ty, hoisted_allocs)) |reg| return reg;
                 if (try self.genStructOrdExpr(&bin, left_ty, right_ty, hoisted_allocs)) |reg| return reg;
                 if (try self.genStringOrdExpr(&bin, left_ty, right_ty, hoisted_allocs)) |reg| return reg;

@@ -10980,11 +10980,15 @@ test "sla replace nulls source place after transfer in sa codegen" {
     //     nulling is the one beyond the literals: >= 3 post-fix,
     //     exactly 2 pre-fix.
     //   clone counter-example: `z = (*src).items;` (identifier
-    //     target, raw-pointer root) stays clone-on-extract: a
-    //     "EXPAND VEC_CLONE" must be present and the "EXPAND
-    //     VEC_NEW" count stays at the 2 constructor sites (Holder
-    //     literal + z's initializer) -- replace must not null a
-    //     clone's source.
+    //     target, raw-pointer root) stays clone-on-extract: an
+    //     "EXPAND VEC_CLONE" must be present for the inner Vec<u8>
+    //     elements, plus an L_CLONE_ELEM loop. DEF-CLONE-SHALLOW-SHARE
+    //     (cxlvii) builds that extract into a FRESH Vec container, so
+    //     the "EXPAND VEC_NEW" count is now 3 (Holder literal + z's
+    //     initializer + the clone's own element array) instead of 2;
+    //     replace must still not null a clone's source. The
+    //     L_CLONE_ELEM marker distinguishes this from the 3-VEC_NEW
+    //     transfer shape, which emits no clone loop.
     //   reset counter-example: `(*c).items = Vec::new();` keeps its
     //     2 "EXPAND VEC_NEW" (Holder literal + the constructor) -- a
     //     fresh value is not a place read and earns no nulling write.
@@ -11061,10 +11065,10 @@ test "sla replace nulls source place after transfer in sa codegen" {
     defer arena.deinit();
     const allocator = arena.allocator();
 
-    const cases = [_]struct { file: []const u8, source: []const u8, min_vec_new: usize, max_vec_new: usize, min_vec_clone: usize }{
-        .{ .file = "transfer.sla", .source = transfer_source, .min_vec_new = 3, .max_vec_new = std.math.maxInt(usize), .min_vec_clone = 0 },
-        .{ .file = "clone.sla", .source = clone_source, .min_vec_new = 2, .max_vec_new = 2, .min_vec_clone = 1 },
-        .{ .file = "reset.sla", .source = reset_source, .min_vec_new = 2, .max_vec_new = 2, .min_vec_clone = 0 },
+    const cases = [_]struct { file: []const u8, source: []const u8, min_vec_new: usize, max_vec_new: usize, min_vec_clone: usize, min_clone_elem_loop: usize }{
+        .{ .file = "transfer.sla", .source = transfer_source, .min_vec_new = 3, .max_vec_new = std.math.maxInt(usize), .min_vec_clone = 0, .min_clone_elem_loop = 0 },
+        .{ .file = "clone.sla", .source = clone_source, .min_vec_new = 3, .max_vec_new = std.math.maxInt(usize), .min_vec_clone = 1, .min_clone_elem_loop = 1 },
+        .{ .file = "reset.sla", .source = reset_source, .min_vec_new = 2, .max_vec_new = 2, .min_vec_clone = 0, .min_clone_elem_loop = 0 },
     };
     for (cases) |case| {
         try tdir.writeFile(.{ .sub_path = case.file, .data = case.source });
@@ -11079,6 +11083,7 @@ test "sla replace nulls source place after transfer in sa codegen" {
             try std.testing.expect(std.mem.count(u8, sa_code, "EXPAND VEC_NEW") >= case.min_vec_new);
             try std.testing.expect(std.mem.count(u8, sa_code, "EXPAND VEC_NEW") <= case.max_vec_new);
             try std.testing.expect(std.mem.count(u8, sa_code, "EXPAND VEC_CLONE") >= case.min_vec_clone);
+            try std.testing.expect(std.mem.count(u8, sa_code, "L_CLONE_ELEM_HEAD") >= case.min_clone_elem_loop);
         } else {
             try sa_stderr_fw.writer().flush();
             std.debug.print("{s}", .{sa_stderr.items});

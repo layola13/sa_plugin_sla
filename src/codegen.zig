@@ -14918,38 +14918,92 @@ pub const Codegen = struct {
         return out;
     }
 
-    /// DEF-deep-copy: buffer-clone a Vec, then replace each element
-    /// of the fresh buffer with a deep clone of the source element.
-    /// The buffer clone copies the element words, so each slot of the
-    /// clone initially aliases the source element; overwriting the
-    /// slot with the deep clone transfers sole ownership of the new
-    /// value to the clone (the source keeps its own element).
+    /// DEF-CLONE-SHALLOW-SHARE (cxlvii): build a Vec clone into a fresh
+    /// container with its own element array. `EXPAND VEC_CLONE` copies the
+    /// element words from the source buffer into the clone's buffer, but on
+    /// this runtime the two handles alias the same element storage; the old
+    /// L_CLONE_ELEM loop then wrote each deep-cloned String buffer back into
+    /// the shared slot, polluting the original holder. Deep-releasing both
+    /// holders afterwards double-freed those buffers. Pushing each clone
+    /// into a brand-new Vec gives the clone fully independent element
+    /// storage; the source holder is never written through.
     fn genVecCloneValueDeep(self: *Codegen, source_reg: []const u8, elem_ty: *const ast.Type) CodegenError![]const u8 {
-        const out = try self.genVecCloneValue(source_reg, elem_ty);
-        if (!self.vecCloneElementNeedsFullCopy(elem_ty)) return out;
+        if (!self.vecCloneElementNeedsFullCopy(elem_ty)) return try self.genVecCloneValue(source_reg, elem_ty);
+        const out = try self.newTmp();
+        self.outPrint("    EXPAND VEC_NEW {s}\n", .{out}) catch return CodegenError.CodegenError;
         const len_reg = try self.newTmp();
-        self.outPrint("    {s} = call @sa_vec_len(&{s})\n", .{ len_reg, out }) catch return CodegenError.CodegenError;
-        const data_reg = try self.newTmp();
-        self.outPrint("    {s} = load {s}+Vec_ptr as ptr\n", .{ data_reg, out }) catch return CodegenError.CodegenError;
-        try self.genReplaceBufferElementsWithClones(data_reg, len_reg, elem_ty);
+        self.outPrint("    {s} = call @sa_vec_len(&{s})\n", .{ len_reg, source_reg }) catch return CodegenError.CodegenError;
+        const src_ptr = try self.newTmp();
+        self.outPrint("    {s} = load {s}+Vec_ptr as ptr\n", .{ src_ptr, source_reg }) catch return CodegenError.CodegenError;
+        try self.genPushClonedBufferElements(src_ptr, len_reg, out, elem_ty, false);
         try self.emitRelease(len_reg);
-        try self.emitRelease(data_reg);
+        try self.emitRelease(src_ptr);
         return out;
     }
 
-    /// DEF-deep-copy: GrowVec twin of genVecCloneValueDeep; length
-    /// and data pointer are read from the fresh handle's own fields.
+    /// DEF-CLONE-SHALLOW-SHARE (cxlvii): GrowVec twin of
+    /// genVecCloneValueDeep, reading length and data pointer from the
+    /// source handle and pushing clones into a brand-new GrowVec.
     fn genGrowVecCloneValueDeep(self: *Codegen, source_reg: []const u8, elem_ty: *const ast.Type) CodegenError![]const u8 {
-        const out = try self.genGrowVecCloneValue(source_reg, elem_ty);
-        if (!self.vecCloneElementNeedsFullCopy(elem_ty)) return out;
+        if (!self.vecCloneElementNeedsFullCopy(elem_ty)) return try self.genGrowVecCloneValue(source_reg, elem_ty);
+        const out = try self.newTmp();
+        self.outPrint("    EXPAND GROWVEC_NEW {s}, {}, 0\n", .{ out, self.vecElementSlotSize(elem_ty) }) catch return CodegenError.CodegenError;
         const len_reg = try self.newTmp();
-        self.outPrint("    {s} = load {s}+GrowVec_len as u64\n", .{ len_reg, out }) catch return CodegenError.CodegenError;
-        const data_reg = try self.newTmp();
-        self.outPrint("    {s} = load {s}+GrowVec_ptr as ptr\n", .{ data_reg, out }) catch return CodegenError.CodegenError;
-        try self.genReplaceBufferElementsWithClones(data_reg, len_reg, elem_ty);
+        self.outPrint("    {s} = load {s}+GrowVec_len as u64\n", .{ len_reg, source_reg }) catch return CodegenError.CodegenError;
+        const src_ptr = try self.newTmp();
+        self.outPrint("    {s} = load {s}+GrowVec_ptr as ptr\n", .{ src_ptr, source_reg }) catch return CodegenError.CodegenError;
+        try self.genPushClonedBufferElements(src_ptr, len_reg, out, elem_ty, true);
         try self.emitRelease(len_reg);
-        try self.emitRelease(data_reg);
+        try self.emitRelease(src_ptr);
         return out;
+    }
+
+    /// DEF-CLONE-SHALLOW-SHARE (cxlvii): loop over the source buffer and
+    /// deep-clone each element into `dst_reg` (a freshly allocated Vec or
+    /// GrowVec). The destination is only ever pushed to, never written back
+    /// into the source buffer, so the source holder's element storage stays
+    /// byte-for-byte untouched. Loop shape follows the old L_CLONE_ELEM.
+    fn genPushClonedBufferElements(self: *Codegen, src_data_reg: []const u8, len_reg: []const u8, dst_reg: []const u8, elem_ty: *const ast.Type, is_grow: bool) CodegenError!void {
+        const elem_ty_str = typeString(elem_ty);
+        const slot_size = self.vecElementSlotSize(elem_ty);
+        const idx_slot = try self.newTmp();
+        self.outPrint("    {s} = stack_alloc 8\n", .{idx_slot}) catch return CodegenError.CodegenError;
+        self.outPrint("    store {s}+0, 0 as u64\n", .{idx_slot}) catch return CodegenError.CodegenError;
+        const head_label = try self.newLabel("L_CLONE_ELEM_HEAD");
+        const body_label = try self.newLabel("L_CLONE_ELEM_BODY");
+        const end_label = try self.newLabel("L_CLONE_ELEM_END");
+        self.outPrint("    jmp {s}\n\n", .{head_label}) catch return CodegenError.CodegenError;
+        self.outPrint("{s}:\n", .{head_label}) catch return CodegenError.CodegenError;
+        const idx_reg = try self.newTmp();
+        self.outPrint("    {s} = load {s}+0 as u64\n", .{ idx_reg, idx_slot }) catch return CodegenError.CodegenError;
+        const more_reg = try self.newTmp();
+        self.outPrint("    {s} = ult {s}, {s}\n", .{ more_reg, idx_reg, len_reg }) catch return CodegenError.CodegenError;
+        self.outPrint("    br {s} -> {s}, {s}\n\n", .{ more_reg, body_label, end_label }) catch return CodegenError.CodegenError;
+        self.outPrint("{s}:\n", .{body_label}) catch return CodegenError.CodegenError;
+        self.outPrint("    !{s}\n", .{more_reg}) catch return CodegenError.CodegenError;
+        const off_reg = try self.newTmp();
+        self.outPrint("    {s} = mul {s}, {}\n", .{ off_reg, idx_reg, slot_size }) catch return CodegenError.CodegenError;
+        const slot_reg = try self.newTmp();
+        self.outPrint("    {s} = ptr_add {s}, {s}\n", .{ slot_reg, src_data_reg, off_reg }) catch return CodegenError.CodegenError;
+        const item_reg = try self.newTmp();
+        self.outPrint("    {s} = load {s}+0 as {s}\n", .{ item_reg, slot_reg, elem_ty_str }) catch return CodegenError.CodegenError;
+        const cloned = (try self.genDeepCloneValue(item_reg, elem_ty)) orelse item_reg;
+        if (is_grow) {
+            self.outPrint("    EXPAND GROWVEC_PUSH {s}, {s}, {}\n", .{ dst_reg, cloned, slot_size }) catch return CodegenError.CodegenError;
+        } else {
+            self.outPrint("    EXPAND VEC_PUSH {s}, {s}, {}\n", .{ dst_reg, cloned, slot_size }) catch return CodegenError.CodegenError;
+        }
+        if (!std.mem.eql(u8, cloned, item_reg)) try self.emitRelease(item_reg);
+        try self.emitRelease(off_reg);
+        try self.emitRelease(slot_reg);
+        const next_idx = try self.newTmp();
+        self.outPrint("    {s} = add {s}, 1\n", .{ next_idx, idx_reg }) catch return CodegenError.CodegenError;
+        self.outPrint("    store {s}+0, {s} as u64\n", .{ idx_slot, next_idx }) catch return CodegenError.CodegenError;
+        try self.emitRelease(next_idx);
+        try self.emitRelease(idx_reg);
+        self.outPrint("    jmp {s}\n\n", .{head_label}) catch return CodegenError.CodegenError;
+        self.outPrint("{s}:\n", .{end_label}) catch return CodegenError.CodegenError;
+        self.outPrint("    !{s}\n", .{more_reg}) catch return CodegenError.CodegenError;
     }
 
     /// DEF-deep-copy: loop over a cloned Vec/GrowVec buffer and
@@ -15033,13 +15087,18 @@ pub const Codegen = struct {
             try self.emitRelease(src);
             return out;
         }
+        // DEF-CLONE-SHALLOW-SHARE (cxlvii): an owning field/index
+        // extraction must hand the new binding its own element array.
+        // The shallow VEC_CLONE primitive lets the extract alias the
+        // holder's elements; a later deep release of both owners then
+        // double-frees. Route through the fresh-array deep clone.
         if (vecElementType(result_ty)) |elem_ty| {
-            const out = try self.genVecCloneValue(src, elem_ty);
+            const out = try self.genVecCloneValueDeep(src, elem_ty);
             try self.emitRelease(src);
             return out;
         }
         if (lowering_rules.growVecElementType(result_ty)) |elem_ty| {
-            const out = try self.genGrowVecCloneValue(src, elem_ty);
+            const out = try self.genGrowVecCloneValueDeep(src, elem_ty);
             try self.emitRelease(src);
             return out;
         }
@@ -15666,8 +15725,11 @@ pub const Codegen = struct {
                     // copy and is retired after the clone.
                     if (!move_out and arg.* != .identifier and rootIdentifier(arg) != null) {
                         if (self.resolvedTypeForExpr(arg) orelse self.tc.expr_types.get(arg)) |ty| {
+                            // DEF-CLONE-SHALLOW-SHARE (cxlvii): a
+                            // keep-alive clone must own a fresh element
+                            // array, never alias the live binding's.
                             if (lowering_rules.growVecElementType(ty)) |elem_ty| {
-                                const cloned = try self.genGrowVecCloneValue(arg_reg, elem_ty);
+                                const cloned = try self.genGrowVecCloneValueDeep(arg_reg, elem_ty);
                                 try self.emitRelease(arg_reg);
                                 const move_arg = std.fmt.allocPrint(self.allocator, "^{s}", .{cloned}) catch return CodegenError.OutOfMemory;
                                 break :blk .{
@@ -15677,7 +15739,7 @@ pub const Codegen = struct {
                                 };
                             }
                             if (vecElementType(ty)) |elem_ty| {
-                                const cloned = try self.genVecCloneValue(arg_reg, elem_ty);
+                                const cloned = try self.genVecCloneValueDeep(arg_reg, elem_ty);
                                 try self.emitRelease(arg_reg);
                                 const move_arg = std.fmt.allocPrint(self.allocator, "^{s}", .{cloned}) catch return CodegenError.OutOfMemory;
                                 break :blk .{
@@ -18199,11 +18261,15 @@ pub const Codegen = struct {
                     var let_vec_cloned = false;
                     if (let.value.* == .identifier and self.identifierMustStayLiveForLaterUse(let.value.identifier)) {
                         if (self.resolvedTypeForExpr(let.value) orelse self.tc.expr_types.get(let.value)) |value_ty| {
+                            // DEF-CLONE-SHALLOW-SHARE (cxlvii): the new
+                            // let-binding needs independent element
+                            // storage, not a shallow alias of the live
+                            // source binding's elements.
                             if (lowering_rules.growVecElementType(value_ty)) |elem_ty| {
-                                val_reg = try self.genGrowVecCloneValue(val_reg, elem_ty);
+                                val_reg = try self.genGrowVecCloneValueDeep(val_reg, elem_ty);
                                 let_vec_cloned = true;
                             } else if (vecElementType(value_ty)) |elem_ty| {
-                                val_reg = try self.genVecCloneValue(val_reg, elem_ty);
+                                val_reg = try self.genVecCloneValueDeep(val_reg, elem_ty);
                                 let_vec_cloned = true;
                             }
                         }

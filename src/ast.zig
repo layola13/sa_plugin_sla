@@ -1,5 +1,7 @@
 const std = @import("std");
 
+const lexer = @import("lexer.zig");
+
 pub const Node = union(enum) {
     program: Program,
 
@@ -637,6 +639,10 @@ pub const BinaryExpr = struct {
     /// written `0 - x` subtraction (flag unset) keeps IEEE fsub
     /// semantics.
     from_unary_neg: bool = false,
+    /// 109b: operator token location (byte offsets into the source text),
+    /// set only by parseInfixExpr. Null for synthetic nodes (unary-minus
+    /// lowering, desugared comparisons) and nodes built outside the parser.
+    op_loc: ?lexer.Token.Loc = null,
 };
 
 pub const CallExpr = struct {

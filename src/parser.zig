@@ -222,14 +222,14 @@ pub const Parser = struct {
         }
     }
 
-    const SourcePos = struct {
+    pub const SourcePos = struct {
         line: usize,
         column: usize,
         line_start: usize,
         line_end: usize,
     };
 
-    fn sourcePos(self: *Parser, byte_index: usize) SourcePos {
+    pub fn sourcePos(self: *Parser, byte_index: usize) SourcePos {
         var line: usize = 1;
         var column: usize = 1;
         var line_start: usize = 0;
@@ -3629,6 +3629,9 @@ pub const Parser = struct {
 
     fn parseInfixExpr(self: *Parser, left: *ast.Node, precedence: u8) ParserError!*ast.Node {
         const tag = self.peek();
+        // 109b: self.tok is the operator token here; advance() moves to the
+        // next token, so capture the operator loc BEFORE advancing.
+        const op_loc = self.tok.loc;
         self.advance();
 
         switch (tag) {
@@ -3667,7 +3670,7 @@ pub const Parser = struct {
                 };
                 const right = try self.parseExpr(precedence);
                 const node = try self.allocator.create(ast.Node);
-                node.* = .{ .binary_expr = .{ .op = op, .left = left, .right = right } };
+                node.* = .{ .binary_expr = .{ .op = op, .left = left, .right = right, .op_loc = op_loc } };
                 return node;
             },
             .dot => {

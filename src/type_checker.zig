@@ -6,6 +6,7 @@ const control_flow_rules = @import("control_flow_rules.zig");
 const contract_parser = @import("contract_parser.zig");
 const sublanguage_shader = @import("sublanguage_shader.zig");
 const check_hooks = @import("check_hooks.zig");
+const lexer = @import("lexer.zig");
 
 pub const TypeError = error{
     UndefinedVariable,
@@ -461,6 +462,10 @@ pub const TypeChecker = struct {
     injected_scope_bindings: []const InjectedScopeBinding,
     last_error: []const u8,
     last_error_buf: [1024]u8,
+    /// 109b: byte-offset location of the operator the last error
+    /// refers to, when known. Null when the error has no location
+    /// (synthetic node) or when setError (no loc) was used last.
+    last_error_loc: ?lexer.Token.Loc = null,
     // DEF-deep-copy: a named diagnostic recorded by a code generator
     // when it must refuse a shape the checker let through (a record
     // copy reaching a map/set field). The compile pipelines print it
@@ -552,8 +557,16 @@ pub const TypeChecker = struct {
     }
 
     pub fn setError(self: *TypeChecker, comptime fmt: []const u8, args: anytype) void {
+        self.last_error_loc = null;
         var fba = std.heap.FixedBufferAllocator.init(&self.last_error_buf);
         self.last_error = std.fmt.allocPrint(fba.allocator(), fmt, args) catch "Error formatting diagnostic";
+    }
+
+    /// 109b: like setError, but also records the source location the
+    /// diagnostic refers to (byte offsets). Pass null when unknown.
+    pub fn setErrorLoc(self: *TypeChecker, loc: ?lexer.Token.Loc, comptime fmt: []const u8, args: anytype) void {
+        self.setError(fmt, args);
+        self.last_error_loc = loc;
     }
 
     pub fn setCodegenDiag(self: *TypeChecker, comptime fmt: []const u8, args: anytype) void {
@@ -10855,7 +10868,7 @@ pub const TypeChecker = struct {
                         else => false,
                     };
                     if (always_true or always_false) {
-                        self.setError("UnsignedZeroComparison: comparison of unsigned `{s}` against literal 0 with `{s}` is always {s}; an unsigned value can never be negative, rewrite the counter as a signed integer (for example `let i = len(x) as i64`) or drop the comparison", .{ typeDesc(uty), @tagName(bin.op), if (always_true) "true" else "false" });
+                        self.setErrorLoc(bin.op_loc, "UnsignedZeroComparison: comparison of unsigned `{s}` against literal 0 with `{s}` is always {s}; an unsigned value can never be negative, rewrite the counter as a signed integer (for example `let i = len(x) as i64`) or drop the comparison", .{ typeDesc(uty), @tagName(bin.op), if (always_true) "true" else "false" });
                         return TypeError.UnsignedZeroComparison;
                     }
                 }

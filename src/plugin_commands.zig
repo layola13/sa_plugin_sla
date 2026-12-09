@@ -711,7 +711,19 @@ pub fn runSlaCommandImpl(
 
         stage_start = sio.nanoTimestamp();
         tc.checkProgram(specialized_prog) catch |err| {
-            try stderr.print("Type Check Error: failed to verify types: {s} ({})\n", .{ tc.last_error, err });
+            // 109b: print the recorded error location (byte offsets in the
+            // expanded source) as file:line:column when it is in range;
+            // otherwise keep the location-less form.
+            if (tc.last_error_loc) |loc| {
+                if (loc.start < expanded_content.len) {
+                    const pos = p.sourcePos(loc.start);
+                    try stderr.print("Type Check Error: failed to verify types: {s} ({}) at {s}:{}:{}\n", .{ tc.last_error, err, file, pos.line, pos.column });
+                } else {
+                    try stderr.print("Type Check Error: failed to verify types: {s} ({})\n", .{ tc.last_error, err });
+                }
+            } else {
+                try stderr.print("Type Check Error: failed to verify types: {s} ({})\n", .{ tc.last_error, err });
+            }
             return 1;
         };
         plugin_compile_options.slaProfileStage(stderr, profile, "check type check", stage_start);

@@ -764,6 +764,7 @@ pub const Monomorphizer = struct {
                         .left = new_left,
                         .right = new_right,
                         .from_unary_neg = bin.from_unary_neg,
+                        .op_loc = bin.op_loc,
                     },
                 };
                 return res;
@@ -2164,6 +2165,7 @@ pub const Monomorphizer = struct {
                         .left = spec_left,
                         .right = spec_right,
                         .from_unary_neg = bin.from_unary_neg,
+                        .op_loc = bin.op_loc,
                     },
                 };
                 return res;

@@ -247,6 +247,11 @@ pub const Codegen = struct {
     plan_closure_bindings: std.StringHashMap(*const ast.ClosureLiteral),
     closure_param_regs: std.StringHashMap([]const u8),
     stack_alloc_bindings: std.StringHashMap(void),
+    // DEF-SRET (eval): tuple-returning functions rewritten to a
+    // caller-slot (sret) ABI when every call site is an immediate
+    // destructure; computed once per generate().
+    sret_fns: std.StringHashMap(void),
+    current_sret: bool = false,
     // DEFECT-A F-form: value-aggregate bindings that received a true
     // stack home at their binding point (resolved register name -> home
     // cell register name). The home is an 8-byte stack_alloc cell whose
@@ -448,6 +453,7 @@ pub const Codegen = struct {
             .plan_closure_bindings = std.StringHashMap(*const ast.ClosureLiteral).init(allocator),
             .closure_param_regs = std.StringHashMap([]const u8).init(allocator),
             .stack_alloc_bindings = std.StringHashMap(void).init(allocator),
+            .sret_fns = std.StringHashMap(void).init(allocator),
             .aggregate_home_cells = std.StringHashMap([]const u8).init(allocator),
             .stack_alloc_ptr_bindings = std.StringHashMap(void).init(allocator),
             .addressable_bindings = std.StringHashMap(void).init(allocator),
@@ -5354,6 +5360,207 @@ pub const Codegen = struct {
         }
     }
 
+
+    const SretAnalysis = struct {
+        destructure_sites: std.StringHashMap(usize),
+        bad_sites: std.StringHashMap(void),
+    };
+
+    fn collectSretInBlock(self: *Codegen, an: *SretAnalysis, block: []const *ast.Node, in_closure: bool) CodegenError!void {
+        for (block) |stmt| try self.collectSretInNode(an, stmt, in_closure);
+    }
+
+    fn collectSretInNode(self: *Codegen, an: *SretAnalysis, node: *const ast.Node, in_closure: bool) CodegenError!void {
+        switch (node.*) {
+            .func_decl => |f| try self.collectSretInBlock(an, f.body, in_closure),
+            .test_decl => |td| try self.collectSretInBlock(an, td.body, in_closure),
+            .impl_decl => |i| for (i.methods) |method| try self.collectSretInNode(an, method, in_closure),
+            .overload_decl => |o| for (o.methods) |method| try self.collectSretInNode(an, method, in_closure),
+            .let_stmt => |let| try self.collectSretInNode(an, let.value, in_closure),
+            .let_else_stmt => |let| {
+                try self.collectSretInNode(an, let.value, in_closure);
+                try self.collectSretInBlock(an, let.else_block, in_closure);
+            },
+            .let_destructure_stmt => |let| {
+                if (let.value.* == .call_expr and !let.is_slice and !in_closure) {
+                    const call = &let.value.call_expr;
+                    if (call.associated_target == null and call.callee == null) {
+                        const resolved = self.tc.resolveFunctionAlias(call.func_name);
+                        const cur = an.destructure_sites.get(resolved) orelse 0;
+                        an.destructure_sites.put(resolved, cur + 1) catch return CodegenError.OutOfMemory;
+                        for (call.args) |arg| try self.collectSretInNode(an, arg, in_closure);
+                        return;
+                    }
+                }
+                try self.collectSretInNode(an, let.value, in_closure);
+            },
+            .const_stmt => |c| try self.collectSretInNode(an, c.value, in_closure),
+            .assign_stmt => |assign| {
+                try self.collectSretInNode(an, assign.target, in_closure);
+                try self.collectSretInNode(an, assign.value, in_closure);
+            },
+            .expr_stmt => |expr| try self.collectSretInNode(an, expr, in_closure),
+            .return_stmt => |ret| if (ret.value) |v| try self.collectSretInNode(an, v, in_closure),
+            .block_stmt => |blk| try self.collectSretInBlock(an, blk.body, in_closure),
+            .for_stmt => |fs| {
+                try self.collectSretInNode(an, fs.start, in_closure);
+                if (fs.end) |e| try self.collectSretInNode(an, e, in_closure);
+                try self.collectSretInBlock(an, fs.body, in_closure);
+            },
+            .while_stmt => |ws| {
+                try self.collectSretInNode(an, ws.cond, in_closure);
+                try self.collectSretInBlock(an, ws.body, in_closure);
+            },
+            .binary_expr => |bin| {
+                try self.collectSretInNode(an, bin.left, in_closure);
+                try self.collectSretInNode(an, bin.right, in_closure);
+            },
+            .call_expr => |call| {
+                const resolved = self.tc.resolveFunctionAlias(call.func_name);
+                an.bad_sites.put(resolved, {}) catch return CodegenError.OutOfMemory;
+                if (call.callee) |callee| try self.collectSretInNode(an, callee, in_closure);
+                for (call.args) |arg| try self.collectSretInNode(an, arg, in_closure);
+            },
+            .identifier => |name| {
+                an.bad_sites.put(name, {}) catch return CodegenError.OutOfMemory;
+            },
+            .field_expr => |field| try self.collectSretInNode(an, field.expr, in_closure),
+            .index_expr => |idx| {
+                try self.collectSretInNode(an, idx.target, in_closure);
+                try self.collectSretInNode(an, idx.index, in_closure);
+            },
+            .slice_expr => |sl| {
+                try self.collectSretInNode(an, sl.target, in_closure);
+                try self.collectSretInNode(an, sl.start, in_closure);
+                try self.collectSretInNode(an, sl.end, in_closure);
+            },
+            .struct_literal => |lit| {
+                for (lit.fields) |field| try self.collectSretInNode(an, field.value, in_closure);
+                if (lit.update_expr) |u| try self.collectSretInNode(an, u, in_closure);
+            },
+            .enum_literal => |lit| for (lit.fields) |field| try self.collectSretInNode(an, field.value, in_closure),
+            .tuple_literal => |lit| for (lit.elements) |e| try self.collectSretInNode(an, e, in_closure),
+            .array_literal => |lit| for (lit.elements) |e| try self.collectSretInNode(an, e, in_closure),
+            .repeat_array_literal => |lit| try self.collectSretInNode(an, lit.value, in_closure),
+            .borrow_expr => |b| try self.collectSretInNode(an, b.expr, in_closure),
+            .move_expr => |mv| try self.collectSretInNode(an, mv.expr, in_closure),
+            .deref_expr => |d| try self.collectSretInNode(an, d.expr, in_closure),
+            .cast_expr => |c| try self.collectSretInNode(an, c.expr, in_closure),
+            .await_expr => |a| try self.collectSretInNode(an, a.expr, in_closure),
+            .try_expr => |te| try self.collectSretInNode(an, te.expr, in_closure),
+            .unsafe_expr => |u| try self.collectSretInBlock(an, u.body, in_closure),
+            .closure_literal => |cl| try self.collectSretInNode(an, cl.body, true),
+            .if_expr => |ife| {
+                try self.collectSretInNode(an, ife.cond, in_closure);
+                if (ife.let_chain) |chain| for (chain) |cond| try self.collectSretInNode(an, cond.value, in_closure);
+                try self.collectSretInBlock(an, ife.then_block, in_closure);
+                if (ife.else_block) |eb| try self.collectSretInBlock(an, eb, in_closure);
+            },
+            .switch_expr => |swe| {
+                try self.collectSretInNode(an, swe.val, in_closure);
+                for (swe.cases) |cs| try self.collectSretInBlock(an, cs.body, in_closure);
+            },
+            .match_expr => |mat| {
+                try self.collectSretInNode(an, mat.val, in_closure);
+                for (mat.cases) |cs| {
+                    if (cs.guard) |g| try self.collectSretInNode(an, g, in_closure);
+                    try self.collectSretInBlock(an, cs.body, in_closure);
+                }
+            },
+            else => {},
+        }
+    }
+
+    // All returns in block must be tuple literals of matching arity.
+    fn sretReturnsOkBlock(block: []const *ast.Node, arity: usize, found: *bool, ok: *bool) void {
+        for (block) |stmt| {
+            switch (stmt.*) {
+                .return_stmt => |ret| {
+                    found.* = true;
+                    if (ret.value) |v| {
+                        if (v.* != .tuple_literal or v.tuple_literal.elements.len != arity) ok.* = false;
+                    } else {
+                        ok.* = false;
+                    }
+                },
+                .block_stmt => |blk| sretReturnsOkBlock(blk.body, arity, found, ok),
+                .for_stmt => |fs| sretReturnsOkBlock(fs.body, arity, found, ok),
+                .while_stmt => |ws| sretReturnsOkBlock(ws.body, arity, found, ok),
+                .let_else_stmt => |let| sretReturnsOkBlock(let.else_block, arity, found, ok),
+                .unsafe_expr => |u| sretReturnsOkBlock(u.body, arity, found, ok),
+                .if_expr => |ife| {
+                    sretReturnsOkBlock(ife.then_block, arity, found, ok);
+                    if (ife.else_block) |eb| sretReturnsOkBlock(eb, arity, found, ok);
+                },
+                .switch_expr => |swe| for (swe.cases) |cs| sretReturnsOkBlock(cs.body, arity, found, ok),
+                .match_expr => |mat| for (mat.cases) |cs| sretReturnsOkBlock(cs.body, arity, found, ok),
+                else => {},
+            }
+        }
+    }
+
+    fn computeSretEligible(self: *Codegen, program: *ast.Node) CodegenError!void {
+        self.sret_fns.clearRetainingCapacity();
+        var an = SretAnalysis{
+            .destructure_sites = std.StringHashMap(usize).init(self.allocator),
+            .bad_sites = std.StringHashMap(void).init(self.allocator),
+        };
+        defer an.destructure_sites.deinit();
+        defer an.bad_sites.deinit();
+        for (program.program.decls) |decl| {
+            switch (decl.*) {
+                .func_decl, .test_decl, .impl_decl, .overload_decl => try self.collectSretInNode(&an, decl, false),
+                else => {},
+            }
+        }
+        var fit = self.tc.funcs.iterator();
+        while (fit.next()) |entry| {
+            const key = entry.key_ptr.*;
+            const f = entry.value_ptr.*;
+            if (!std.mem.eql(u8, key, f.name)) continue;
+            if (f.ret_ty.* != .tuple or f.is_async or f.is_variadic) continue;
+            const arity = f.ret_ty.tuple.elems.len;
+            if (arity == 0) continue;
+            // Scalar-only tuples: owned aggregate elements (Vec /
+            // String / struct headers) keep the heap-shell ABI --
+            // their slot stores involve ownership transfer of the
+            // element buffers, which the sret copy does not model.
+            var all_scalar = true;
+            for (f.ret_ty.tuple.elems) |elem_ty| {
+                if (elem_ty.* != .primitive or elem_ty.primitive == .void_type or elem_ty.primitive == .va_list) {
+                    all_scalar = false;
+                }
+            }
+            if (!all_scalar) continue;
+            if ((an.destructure_sites.get(key) orelse 0) == 0) continue;
+            if (an.bad_sites.contains(key)) continue;
+            var disqualified = false;
+            var bit = an.bad_sites.keyIterator();
+            while (bit.next()) |bk| {
+                if (std.mem.eql(u8, self.tc.resolveFunctionAlias(bk.*), key)) {
+                    disqualified = true;
+                    break;
+                }
+            }
+            if (disqualified) continue;
+            var has_sibling = false;
+            var kit = self.tc.funcs.keyIterator();
+            while (kit.next()) |k2| {
+                if (!std.mem.eql(u8, k2.*, key) and std.mem.startsWith(u8, k2.*, key) and k2.*.len > key.len + 1 and std.mem.eql(u8, k2.*[key.len .. key.len + 2], "__")) {
+                    has_sibling = true;
+                    break;
+                }
+            }
+            if (has_sibling) continue;
+            if (f.body.len == 0 or f.body[f.body.len - 1].* != .return_stmt) continue;
+            var found = false;
+            var ok = true;
+            sretReturnsOkBlock(f.body, arity, &found, &ok);
+            if (!ok or !found) continue;
+            self.sret_fns.put(key, {}) catch return CodegenError.OutOfMemory;
+        }
+    }
+
     fn collectAssignedBindingsInNode(self: *Codegen, node: *const ast.Node) CodegenError!void {
         switch (node.*) {
             .func_decl => |f| try self.collectAssignedBindings(f.body),
@@ -7283,7 +7490,11 @@ pub const Codegen = struct {
     fn genTupleCopyValueInto(self: *Codegen, target: []const u8, source_reg: []const u8, ty: *const ast.Type) CodegenError!void {
         if (ty.* != .tuple) return CodegenError.CodegenError;
         const tuple = ty.tuple;
-        self.outPrint("    {s} = alloc {}\n", .{ target, tupleSize(tuple) }) catch return CodegenError.CodegenError;
+        // DEF-SRET: the "__sret" target is the caller-provided slot;
+        // it is already allocated (stack) by the caller.
+        if (!std.mem.eql(u8, target, "__sret")) {
+            self.outPrint("    {s} = alloc {}\n", .{ target, tupleSize(tuple) }) catch return CodegenError.CodegenError;
+        }
         for (tuple.elems, 0..) |elem_ty, i| {
             const layout = tupleFieldLayout(tuple, i) orelse return CodegenError.CodegenError;
             const elem_reg = try self.newTmp();
@@ -11083,6 +11294,7 @@ pub const Codegen = struct {
         self.global_scalar_consts.clearRetainingCapacity();
         self.use_plain_time_sleep_ms_abi = programSupportsPlainTimeSleepMsAbi(program);
         try self.collectThreadSpawnHelpers(program);
+        try self.computeSretEligible(program);
 
         // Struct layouts are compile-time Sla metadata. The generated SA uses
         // flattened stack offsets directly because SA rejects brace layouts.
@@ -11548,6 +11760,9 @@ pub const Codegen = struct {
         const prev_variadic_list = self.current_variadic_list;
         self.current_variadic_list = null;
         defer self.current_variadic_list = prev_variadic_list;
+        const prev_sret = self.current_sret;
+        self.current_sret = self.sret_fns.contains(name);
+        defer self.current_sret = prev_sret;
         self.current_async = f.is_async;
         self.current_async_return_ty = if (f.is_async) f.ret_ty else null;
         self.current_fn_ret_ty = f.ret_ty;
@@ -11630,6 +11845,11 @@ pub const Codegen = struct {
         defer self.allocator.free(lowered_name);
         self.outPrint("@{s}(", .{lowered_name}) catch return CodegenError.CodegenError;
         var printed_params: usize = 0;
+        if (self.current_sret) {
+            // DEF-SRET: caller-provided result slot (borrowed ptr).
+            self.outPrint("&__sret: ptr", .{}) catch return CodegenError.CodegenError;
+            printed_params = 1;
+        }
         for (f.params) |p| {
             // The VaList parameter of a variadic definition is not an SA
             // parameter: the SA header carries the trailing `...` marker
@@ -11652,7 +11872,7 @@ pub const Codegen = struct {
         if (f.is_variadic) self.outPrint(", ...", .{}) catch return CodegenError.CodegenError;
         const async_return_plan = lowering_rules.planAsyncFunctionReturn(f.*, try self.makeAbiPtrType());
         const ret_type_str = abiReturnTypeString(async_return_plan.abi_ret_ty);
-        if (isVoidType(f.ret_ty) and !f.is_async) {
+        if (self.current_sret or (isVoidType(f.ret_ty) and !f.is_async)) {
             self.outPrint("):\n", .{}) catch return CodegenError.CodegenError;
         } else {
             self.outPrint(") -> {s}:\n", .{ret_type_str}) catch return CodegenError.CodegenError;
@@ -18212,7 +18432,59 @@ pub const Codegen = struct {
                         return;
                     }
                 }
-                const value_reg = try self.genExpr(let.value, hoisted_allocs);
+                var sret_slot: ?[]const u8 = null;
+                const value_reg = blk: {
+                    // DEF-SRET: eligible callee -- stack slot + void call.
+                    if (let.value.* == .call_expr) {
+                        const scall = &let.value.call_expr;
+                        if (scall.associated_target == null and scall.callee == null) {
+                            const sresolved = self.tc.resolveFunctionAlias(scall.func_name);
+                            if (self.sret_fns.contains(sresolved)) {
+                                if (self.tc.funcs.get(sresolved)) |sfunc| {
+                                    const svty = self.tc.expr_types.get(let.value) orelse return CodegenError.CodegenError;
+                                    if (svty.* == .tuple) {
+                                        const slot = try self.newTmp();
+                                        self.outPrint("    {s} = stack_alloc {}\n", .{ slot, tupleSize(svty.tuple) }) catch return CodegenError.CodegenError;
+                                        self.stack_alloc_ptr_bindings.put(slot, {}) catch return CodegenError.OutOfMemory;
+                                        var sarg_regs = std.array_list.Managed([]const u8).init(self.allocator);
+                                        defer sarg_regs.deinit();
+                                        var sarg_release_regs = std.array_list.Managed(?[]const u8).init(self.allocator);
+                                        defer sarg_release_regs.deinit();
+                                        var sarg_consume_regs = std.array_list.Managed([]const u8).init(self.allocator);
+                                        defer sarg_consume_regs.deinit();
+                                        for (scall.args, 0..) |arg, i| {
+                                            const sibling_mark = try self.pushCallSiblingArgExprs(scall.args, i);
+                                            defer self.popExprLaterNodesTo(sibling_mark);
+                                            if (i < sfunc.params.len) {
+                                                const lowered_arg = try self.genPlannedCallArg(arg, hoisted_allocs, .{
+                                                    .param = sfunc.params[i],
+                                                    .arg_index = i,
+                                                });
+                                                sarg_regs.append(lowered_arg.reg) catch return CodegenError.OutOfMemory;
+                                                try self.appendLoweredCallArgCleanups(&sarg_release_regs, &sarg_consume_regs, lowered_arg);
+                                                continue;
+                                            }
+                                            const lowered_arg = try self.genPlannedCallArg(arg, hoisted_allocs, .{});
+                                            sarg_regs.append(lowered_arg.reg) catch return CodegenError.OutOfMemory;
+                                            try self.appendLoweredCallArgCleanups(&sarg_release_regs, &sarg_consume_regs, lowered_arg);
+                                        }
+                                        const slowered_name = try self.loweredFuncSymbol(sresolved);
+                                        defer self.allocator.free(slowered_name);
+                                        self.outPrint("    call @{s}(&{s}", .{ slowered_name, slot }) catch return CodegenError.CodegenError;
+                                        for (sarg_regs.items) |ar| {
+                                            self.outPrint(", {s}", .{ar}) catch return CodegenError.CodegenError;
+                                        }
+                                        self.outPrint(")\n", .{}) catch return CodegenError.CodegenError;
+                                        try self.emitLoweredCallArgCleanups(sarg_release_regs.items, sarg_consume_regs.items);
+                                        sret_slot = slot;
+                                        break :blk slot;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    break :blk try self.genExpr(let.value, hoisted_allocs);
+                };
                 const value_ty = self.tc.expr_types.get(let.value) orelse return CodegenError.CodegenError;
                 if (let.is_slice) {
                     const elem_ty = if (arrayType(value_ty)) |arr| arr.elem else if (sliceElementType(value_ty)) |elem| elem else return CodegenError.CodegenError;
@@ -18301,7 +18573,30 @@ pub const Codegen = struct {
                     // Fresh temps and moved (non-Copy) roots keep the
                     // release settlement.
                     const copy_root = let.value.* == .identifier and value_ty.* == .tuple and self.typeIsCopyBinding(value_ty);
-                    if (!copy_root) try self.emitRelease(value_reg);
+                    if (!copy_root) {
+                        // DEF-TUPLE-SHELL-FREE (eval fix #2): a call result's
+                        // tuple shell is a heap `alloc` block, but the
+                        // provenance-gated `!value_reg` release emits
+                        // nothing for call results in the LLVM/C backends
+                        // (is_malloc is never seeded for CALL dsts), so the
+                        // shell leaked once per destructure. Replace the
+                        // release with an explicit @sa_mem_free call for
+                        // call-result shells (the Referee rejects a `!`
+                        // after the consuming free, so emitRelease's `!`
+                        // must not follow); consumed bookkeeping mirrors
+                        // emitRelease's settlement for a fresh temp.
+                        if (sret_slot) |slot| {
+                            // Stack slot: frame-scoped, no release
+                            // (explicit ! on stack_alloc traps
+                            // StackEscape in the referee).
+                            _ = slot;
+                        } else if (let.value.* == .call_expr) {
+                            self.outPrint("    call @sa_mem_free(^{s})\n", .{value_reg}) catch return CodegenError.CodegenError;
+                            self.consumed_bindings.put(value_reg, {}) catch return CodegenError.OutOfMemory;
+                        } else {
+                            try self.emitRelease(value_reg);
+                        }
+                    }
                 } else if (callArgNeedsRelease(let.value)) {
                     try self.emitRelease(value_reg);
                 }
@@ -18730,7 +19025,9 @@ pub const Codegen = struct {
                         try self.genRawPointerStringLiteralArg(v.literal.string_val)
                     else if (v.* == .tuple_literal and self.current_fn_ret_ty != null and self.current_fn_ret_ty.?.* == .tuple and self.current_fn_ret_ty.?.tuple.elems.len == v.tuple_literal.elements.len)
                         blk: {
-                            const tuple_reg = try self.newTmp();
+                            // DEF-SRET: eligible functions store fields
+                            // straight into the caller's slot.
+                            const tuple_reg: []const u8 = if (self.current_sret) "__sret" else try self.newTmp();
                             try self.genTupleLiteralInto(tuple_reg, &v.tuple_literal, self.current_fn_ret_ty, hoisted_allocs);
                             break :blk tuple_reg;
                         }
@@ -18745,6 +19042,7 @@ pub const Codegen = struct {
                     // the function's declared return width (locally
                     // known in every mode, records or not).
                     if (val_reg) |vr| {
+                        if (!self.current_sret) {
                         val_reg = try self.canonicalizeReturnValue(v, vr, self.current_fn_ret_ty);
                         if (!std.mem.eql(u8, val_reg.?, vr)) {
                             // The wrap materialised a fresh temp and
@@ -18763,6 +19061,7 @@ pub const Codegen = struct {
                             } else if (v.* == .move_expr and v.move_expr.expr.* == .identifier) {
                                 copied_result_source = v.move_expr.expr.identifier;
                             }
+                        }
                         }
                     }
                 }
@@ -18879,7 +19178,15 @@ pub const Codegen = struct {
                 }
                 try self.emitVaEndIfVariadic();
                 if (val_reg) |vr| {
-                    self.outPrint("    return {s}\n", .{vr}) catch return CodegenError.CodegenError;
+                    if (self.current_sret) {
+                        // Borrowed slot param must be retired before
+                        // exit or the referee reports it live
+                        // (MemoryLeak on the Composite param).
+                        self.outPrint("    !__sret\n", .{}) catch return CodegenError.CodegenError;
+                        self.outPrint("    return\n", .{}) catch return CodegenError.CodegenError;
+                    } else {
+                        self.outPrint("    return {s}\n", .{vr}) catch return CodegenError.CodegenError;
+                    }
                 } else {
                     self.outPrint("    return\n", .{}) catch return CodegenError.CodegenError;
                 }
@@ -19852,7 +20159,10 @@ pub const Codegen = struct {
         }
         const tuple = ast.TupleType{ .elems = try elems.toOwnedSlice() };
 
-        self.outPrint("    {s} = alloc {}\n", .{ target, tupleSize(tuple) }) catch return CodegenError.CodegenError;
+        // DEF-SRET: "__sret" target is the caller-provided slot.
+        if (!std.mem.eql(u8, target, "__sret")) {
+            self.outPrint("    {s} = alloc {}\n", .{ target, tupleSize(tuple) }) catch return CodegenError.CodegenError;
+        }
         for (lit.elements, 0..) |elem, i| {
             const layout = tupleFieldLayout(tuple, i) orelse return CodegenError.CodegenError;
             const elem_expected: ?*const ast.Type = if (use_expected) tuple.elems[i] else null;

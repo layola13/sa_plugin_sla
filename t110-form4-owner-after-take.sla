@@ -1,0 +1,49 @@
+@import "sa_std/vec.sa"
+@import "sa_std/core/box.sa"
+
+// (cxlviii) DEF-TAKE-REPLACE form 4: gserver.sla sweep shape -- take a
+// pointer field out of a borrowed owner (`let job = (*dc).job`), take
+// another pointer field out of that owner (`let req = (*job).req`),
+// then use the whole owner (`consume_job(job)` / `Box::from_raw(job)`).
+// A take leaves the source slot defaulted/initialized, so the owner is
+// still whole and must not trip the partial-move UseAfterMove check.
+struct CmdReq {
+    batch: Vec<u8>,
+}
+
+struct ConnJob {
+    req: *CmdReq,
+    exited: bool,
+}
+
+struct DriverConn {
+    job: *ConnJob,
+    goroutine_gone: bool,
+}
+
+fn consume_job(job: *ConnJob) -> void {
+    if (*job).exited { return; };
+}
+
+fn sweep(dc: *DriverConn) -> void {
+    let job = (*dc).job;
+    if (*job).exited || (*dc).goroutine_gone {
+        let req = (*job).req;
+        // whole-owner use after the field take: legal with take/replace
+        consume_job(job);
+        let dc_box = unsafe { Box::from_raw(dc) };
+        let cj_box = unsafe { Box::from_raw(job) };
+        let req_box = unsafe { Box::from_raw(req) };
+        !dc_box;
+        !cj_box;
+        !req_box;
+    };
+}
+
+fn main() -> i32 {
+    let req = Box::into_raw(Box::new(CmdReq { batch: Vec::new() }));
+    let job = Box::into_raw(Box::new(ConnJob { req: req, exited: true }));
+    let dc = Box::into_raw(Box::new(DriverConn { job: job, goroutine_gone: false }));
+    sweep(dc);
+    return 0;
+}

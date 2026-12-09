@@ -1,0 +1,26 @@
+@import "sa_std/vec.sa"
+
+// (cxlviii) negative control for form 4: a field is taken out of an
+// owned owner WITHOUT a default value written back. The whole owner is
+// genuinely partially moved and must stay rejected -- the take/replace
+// fix is not a blanket suppression of UseAfterMove.
+struct CmdReq {
+    batch: Vec<u8>,
+}
+
+struct ConnJob {
+    req: CmdReq,
+    exited: bool,
+}
+
+fn use_job(job: ConnJob) -> i32 {
+    if job.exited { return 1; };
+    return len(job.req.batch) as i32;
+}
+
+fn main() -> i32 {
+    let job = ConnJob { req: CmdReq { batch: vec(1u8) }, exited: false };
+    let taken = job.req;
+    // no default restored: owner is a true partial move
+    return use_job(job);
+}

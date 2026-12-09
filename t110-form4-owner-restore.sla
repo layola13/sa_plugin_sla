@@ -1,0 +1,28 @@
+@import "sa_std/vec.sa"
+
+// (cxlviii) DEF-TAKE-REPLACE form 4: an owned owner loses a field to a
+// by-value take, gets a fresh default written back into that slot, and
+// is then used as a whole. The take/replace contract says the owner is
+// whole again after the default store, so the partial-move UseAfterMove
+// must not fire. This is gserver.sla's job shape reduced to its essence.
+struct CmdReq {
+    batch: Vec<u8>,
+}
+
+struct ConnJob {
+    req: CmdReq,
+    exited: bool,
+}
+
+fn use_job(job: ConnJob) -> i32 {
+    if job.exited { return 1; };
+    return len(job.req.batch) as i32;
+}
+
+fn main() -> i32 {
+    let job = ConnJob { req: CmdReq { batch: vec(1u8) }, exited: false };
+    let taken = job.req;
+    // replace the taken field with a fresh default: owner is whole again
+    job.req = CmdReq { batch: Vec::new() };
+    return use_job(job);
+}

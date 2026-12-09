@@ -41,6 +41,8 @@ const writeCommandHelp = plugin_cli.writeCommandHelp;
 const parseSlaCliOptionsFrom = plugin_cli.parseSlaCliOptionsFrom;
 const parseSlaCliOptions = plugin_cli.parseSlaCliOptions;
 const hasNoCacheArg = plugin_cli.hasNoCacheArg;
+const hasJsonArg = plugin_cli.hasJsonArg;
+const hasErrorFormatJsonArg = plugin_cli.hasErrorFormatJsonArg;
 const saTestFilterFromArgs = plugin_cli.saTestFilterFromArgs;
 const defaultOutputPath = plugin_sab_paths.defaultOutputPath;
 const managedSabPath = plugin_sab_paths.managedSabPath;
@@ -11693,6 +11695,38 @@ test "sla --no-cache flag parses before and after the source file" {
     try std.testing.expectEqual(@as(usize, 2), argv.items.len);
     try std.testing.expectEqualStrings("-o", argv.items[0]);
     try std.testing.expectEqualStrings("app", argv.items[1]);
+}
+
+test "sla --json / --error-format=json flag parses before and after the source file" {
+    // Before the source file: the pre-source parse consumes it.
+    const before = try parseSlaCliOptionsFrom(&.{ "sa", "sla", "check", "--json", "main.sla" }, "check", 3);
+    try std.testing.expect(before.json);
+    try std.testing.expectEqualStrings("main.sla", before.source_file.?);
+
+    const before_ef = try parseSlaCliOptionsFrom(&.{ "sa", "sla", "check", "--error-format=json", "main.sla" }, "check", 3);
+    try std.testing.expect(before_ef.error_format_json);
+
+    const before_ef_spaced = try parseSlaCliOptionsFrom(&.{ "sa", "sla", "check", "--error-format", "json", "main.sla" }, "check", 3);
+    try std.testing.expect(before_ef_spaced.error_format_json);
+
+    // After the source file: it lands in the passthrough, where the
+    // command re-reads it via hasJsonArg / hasErrorFormatJsonArg.
+    const after = try parseSlaCliOptionsFrom(&.{ "sa", "sla", "check", "main.sla", "--json" }, "check", 3);
+    try std.testing.expect(!after.json);
+    try std.testing.expect(hasJsonArg(&.{ "main.sla", "--json" }));
+    try std.testing.expect(hasErrorFormatJsonArg(&.{ "main.sla", "--error-format=json" }));
+    try std.testing.expect(hasErrorFormatJsonArg(&.{ "main.sla", "--error-format", "json" }));
+    try std.testing.expect(!hasJsonArg(&.{"--release-fast"}));
+    try std.testing.expect(!hasErrorFormatJsonArg(&.{ "--error-format", "text" }));
+
+    // Absent everywhere: off.
+    const absent = try parseSlaCliOptionsFrom(&.{ "sa", "sla", "check", "main.sla" }, "check", 3);
+    try std.testing.expect(!absent.json);
+    try std.testing.expect(!absent.error_format_json);
+
+    // Other commands do not consume --json: it stays passthrough.
+    const build = try parseSlaCliOptionsFrom(&.{ "sa", "sla", "build", "--json", "main.sla" }, "build", 3);
+    try std.testing.expect(!build.json);
 }
 
 test "sla --no-cache bypasses a poisoned freshness gate entry" {

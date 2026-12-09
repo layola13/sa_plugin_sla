@@ -43,6 +43,8 @@ const parseSlaCliOptions = plugin_cli.parseSlaCliOptions;
 const parseSlaCliOptionsFrom = plugin_cli.parseSlaCliOptionsFrom;
 const parseTestBackendFromArgs = plugin_cli.parseTestBackendFromArgs;
 const hasNoCacheArg = plugin_cli.hasNoCacheArg;
+const hasJsonArg = plugin_cli.hasJsonArg;
+const hasErrorFormatJsonArg = plugin_cli.hasErrorFormatJsonArg;
 const hasNoIncrementalArg = plugin_cli.hasNoIncrementalArg;
 const TestBackend = plugin_cli.TestBackend;
 const effectiveTestBackend = plugin_cli.effectiveTestBackend;
@@ -74,6 +76,13 @@ fn buildExeCompileOptions() plugin_compile_options.SlaCompileOptions {
 /// they land in the host passthrough).
 fn noCacheFor(options: plugin_cli.SlaCliOptions, extra_args: []const []const u8) bool {
     return options.no_cache or hasNoCacheArg(extra_args);
+}
+
+/// `--json` / `--error-format=json` for one invocation: the
+/// pre-source parse plus any post-source occurrence (users write
+/// flags after the file, where they land in the host passthrough).
+fn jsonErrorsFor(options: plugin_cli.SlaCliOptions, extra_args: []const []const u8) bool {
+    return options.json or options.error_format_json or hasJsonArg(extra_args) or hasErrorFormatJsonArg(extra_args);
 }
 
 /// Pass the cache-off intent to the host build/test subprocess: the
@@ -714,13 +723,29 @@ pub fn runSlaCommandImpl(
             // 109b: print the recorded error location (byte offsets in the
             // expanded source) as file:line:column when it is in range;
             // otherwise keep the location-less form.
+            var line: ?usize = null;
+            var column: ?usize = null;
             if (tc.last_error_loc) |loc| {
                 if (loc.start < expanded_content.len) {
                     const pos = p.sourcePos(loc.start);
-                    try stderr.print("Type Check Error: failed to verify types: {s} ({}) at {s}:{}:{}\n", .{ tc.last_error, err, file, pos.line, pos.column });
-                } else {
-                    try stderr.print("Type Check Error: failed to verify types: {s} ({})\n", .{ tc.last_error, err });
+                    line = pos.line;
+                    column = pos.column;
                 }
+            }
+            if (jsonErrorsFor(options, args[options.passthrough_start..])) {
+                const diag = .{
+                    .code = @errorName(err),
+                    .message = tc.last_error,
+                    .file = file,
+                    .line = line,
+                    .column = column,
+                };
+                const json_bytes = try std.json.Stringify.valueAlloc(allocator, diag, .{});
+                defer allocator.free(json_bytes);
+                try stderr.writeAll(json_bytes);
+                try stderr.writeByte('\n');
+            } else if (line) |ln| {
+                try stderr.print("Type Check Error: failed to verify types: {s} ({}) at {s}:{}:{}\n", .{ tc.last_error, err, file, ln, column.? });
             } else {
                 try stderr.print("Type Check Error: failed to verify types: {s} ({})\n", .{ tc.last_error, err });
             }
@@ -728,7 +753,15 @@ pub fn runSlaCommandImpl(
         };
         plugin_compile_options.slaProfileStage(stderr, profile, "check type check", stage_start);
 
-        try stdout.print("Sla Compiler: Successfully parsed and verified syntax and types of {s}.\n", .{file});
+        if (jsonErrorsFor(options, args[options.passthrough_start..])) {
+            const ok = .{ .ok = true, .file = file };
+            const json_bytes = try std.json.Stringify.valueAlloc(allocator, ok, .{});
+            defer allocator.free(json_bytes);
+            try stdout.writeAll(json_bytes);
+            try stdout.writeByte('\n');
+        } else {
+            try stdout.print("Sla Compiler: Successfully parsed and verified syntax and types of {s}.\n", .{file});
+        }
         return 0;
     } else if (std.mem.eql(u8, cmd, "test")) {
         const options = parseSlaCliOptions(args, cmd) catch {

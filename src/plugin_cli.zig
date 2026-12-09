@@ -20,6 +20,13 @@ pub const SlaCliOptions = struct {
     /// source file land in the passthrough instead; use
     /// `hasNoCacheArg` on those.
     no_cache: bool = false,
+    /// `--json` seen before the source file. Flags after the
+    /// source file land in the passthrough instead; use
+    /// `hasJsonArg` on those. (check only.)
+    json: bool = false,
+    /// `--error-format=json` seen before the source file; same
+    /// passthrough caveat as `json`. (check only.)
+    error_format_json: bool = false,
     /// Requested compiler backend (`--test-backend`); `.auto` is the
     /// default policy and resolves via `effectiveTestBackend`.
     test_backend: TestBackend = .auto,
@@ -92,6 +99,27 @@ pub fn appendBackendStrippedPassthrough(argv: *std.array_list.Managed([]const u8
 pub fn hasNoCacheArg(args: []const []const u8) bool {
     for (args) |arg| {
         if (std.mem.eql(u8, arg, "--no-cache")) return true;
+    }
+    return false;
+}
+
+/// True when `args` carry `--json` (exact match). Same
+/// post-source passthrough caveat as `hasNoCacheArg`.
+pub fn hasJsonArg(args: []const []const u8) bool {
+    for (args) |arg| {
+        if (std.mem.eql(u8, arg, "--json")) return true;
+    }
+    return false;
+}
+
+/// True when `args` carry `--error-format=json` or
+/// `--error-format json` (exact matches). Same post-source
+/// passthrough caveat as `hasNoCacheArg`.
+pub fn hasErrorFormatJsonArg(args: []const []const u8) bool {
+    var idx: usize = 0;
+    while (idx < args.len) : (idx += 1) {
+        if (std.mem.eql(u8, args[idx], "--error-format=json")) return true;
+        if (std.mem.eql(u8, args[idx], "--error-format") and idx + 1 < args.len and std.mem.eql(u8, args[idx + 1], "json")) return true;
     }
     return false;
 }
@@ -413,7 +441,7 @@ pub fn commandUsage(command: []const u8) []const u8 {
     if (std.mem.eql(u8, command, "sab build")) return "usage: sa sla sab build [file] [-p <package>] [--out <file.sab>]\n       sa slab build [file] [-p <package>] [--out <file.sab>]\n";
     if (std.mem.eql(u8, command, "sab workspace")) return "usage: sa sla sab workspace [-p <package>] [--sab-out <file.sab>] [sa-build-exe-options...]\n       sa slab workspace [-p <package>] [--sab-out <file.sab>] [sa-build-exe-options...]\n";
     if (std.mem.eql(u8, command, "sab disasm")) return "usage: sa sla sab disasm <file.sab> [--out <file.sa>]\n       sa slab disasm <file.sab> [--out <file.sa>]\n";
-    if (std.mem.eql(u8, command, "check")) return "usage: sa sla check [file] [-p <package>]\n";
+    if (std.mem.eql(u8, command, "check")) return "usage: sa sla check [file] [-p <package>] [--json|--error-format=json]\n";
     if (std.mem.eql(u8, command, "test")) return "usage: sa sla test [file] [-p <package>] [--test-backend auto|sab|sa] [sa-test-options...]\n";
     if (std.mem.eql(u8, command, "lint")) return "usage: sa sla lint <file-or-dir>... [--strict] [--max-lines <N>]\n";
     return "usage: sla <command> [options]\n       sa sla <command> [options]\n";
@@ -471,6 +499,10 @@ pub fn writeCommandHelp(writer: *std.Io.Writer, command: []const u8) !void {
         }
         try writer.writeAll("  --no-cache              Bypass every SLA cache for this run: the freshness gate\n");
         try writer.writeAll("                          and .sla-cache indexes are not read; host builds also get --no-incremental\n");
+        if (std.mem.eql(u8, command, "check")) {
+            try writer.writeAll("  --json                  Emit machine-readable JSON diagnostics on failure\n");
+            try writer.writeAll("  --error-format=json     Same as --json\n");
+        }
         if (std.mem.eql(u8, command, "sab build")) {
             try writer.writeAll("  -o, --out <file.sab>    Also write SAB output file; default uses .sla-cache/sab/\n");
         }
@@ -505,6 +537,20 @@ pub fn parseSlaCliOptionsFrom(args: []const []const u8, command: []const u8, sta
         }
         if (std.mem.eql(u8, arg, "--no-cache")) {
             options.no_cache = true;
+            continue;
+        }
+        if (std.mem.eql(u8, command, "check") and std.mem.eql(u8, arg, "--json")) {
+            options.json = true;
+            continue;
+        }
+        if (std.mem.eql(u8, command, "check") and std.mem.eql(u8, arg, "--error-format=json")) {
+            options.error_format_json = true;
+            continue;
+        }
+        if (std.mem.eql(u8, command, "check") and std.mem.eql(u8, arg, "--error-format")) {
+            idx += 1;
+            if (idx >= args.len) return error.InvalidFormat;
+            if (std.mem.eql(u8, args[idx], "json")) options.error_format_json = true;
             continue;
         }
         if (commandSelectsTestBackend(command) and std.mem.startsWith(u8, arg, "--test-backend=")) {

@@ -9833,6 +9833,104 @@ pub const TypeChecker = struct {
         }
     }
 
+    // CB-1 (DEF-SLA-FIELD-MOVE-BRANCH): branch-scoped field place tracking.
+    //
+    // `field_moves`, `pending_field_moves` and `field_borrows` are flat
+    // lists that used to survive an if/else merge untouched: a move
+    // committed in a terminating `then` branch (e.g. `return Big{...q.mag}`)
+    // leaked into the fall-through path, so a later use of the same field
+    // was rejected as UseAfterMove even though the move can only happen on
+    // the dead path. Snapshot the three lists at a branch boundary and
+    // merge them with exactly the action the symbol states use
+    // (control_flow_rules.planBranchStateMerge):
+    //   .restore_pre  -- both branches terminate: drop both branches' entries.
+    //   .restore_else -- then terminates: keep only the else branch's entries.
+    //   .restore_then -- else terminates: keep only the then branch's entries.
+    //   .keep_current -- both branches live: union (a place moved or
+    //                    borrowed in either live branch stays recorded,
+    //                    matching the symbol-state phi rule that marks a
+    //                    binding consumed when the branches disagree).
+    const BranchPlaceLens = struct {
+        moves: usize,
+        pending: usize,
+        borrows: usize,
+    };
+
+    fn snapshotBranchPlaceLens(self: *TypeChecker) BranchPlaceLens {
+        return .{
+            .moves = self.field_moves.items.len,
+            .pending = self.pending_field_moves.items.len,
+            .borrows = self.field_borrows.items.len,
+        };
+    }
+
+    fn truncateBranchPlaces(self: *TypeChecker, lens: BranchPlaceLens) void {
+        self.field_moves.shrinkRetainingCapacity(lens.moves);
+        self.pending_field_moves.shrinkRetainingCapacity(lens.pending);
+        self.field_borrows.shrinkRetainingCapacity(lens.borrows);
+    }
+
+    fn fieldMoveRecorded(moves: []const FieldMove, entry: FieldMove) bool {
+        for (moves) |m| {
+            if (m.root_uid == entry.root_uid and fieldPlacesIdentical(m.place, entry.place)) return true;
+        }
+        return false;
+    }
+
+    fn fieldBorrowRecorded(borrows: []const FieldBorrow, entry: FieldBorrow) bool {
+        for (borrows) |b| {
+            if (std.mem.eql(u8, b.borrower, entry.borrower) and fieldPlacesIdentical(b.place, entry.place)) return true;
+        }
+        return false;
+    }
+
+    /// Merge branch-local field place entries after an if/else. `pre` is
+    /// the snapshot taken before the then branch; `then_moves`,
+    /// `then_pending` and `then_borrows` are copies of the entries the
+    /// then branch added. On entry the lists hold the pre-branch entries
+    /// plus the else branch's entries.
+    fn mergeBranchPlaces(
+        self: *TypeChecker,
+        pre: BranchPlaceLens,
+        then_moves: []const FieldMove,
+        then_pending: []const FieldMove,
+        then_borrows: []const FieldBorrow,
+        action: control_flow_rules.BranchStateMergeAction,
+    ) TypeError!void {
+        switch (action) {
+            .restore_pre => self.truncateBranchPlaces(pre),
+            .restore_else => {},
+            .restore_then => {
+                self.truncateBranchPlaces(pre);
+                try self.field_moves.appendSlice(then_moves);
+                try self.pending_field_moves.appendSlice(then_pending);
+                try self.field_borrows.appendSlice(then_borrows);
+            },
+            .keep_current => {
+                // Snapshot the else branch's entries before truncating.
+                const else_moves = try self.allocator.dupe(FieldMove, self.field_moves.items[pre.moves..]);
+                defer self.allocator.free(else_moves);
+                const else_pending = try self.allocator.dupe(FieldMove, self.pending_field_moves.items[pre.pending..]);
+                defer self.allocator.free(else_pending);
+                const else_borrows = try self.allocator.dupe(FieldBorrow, self.field_borrows.items[pre.borrows..]);
+                defer self.allocator.free(else_borrows);
+                self.truncateBranchPlaces(pre);
+                try self.field_moves.appendSlice(then_moves);
+                try self.pending_field_moves.appendSlice(then_pending);
+                try self.field_borrows.appendSlice(then_borrows);
+                for (else_moves) |entry| {
+                    if (!fieldMoveRecorded(self.field_moves.items, entry)) try self.field_moves.append(entry);
+                }
+                for (else_pending) |entry| {
+                    if (!fieldMoveRecorded(self.pending_field_moves.items, entry)) try self.pending_field_moves.append(entry);
+                }
+                for (else_borrows) |entry| {
+                    if (!fieldBorrowRecorded(self.field_borrows.items, entry)) try self.field_borrows.append(entry);
+                }
+            },
+        }
+    }
+
     fn mergeMultiBranchScopeStates(
         self: *TypeChecker,
         scope: *Scope,
@@ -13555,6 +13653,14 @@ pub const TypeChecker = struct {
                 if (ife.let_chain) |chain| {
                     var saved_states = try self.saveScopeStates(scope);
                     defer saved_states.deinit();
+                    // CB-1: snapshot field place tracking at the branch boundary.
+                    const pre_places = self.snapshotBranchPlaceLens();
+                    var then_moves = std.array_list.Managed(FieldMove).init(self.allocator);
+                    defer then_moves.deinit();
+                    var then_pending = std.array_list.Managed(FieldMove).init(self.allocator);
+                    defer then_pending.deinit();
+                    var then_borrows = std.array_list.Managed(FieldBorrow).init(self.allocator);
+                    defer then_borrows.deinit();
 
                     const chain_scope = try Scope.init(self.allocator, scope);
                     try self.scope_pool.append(chain_scope);
@@ -13569,6 +13675,12 @@ pub const TypeChecker = struct {
                     var then_states = try self.saveScopeStates(scope);
                     defer then_states.deinit();
                     self.restoreScopeStates(scope, &saved_states);
+                    // CB-1: keep the then branch's place entries aside, then
+                    // roll the flat lists back so the else check starts clean.
+                    try then_moves.appendSlice(self.field_moves.items[pre_places.moves..]);
+                    try then_pending.appendSlice(self.pending_field_moves.items[pre_places.pending..]);
+                    try then_borrows.appendSlice(self.field_borrows.items[pre_places.borrows..]);
+                    self.truncateBranchPlaces(pre_places);
 
                     if (ife.else_block) |eb| {
                         _ = try self.checkBlock(eb, scope, scope.lookup("return_ty_sentinel").?.ty, null, self.current_loop_scope);
@@ -13578,6 +13690,7 @@ pub const TypeChecker = struct {
                         blockTerminates(ife.then_block),
                         if (ife.else_block) |eb| blockTerminates(eb) else false,
                     );
+                    try self.mergeBranchPlaces(pre_places, then_moves.items, then_pending.items, then_borrows.items, merge_action);
                     switch (merge_action) {
                         .restore_pre => self.restoreScopeStates(scope, &saved_states),
                         .restore_then => self.restoreScopeStates(scope, &then_states),
@@ -13652,6 +13765,14 @@ pub const TypeChecker = struct {
                 }
 
                 // For branching, save active symbols and states
+                // CB-1: snapshot field place tracking at the branch boundary.
+                const pre_places = self.snapshotBranchPlaceLens();
+                var then_moves = std.array_list.Managed(FieldMove).init(self.allocator);
+                defer then_moves.deinit();
+                var then_pending = std.array_list.Managed(FieldMove).init(self.allocator);
+                defer then_pending.deinit();
+                var then_borrows = std.array_list.Managed(FieldBorrow).init(self.allocator);
+                defer then_borrows.deinit();
                 var saved_states = std.StringHashMap(ValueState).init(self.allocator);
                 defer saved_states.deinit();
 
@@ -13679,6 +13800,13 @@ pub const TypeChecker = struct {
                     curr = s.parent;
                 }
 
+                // CB-1: keep the then branch's place entries aside, then
+                // roll the flat lists back so the else check starts clean.
+                try then_moves.appendSlice(self.field_moves.items[pre_places.moves..]);
+                try then_pending.appendSlice(self.pending_field_moves.items[pre_places.pending..]);
+                try then_borrows.appendSlice(self.field_borrows.items[pre_places.borrows..]);
+                self.truncateBranchPlaces(pre_places);
+
                 // Restore scope state for else_block check
                 curr = scope;
                 while (curr) |s| {
@@ -13700,6 +13828,7 @@ pub const TypeChecker = struct {
                     blockTerminates(ife.then_block),
                     if (ife.else_block) |eb| blockTerminates(eb) else false,
                 );
+                try self.mergeBranchPlaces(pre_places, then_moves.items, then_pending.items, then_borrows.items, merge_action);
                 switch (merge_action) {
                     .restore_pre => self.restoreScopeStates(scope, &saved_states),
                     .restore_then => self.restoreScopeStates(scope, &then_states),

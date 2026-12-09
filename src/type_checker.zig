@@ -295,6 +295,13 @@ pub const TypeChecker = struct {
     // bare header store aliased the source and both places' resets
     // deep-dropped the same buffers (slaredis goroutine crash A).
     assign_replace_src: std.AutoHashMap(*const ast.Node, *const ast.Node),
+    // (cxlviii) DEF-TAKE-REPLACE: a let initializer that reads an owned
+    // handle out of a BORROW-rooted field place is a take, not a move
+    // out of borrowed content. Keyed by the initializer node; codegen
+    // writes a fresh empty handle back into the source place after the
+    // read, so the borrowed owner stays fully initialized and the new
+    // binding owns the original buffers (mem::take semantics).
+    take_replace_src: std.AutoHashMap(*const ast.Node, *const ast.Node),
     // DEF deep-drop batch: snapshot of tainted place keys at each cleanup
     // node (keys of `cleanups`/`phi_cleanups`), plus a whole-program union
     // used when a drop site has no snapshot. A place (binding name or
@@ -488,6 +495,7 @@ pub const TypeChecker = struct {
             .fn_exit_cleanups = std.AutoHashMap(*const ast.FuncDecl, std.array_list.Managed([]const u8)).init(allocator),
             .assign_drop_old = std.AutoHashMap(*const ast.Node, AssignDropMode).init(allocator),
             .assign_replace_src = std.AutoHashMap(*const ast.Node, *const ast.Node).init(allocator),
+            .take_replace_src = std.AutoHashMap(*const ast.Node, *const ast.Node).init(allocator),
             .drop_taint_snapshots = std.AutoHashMap(*const ast.Node, std.StringHashMap(void)).init(allocator),
             .tainted_places_union = std.StringHashMap(void).init(allocator),
             .drop_plan_cache = std.AutoHashMap(*const ast.Type, *const lowering_rules.DropPlan).init(allocator),
@@ -1766,6 +1774,12 @@ pub const TypeChecker = struct {
         return self.assign_replace_src.get(node);
     }
 
+    /// (cxlviii) DEF-TAKE-REPLACE: the field place a let initializer took
+    /// out of borrowed content, or null for an ordinary initializer.
+    pub fn takeReplaceSrc(self: *TypeChecker, node: *const ast.Node) ?*const ast.Node {
+        return self.take_replace_src.get(node);
+    }
+
     /// Taint set recorded for a drop site; falls back to the
     /// whole-program union when the site has no snapshot (the union
     /// only ever over-suppresses).
@@ -2669,6 +2683,26 @@ pub const TypeChecker = struct {
         return sym.uid;
     }
 
+    /// (cxlviii) DEF-TAKE-REPLACE: assigning into a place reinitializes
+    /// it. After an owned handle was taken from a field slot, a fresh
+    /// store (`(*req).replies = Vec::new()`) restores a fully initialized
+    /// value, so the slot must no longer count as consumed. This is the
+    /// write-side half of iron rule 1; reads of a genuinely moved field
+    /// (with no intervening store) are still rejected loudly.
+    fn clearFieldMovesForPlace(self: *TypeChecker, scope: *Scope, place: FieldPlace) void {
+        const sym = scope.lookup(place.root) orelse return;
+        const uid = self.moveRootUid(sym);
+        var i: usize = 0;
+        while (i < self.field_moves.items.len) {
+            const entry = self.field_moves.items[i];
+            if (entry.root_uid == uid and fieldPlacesOverlap(entry.place, place)) {
+                _ = self.field_moves.orderedRemove(i);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
     fn registerFieldMove(self: *TypeChecker, scope: *Scope, place: FieldPlace, moved_by: []const u8) TypeError!void {
         const sym = scope.lookup(place.root) orelse return;
         const uid = self.moveRootUid(sym);
@@ -2742,6 +2776,56 @@ pub const TypeChecker = struct {
             return TypeError.BorrowUseAfterInvalidation;
         }
         try self.commitFieldMove(scope, place, moved_by);
+    }
+
+    /// (cxlviii) DEF-TAKE-REPLACE: a let initializer that reads an owned
+    /// handle out of a field place rooted in a BORROW is legal when it is
+    /// a take: the receiver gets the buffers and the field slot gets a
+    /// freshly initialized empty handle. That keeps the borrowed owner
+    /// whole (no dangling/partial value) instead of moving storage out
+    /// from under the borrow. Owned-root field reads keep the strict
+    /// Rust-style partial-move rules and their UseAfterMove diagnostics.
+    ///
+    /// Iron rules enforced here: (1) the source is NOT recorded as
+    /// consumed, so reads/writes of the defaulted field stay legal;
+    /// (2) a place already consumed by a real move, or one with a live
+    /// borrow, is still rejected loudly; (3) only deep-handle field
+    /// places with a fresh default value qualify.
+    fn consumeLetPlace(
+        self: *TypeChecker,
+        scope: *Scope,
+        value: *const ast.Node,
+        value_ty: *const ast.Type,
+        moved_by: []const u8,
+    ) TypeError!void {
+        var take = false;
+        if (!self.literalFieldOwnsHandles(value_ty, 0) or !valueAssignableToBorrowedFieldTake(value)) {
+            // fall through to strict partial-move tracking
+        } else if (self.placeOfExpr(value)) |place| {
+            if (place.segs.len > 0 and !self.fieldPlaceConsumed(scope, place) and
+                self.liveFieldBorrowConflict(scope, place) == null)
+            {
+                if (scope.lookup(place.root)) |sym| {
+                    if (isBorrowLikeType(sym.ty)) take = true;
+                }
+            }
+        }
+        if (take) {
+            self.take_replace_src.put(value, value) catch return TypeError.OutOfMemory;
+            return;
+        }
+        try self.consumeAggregatePlace(scope, value, value_ty, moved_by);
+    }
+
+    /// (cxlviii) shapes that have a canonical empty in-place default and
+    /// therefore qualify for take/replace. A bare index read, a Copy or
+    /// plain struct value, and a borrowed/Copy type do not move buffers
+    /// and must not earn a replacement.
+    fn valueAssignableToBorrowedFieldTake(value: *const ast.Node) bool {
+        return switch (value.*) {
+            .field_expr => true,
+            else => false,
+        };
     }
 
     /// Evaluate the base of a field projection. The base is only a
@@ -3910,8 +3994,11 @@ pub const TypeChecker = struct {
     /// expression's own type so signature calls and macro calls
     /// (params == null) classify identically.
     fn plainArgIsCopyRead(self: *TypeChecker, arg: *const ast.Node, scope: *Scope) bool {
-        const ty = self.placeExprType(arg, scope) orelse return false;
-        return self.typeIsCopy(ty);
+        const ty = self.placeExprType(arg, scope) orelse self.expr_types.get(arg) orelse return false;
+        // (cxlviii) DEF-TAKE-REPLACE: a raw pointer / borrow field is an
+        // address copy, not a move of storage. `g_poke((*job).ctx)` must
+        // not mark `job.*.ctx` consumed and disable the whole owner.
+        return self.typeIsCopy(ty) or isBorrowLikeType(ty);
     }
 
     /// A plain by-value argument is a real move only when its type is
@@ -3922,6 +4009,15 @@ pub const TypeChecker = struct {
     /// new field tracker would reject currently-legal scalar-struct
     /// field reads as moves.
     fn argByValueMovesPlace(self: *TypeChecker, params: ?[]const ast.Param, i: usize, arg: *const ast.Node, scope: *Scope) bool {
+        // (cxlviii) DEF-TAKE-REPLACE: a plain `*T` field is an address
+        // copy, not a move of storage. Passing `(*job).ctx` to a call
+        // must not consume the field and invalidate the whole owner.
+        const checked_ty = self.expr_types.get(arg) orelse self.placeExprType(arg, scope);
+        if (checked_ty) |ct| {
+            if (isBorrowLikeType(ct)) return false;
+            if (ct.* == .pointer and boxInnerType(ct) == null and
+                rcInnerType(ct) == null and arcInnerType(ct) == null) return false;
+        }
         if (self.plainArgIsCopyRead(arg, scope)) return false;
         const ty = self.placeExprType(arg, scope) orelse return true;
         if (params) |ps| {
@@ -3956,9 +4052,12 @@ pub const TypeChecker = struct {
         defer places.deinit();
         for (args, 0..) |arg, i| {
             var ap = ArgPlace{};
+            var place_modelled = false;
             if (arg.* == .borrow_expr) {
+                place_modelled = self.placeOfExpr(arg.borrow_expr.expr) != null;
                 ap.borrowed = self.placeOfExpr(arg.borrow_expr.expr);
             } else if (self.placeOfExpr(arg)) |p| {
+                place_modelled = true;
                 var is_borrowed = borrowed_mask & (@as(u64, 1) << @as(u6, @intCast(@min(i, 63)))) != 0;
                 if (params) |ps| {
                     if (i < ps.len and (ps[i].ty.* == .borrow or ps[i].is_borrow)) is_borrowed = true;
@@ -3973,7 +4072,11 @@ pub const TypeChecker = struct {
             // by-value argument whose place cannot be modelled is an
             // ambiguous projection. Reject loudly with a named
             // diagnostic instead of accepting an untracked move.
-            if (ap.plain == null and arg.* != .borrow_expr and
+            // (cxlviii) DEF-TAKE-REPLACE: a place that WAS modelled but
+            // is not a by-value move (e.g. VEC_SET_LEN((*msg).bytes, 0),
+            // whose arg is a live borrowed field) is not ambiguous --
+            // `ap.plain == null` alone must not trip this guard.
+            if (!place_modelled and ap.plain == null and arg.* != .borrow_expr and
                 nodeHasPlaceShape(arg) and self.argByValueMovesPlace(params, i, arg, scope))
             {
                 self.setError("FieldMoveUnmodelledPlace: call to {s} passes a place whose projection cannot be modelled precisely; refusing to accept a possibly-untracked by-value field move", .{call_name});
@@ -4774,6 +4877,7 @@ pub const TypeChecker = struct {
 
         self.assign_drop_old.deinit();
         self.assign_replace_src.deinit();
+        self.take_replace_src.deinit();
         var snap_iter = self.drop_taint_snapshots.valueIterator();
         while (snap_iter.next()) |set| {
             set.deinit();
@@ -9939,7 +10043,7 @@ pub const TypeChecker = struct {
                 // and scalar-element Vecs keep the binding live.
                 if (let.value.* != .identifier) {
                     const let_ctx = std.fmt.allocPrint(self.allocator, "let binding `{s}`", .{let.name}) catch return TypeError.OutOfMemory;
-                    try self.consumeAggregatePlace(scope, let.value, val_ty, let_ctx);
+                    try self.consumeLetPlace(scope, let.value, val_ty, let_ctx);
                 }
                 if (!isDiscardName(let.name)) {
                     try self.defineSymbol(scope, let.name, declared_ty, false);
@@ -10095,6 +10199,15 @@ pub const TypeChecker = struct {
                         return TypeError.TypeMismatch;
                     }
                 }
+                // (cxlviii) DEF-TAKE-REPLACE: a store into a field place
+                // reinitializes that slot, clearing a prior take/move's
+                // consumed record before the target expression is checked
+                // (otherwise the write itself tripped UseAfterMove).
+                if (assign.target.* != .identifier) {
+                    if (self.placeOfExpr(assign.target)) |target_place| {
+                        self.clearFieldMovesForPlace(scope, target_place);
+                    }
+                }
                 const target_ty = if (assign.target.* == .identifier) blk: {
                     const sym = scope.lookup(assign.target.identifier) orelse return TypeError.UndefinedVariable;
                     self.expr_types.put(assign.target, sym.ty) catch return TypeError.OutOfMemory;
@@ -10228,6 +10341,14 @@ pub const TypeChecker = struct {
                         if (self.borrowPlaceOfValue(scope, assign.value)) |place| {
                             try self.registerFieldBorrow(scope, place, assign.target.identifier);
                         }
+                    }
+                }
+                // (cxlviii) DEF-TAKE-REPLACE: the store reinitializes the
+                // target even when this statement's own RHS moved the
+                // same place (`(*job).inbuf = f((*job).inbuf, ..)`).
+                if (assign.target.* != .identifier) {
+                    if (self.placeOfExpr(assign.target)) |target_place| {
+                        self.clearFieldMovesForPlace(scope, target_place);
                     }
                 }
             },

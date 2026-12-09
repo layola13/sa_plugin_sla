@@ -2285,6 +2285,15 @@ pub const Codegen = struct {
     /// for the static case.
     fn emitReplaceSourceNullText(self: *Codegen, assign_node: *const ast.Node, hoisted_allocs: *const std.array_list.Managed([]const u8)) CodegenError!void {
         const src = self.tc.assignReplaceSrc(assign_node) orelse return;
+        try self.emitTakeReplaceSourceNull(src, hoisted_allocs);
+    }
+
+    /// (cxlviii) DEF-TAKE-REPLACE: write a freshly initialized default
+    /// (empty Vec) into a field place after its owned value has been
+    /// taken into a new binding. The source register read by the let is
+    /// a shallow header copy, so handing it to the binding transfers the
+    /// original buffers while this store leaves the owner whole.
+    fn emitTakeReplaceSourceNull(self: *Codegen, src: *const ast.Node, hoisted_allocs: *const std.array_list.Managed([]const u8)) CodegenError!void {
         const src_ty = self.tc.expr_types.get(src) orelse return CodegenError.CodegenError;
         const empty_reg = try self.newTmp();
         if (lowering_rules.isStringType(src_ty)) {
@@ -18033,8 +18042,13 @@ pub const Codegen = struct {
                         try self.genExpr(let.value, hoisted_allocs);
                     if (self.async_pending_return_emitted) return;
                     // DEF-5 clone_on_extract: the slot must hold an owned
-                    // clone, not the borrowed field view.
-                    const val_reg = (try self.cloneBorrowedHandleFieldValue(let.value, raw_val_reg)) orelse raw_val_reg;
+                    // clone, not the borrowed field view. (cxlviii): a
+                    // take/replace transfer keeps the original buffers
+                    // and leaves a default in the source field instead.
+                    const val_reg = if (self.tc.takeReplaceSrc(let.value) != null)
+                        raw_val_reg
+                    else
+                        (try self.cloneBorrowedHandleFieldValue(let.value, raw_val_reg)) orelse raw_val_reg;
                     self.stack_alloc_bindings.put(let.name, {}) catch return CodegenError.OutOfMemory;
                     self.assigned_value_slots.put(let.name, {}) catch return CodegenError.OutOfMemory;
                     self.outPrint("    {s} = stack_alloc {}\n", .{ let.name, typeSize(let_ty) }) catch return CodegenError.CodegenError;
@@ -18165,7 +18179,12 @@ pub const Codegen = struct {
                     }
                     // DEF-5 clone_on_extract: bind a deep clone when the
                     // value is a handle field read through a borrow/deref.
-                    var val_reg = (try self.cloneBorrowedHandleFieldValue(let.value, raw_val_reg)) orelse raw_val_reg;
+                    // (cxlviii): take/replace binds the field's own handle
+                    // (the codegen replacement restores the field slot).
+                    var val_reg = if (self.tc.takeReplaceSrc(let.value) != null)
+                        raw_val_reg
+                    else
+                        (try self.cloneBorrowedHandleFieldValue(let.value, raw_val_reg)) orelse raw_val_reg;
                     // TASK-106 N2: carry the "caller stack slot, no heap
                     // shell" marker onto the named binding so its scope
                     // exit does not free a stack slot as a heap cell.
@@ -18352,6 +18371,13 @@ pub const Codegen = struct {
                     } else {
                         self.outPrint("    {s} = {s}\n", .{ let.name, val_reg }) catch return CodegenError.CodegenError;
                     }
+                }
+                // (cxlviii) DEF-TAKE-REPLACE: after the binding owns the
+                // field's handle, restore the source field to an empty
+                // default so the borrowed owner stays initialized and
+                // later reads/writes of that field are legal.
+                if (self.tc.takeReplaceSrc(let.value)) |src| {
+                    try self.emitTakeReplaceSourceNull(src, hoisted_allocs);
                 }
                 // DEFECT-A F-form: every value-aggregate binding gets its
                 // true stack home at the binding point, unconditionally

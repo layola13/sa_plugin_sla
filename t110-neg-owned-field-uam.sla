@@ -1,0 +1,17 @@
+@import "sa_std/vec.sa"
+
+// (cxlviii) negative control: an owned-root field move is a real move,
+// not a take/replace. Reading the old path afterwards stays UseAfterMove.
+struct Entry {
+    litems: Vec<u8>,
+}
+
+struct Store {
+    entries: Vec<Entry>,
+}
+
+fn main() -> i32 {
+    let s = Store { entries: vec(Entry { litems: vec(5u8) }) };
+    let taken = s.entries[0].litems;
+    return len(s.entries[0].litems) as i32;
+}

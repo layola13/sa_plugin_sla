@@ -1,0 +1,22 @@
+@import "sa_std/vec.sa"
+
+// (cxlviii) DEF-TAKE-REPLACE form 2: gserver.sla:1486 shape -- a
+// VEC_SET_LEN (field-position Vec length set) on a dereferenced field.
+// Since 2ea87da9 the conservative unmodelled-place guard rejects the
+// call with FieldMoveUnmodelledPlace; the call only resets the length
+// of a live field and must be accepted.
+struct Msg {
+    bytes: Vec<u8>,
+    eof: bool,
+}
+
+fn reset_payload(msg: *Msg) -> void {
+    VEC_SET_LEN((*msg).bytes, 0);
+}
+
+fn main() -> i32 {
+    let m = Msg { bytes: vec(7u8), eof: false };
+    reset_payload(&m);
+    if len(m.bytes) != 0 { return 1; };
+    return 0;
+}

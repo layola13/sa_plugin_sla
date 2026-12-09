@@ -1,0 +1,25 @@
+@import "sa_std/vec.sa"
+
+// (cxlviii) DEF-TAKE-REPLACE form 1: take an owned field out of a
+// borrowed index position (conns[i].outbuf). The checker since fc74f61f
+// rejects this as a move out of borrowed content; the legal semantics is
+// mem::take -- hand the buffer to the receiver and leave an empty Vec in
+// the field slot.
+struct Conn {
+    outbuf: Vec<u8>,
+}
+
+fn take_out(conns: &Vec<Conn>, i: u64) -> Vec<u8> {
+    let ob = conns[i].outbuf;
+    return ob;
+}
+
+fn main() -> i32 {
+    let cs: Vec<Conn> = Vec::new();
+    cs.push(Conn { outbuf: vec(1u8) });
+    let b = take_out(&cs, 0);
+    if len(b) != 1 { return 1; };
+    // Iron rule 1: the taken-from field is a live, empty Vec afterwards.
+    if len(cs[0].outbuf) != 0 { return 2; };
+    return 0;
+}

@@ -1,0 +1,29 @@
+@import "sa_std/vec.sa"
+
+// (cxlviii) DEF-TAKE-REPLACE form 3: store.sla:848 shape --
+// `let ph_old = s.entries[e].litems`. The checker reports
+// BorrowUseAfterInvalidation (let binding ph_old cannot move
+// s.entries[_].litems out of borrowed content). With take/replace the
+// owned value goes to ph_old and the field slot keeps an empty Vec.
+struct Entry {
+    litems: Vec<u8>,
+}
+
+struct Store {
+    entries: Vec<Entry>,
+}
+
+fn take_old(s: &Store, e: u64) -> Vec<u8> {
+    let ph_old = s.entries[e].litems;
+    return ph_old;
+}
+
+fn main() -> i32 {
+    let s = Store { entries: vec(Entry { litems: vec(9u8) }) };
+    let old = take_old(&s, 0);
+    if len(old) != 1 { return 1; };
+    // Iron rule 1: slot is a live empty Vec, so a later write is legal.
+    s.entries[0].litems.push(3u8);
+    if len(s.entries[0].litems) != 1 { return 2; };
+    return 0;
+}

@@ -1,0 +1,23 @@
+@import "sa_std/vec.sa"
+
+// (cxlviii) negative control: the taken value is owned by the new
+// binding; moving it into an aggregate and then reading the binding is
+// a true UseAfterMove and must stay rejected (iron rule 2).
+struct Entry {
+    litems: Vec<u8>,
+}
+
+struct Store {
+    entries: Vec<Entry>,
+}
+
+struct Hold {
+    v: Vec<u8>,
+}
+
+fn main() -> i32 {
+    let s = Store { entries: vec(Entry { litems: vec(5u8) }) };
+    let ph_old = s.entries[0].litems;
+    let h = Hold { v: ph_old };
+    return len(ph_old) as i32;
+}

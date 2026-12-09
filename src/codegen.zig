@@ -247,6 +247,29 @@ pub const Codegen = struct {
     plan_closure_bindings: std.StringHashMap(*const ast.ClosureLiteral),
     closure_param_regs: std.StringHashMap([]const u8),
     stack_alloc_bindings: std.StringHashMap(void),
+    // TASK-106 N1: call-result registers that hold a freshly allocated
+    // heap tuple shell. The SA-text destructure path loads the fields
+    // out of these registers and must free the shell itself: a plain
+    // emitRelease() on the fresh temp only retires the register (no-op)
+    // and leaks the shell once per call. Registers that hold borrowed
+    // values, stack slots or named bindings are never entered here.
+    heap_tuple_call_results: std.StringHashMap(void),
+    // TASK-106 N2: registers holding a call result written into a caller
+    // stack slot by an sret variant. They are pointers to stack memory,
+    // not heap shells, so the destructure path must not free them.
+    sret_result_regs: std.StringHashMap(void),
+    // Set while emitting an sret function variant: name of the caller's
+    // hidden output slot parameter (the callee writes scalar fields into
+    // it and returns the slot pointer).
+    sret_out: ?[]const u8 = null,
+    // True only for the temporary window around a return-position tuple
+    // literal inside an sret variant, so genTupleLiteralInto reuses the
+    // caller's slot instead of allocating a fresh heap shell.
+    sret_return_expr: bool = false,
+    // Set by the SA-text destructure arm before lowering a call expression;
+    // consumed by the direct-call emitter so the hot path calls the sret
+    // variant with a caller stack slot instead of the heap-returning one.
+    sret_call_site: bool = false,
     // DEFECT-A F-form: value-aggregate bindings that received a true
     // stack home at their binding point (resolved register name -> home
     // cell register name). The home is an 8-byte stack_alloc cell whose
@@ -448,6 +471,8 @@ pub const Codegen = struct {
             .plan_closure_bindings = std.StringHashMap(*const ast.ClosureLiteral).init(allocator),
             .closure_param_regs = std.StringHashMap([]const u8).init(allocator),
             .stack_alloc_bindings = std.StringHashMap(void).init(allocator),
+            .heap_tuple_call_results = std.StringHashMap(void).init(allocator),
+            .sret_result_regs = std.StringHashMap(void).init(allocator),
             .aggregate_home_cells = std.StringHashMap([]const u8).init(allocator),
             .stack_alloc_ptr_bindings = std.StringHashMap(void).init(allocator),
             .addressable_bindings = std.StringHashMap(void).init(allocator),
@@ -534,6 +559,8 @@ pub const Codegen = struct {
         self.plan_closure_bindings.deinit();
         self.closure_param_regs.deinit();
         self.stack_alloc_bindings.deinit();
+        self.heap_tuple_call_results.deinit();
+        self.sret_result_regs.deinit();
         self.aggregate_home_cells.deinit();
         self.stack_alloc_ptr_bindings.deinit();
         self.addressable_bindings.deinit();
@@ -1434,6 +1461,13 @@ pub const Codegen = struct {
         // retire, whichever cleanup path reaches it.
         if (self.void_call_bindings.contains(name) or self.void_call_bindings.contains(resolved_name)) return;
         if (lowering_rules.isInternalSymbol(resolved_name)) return;
+        // TASK-106 N2: a binding/register holding a caller stack slot from
+        // an sret call owns no heap cell. Retire the register only; the
+        // slot is stack-managed in the caller's frame.
+        if (self.sret_result_regs.remove(name) or self.sret_result_regs.remove(resolved_name)) {
+            self.outPrint("    !{s}\n", .{resolved_name}) catch return CodegenError.CodegenError;
+            return;
+        }
         try self.flushMutexGuardsForReceiver(resolved_name);
         // SCATTER-3 (7b): a real release settles the register, so the
         // name is no longer a store-move-only consumption.
@@ -5307,6 +5341,79 @@ pub const Codegen = struct {
                 !lowering_rules.isExcludedAggregateHomeName(ty.user_defined.name),
             else => false,
         };
+    }
+
+    // TASK-106 N2: the return shape that gets a caller-provided stack slot
+    // (sret) instead of a per-call heap shell. Only 2-3 scalar fields:
+    // every other shape (1 field, >3 fields, nested aggregates, borrowed
+    // elements, fallible/async/user-struct returns) keeps the original
+    // heap path and is listed as uncovered in RESULT-106.md.
+    fn isSretScalarType(ty: *const ast.Type) bool {
+        return switch (ty.*) {
+            .primitive => |p| switch (p) {
+                .void_type, .va_list => false,
+                else => true,
+            },
+            else => false,
+        };
+    }
+
+    fn isSretReturnType(self: *Codegen, ty: *const ast.Type) bool {
+        switch (ty.*) {
+            .tuple => {
+                const elems = ty.tuple.elems;
+                if (elems.len < 2 or elems.len > 3) return false;
+                for (elems) |elem| if (!isSretScalarType(elem)) return false;
+                return true;
+            },
+            .user_defined => {
+                const decl = self.structDeclForType(ty) orelse return false;
+                if (decl.is_union or decl.is_opaque) return false;
+                if (decl.fields.len < 2 or decl.fields.len > 3) return false;
+                if (lowering_rules.smartPointerDerefType(ty) != null) return false;
+                if (lowering_rules.isExcludedAggregateHomeName(ty.user_defined.name)) return false;
+                for (decl.fields) |field| if (!isSretScalarType(field.ty)) return false;
+                return true;
+            },
+            else => return false,
+        }
+    }
+
+    fn sretSlotSize(self: *Codegen, ty: *const ast.Type) usize {
+        return switch (ty.*) {
+            .tuple => lowering_rules.tupleAbiSize(ty.tuple),
+            .user_defined => if (self.structDeclForType(ty)) |decl| structSize(decl) else 0,
+            else => 0,
+        };
+    }
+
+    // TASK-106 N2: copy the scalar fields of a tuple / small struct value
+    // into the caller's sret slot. Used when an sret function returns a
+    // named binding rather than a return-position literal (the literal
+    // case writes straight into the slot in its materializer).
+    fn emitCopySretScalarsInto(self: *Codegen, out_reg: []const u8, src_reg: []const u8, ty: *const ast.Type) CodegenError!void {
+        switch (ty.*) {
+            .tuple => |tuple| {
+                for (tuple.elems, 0..) |_, i| {
+                    const layout = tupleFieldLayout(tuple, i) orelse return CodegenError.CodegenError;
+                    const val_reg = try self.newTmp();
+                    self.outPrint("    {s} = load {s}+{} as {s}\n", .{ val_reg, src_reg, layout.offset, layout.ty_str }) catch return CodegenError.CodegenError;
+                    self.outPrint("    store {s}+{}, {s} as {s}\n", .{ out_reg, layout.offset, val_reg, layout.ty_str }) catch return CodegenError.CodegenError;
+                    self.outPrint("    !{s}\n", .{val_reg}) catch return CodegenError.CodegenError;
+                }
+            },
+            .user_defined => {
+                const decl = self.structDeclForType(ty) orelse return;
+                for (decl.fields) |field| {
+                    const layout = self.aggregateFieldLayout(ty, field.name) orelse return CodegenError.CodegenError;
+                    const val_reg = try self.newTmp();
+                    self.outPrint("    {s} = load {s}+{} as {s}\n", .{ val_reg, src_reg, layout.offset, layout.ty_str }) catch return CodegenError.CodegenError;
+                    self.outPrint("    store {s}+{}, {s} as {s}\n", .{ out_reg, layout.offset, val_reg, layout.ty_str }) catch return CodegenError.CodegenError;
+                    self.outPrint("    !{s}\n", .{val_reg}) catch return CodegenError.CodegenError;
+                }
+            },
+            else => {},
+        }
     }
 
     // DEFECT-A F-form: materialize the binding's true stack home — an
@@ -11563,6 +11670,8 @@ pub const Codegen = struct {
         self.aggregate_home_cells.clearRetainingCapacity();
         self.repeated_let_bindings.clearRetainingCapacity();
         self.stack_alloc_bindings.clearRetainingCapacity();
+        self.heap_tuple_call_results.clearRetainingCapacity();
+        self.sret_result_regs.clearRetainingCapacity();
         self.stack_alloc_ptr_bindings.clearRetainingCapacity();
         self.inline_thread_handles.clearRetainingCapacity();
         self.consumed_bindings.clearRetainingCapacity();
@@ -11630,6 +11739,13 @@ pub const Codegen = struct {
         defer self.allocator.free(lowered_name);
         self.outPrint("@{s}(", .{lowered_name}) catch return CodegenError.CodegenError;
         var printed_params: usize = 0;
+        // TASK-106 N2: the hidden caller output slot leads the sret
+        // variant's parameter list; the caller allocates it in its own
+        // frame (thread-safe), so no per-function static storage is used.
+        if (self.sret_out) |out_name| {
+            self.outPrint("{s}: ptr", .{out_name}) catch return CodegenError.CodegenError;
+            printed_params += 1;
+        }
         for (f.params) |p| {
             // The VaList parameter of a variadic definition is not an SA
             // parameter: the SA header carries the trailing `...` marker
@@ -11816,12 +11932,26 @@ pub const Codegen = struct {
                     try self.genOwnedStringLiteral(tail_expr.literal.string_val, &hoisted_allocs)
                 else if (tail_expr.* == .tuple_literal and f.ret_ty.* == .tuple and f.ret_ty.tuple.elems.len == tail_expr.tuple_literal.elements.len)
                     blk: {
-                        const tuple_reg = try self.newTmp();
+                        const tuple_reg = if (self.sret_out) |out_name| out_name else try self.newTmp();
+                        // TASK-106 N2: return-position literal writes into
+                        // the caller's sret slot, not a fresh heap shell.
+                        const prev_sret_expr = self.sret_return_expr;
+                        self.sret_return_expr = self.sret_out != null;
+                        defer self.sret_return_expr = prev_sret_expr;
                         try self.genTupleLiteralInto(tuple_reg, &tail_expr.tuple_literal, f.ret_ty, &hoisted_allocs);
+                        self.sret_return_expr = prev_sret_expr;
                         break :blk tuple_reg;
                     }
-                else
-                    try self.genExpr(tail_expr, &hoisted_allocs);
+                else sret_tail: {
+                    // TASK-106 N2: a struct literal tail expression in an
+                    // sret variant materializes straight into the slot.
+                    const prev_sret_expr = self.sret_return_expr;
+                    self.sret_return_expr = self.sret_out != null and tail_expr.* == .struct_literal;
+                    defer self.sret_return_expr = prev_sret_expr;
+                    const generated = try self.genExpr(tail_expr, &hoisted_allocs);
+                    self.sret_return_expr = prev_sret_expr;
+                    break :sret_tail generated;
+                };
                 if (!self.async_pending_return_emitted) {
                     // Form G: the tail expression is a return position;
                     // canonicalize to the declared return width.
@@ -11896,7 +12026,21 @@ pub const Codegen = struct {
                         if (!self.consumed_bindings.contains(rname)) try self.emitRelease(rname);
                     }
                     try self.emitVaEndIfVariadic();
-                    self.outPrint("    return {s}\n", .{tail_reg}) catch return CodegenError.CodegenError;
+                    // TASK-106 N2: an sret variant always returns the
+                    // caller's slot. A non-literal tail value is copied
+                    // field-by-field into the slot first.
+                    if (self.sret_out) |out_name| {
+                        if (!std.mem.eql(u8, tail_reg, out_name)) {
+                            try self.emitCopySretScalarsInto(out_name, tail_reg, f.ret_ty);
+                            // The original `return reg` consumed the source
+                            // register; copying its fields into the slot
+                            // must retire it the same way.
+                            self.outPrint("    !{s}\n", .{tail_reg}) catch return CodegenError.CodegenError;
+                        }
+                        self.outPrint("    return {s}\n", .{out_name}) catch return CodegenError.CodegenError;
+                    } else {
+                        self.outPrint("    return {s}\n", .{tail_reg}) catch return CodegenError.CodegenError;
+                    }
                 }
             }
             // Pop the prefix aliases now that the tail expression, its
@@ -11946,6 +12090,22 @@ pub const Codegen = struct {
 
     fn genFuncDecl(self: *Codegen, f: *const ast.FuncDecl) CodegenError!void {
         try self.genFuncDeclNamed(f.name, f);
+        // TASK-106 N2: add a caller-stack-slot (sret) variant beside the
+        // unchanged heap-returning function. The variant writes the 2-3
+        // scalar fields into the caller's slot and returns that slot
+        // pointer, so a hot destructure call site can avoid the per-call
+        // heap shell. Every other call site / vtable keeps using the
+        // original symbol and its original heap behaviour.
+        if (!self.isSretReturnType(f.ret_ty) or f.is_async or f.is_variadic or f.is_extern or f.is_decl_only or lowering_rules.isMainName(f.name)) return;
+        const sret_name = try std.fmt.allocPrint(self.allocator, "{s}__sret", .{f.name});
+        defer self.allocator.free(sret_name);
+        const prev_out = self.sret_out;
+        const prev_return_expr = self.sret_return_expr;
+        self.sret_out = "__sla_sret_out";
+        self.sret_return_expr = false;
+        defer self.sret_out = prev_out;
+        defer self.sret_return_expr = prev_return_expr;
+        try self.genFuncDeclNamed(sret_name, f);
     }
 
     fn genTestDecl(self: *Codegen, t: *const ast.TestDecl) CodegenError!void {
@@ -11963,6 +12123,8 @@ pub const Codegen = struct {
         self.aggregate_home_cells.clearRetainingCapacity();
         self.repeated_let_bindings.clearRetainingCapacity();
         self.stack_alloc_bindings.clearRetainingCapacity();
+        self.heap_tuple_call_results.clearRetainingCapacity();
+        self.sret_result_regs.clearRetainingCapacity();
         self.stack_alloc_ptr_bindings.clearRetainingCapacity();
         self.inline_thread_handles.clearRetainingCapacity();
         self.consumed_bindings.clearRetainingCapacity();
@@ -15875,6 +16037,13 @@ pub const Codegen = struct {
         self.outPrint(")\n", .{}) catch return CodegenError.CodegenError;
 
         try self.emitLoweredCallArgCleanups(release_regs.items, consume_regs.items);
+        // TASK-106 N1: a value-returning call whose declared return type is
+        // a tuple materialises a fresh heap shell. Record the result
+        // register so a destructuring `let (a, b, c) = f()` can free the
+        // shell (plain emitRelease only retires the temp -> leak).
+        if (!lowering.result.returns_void and func.ret_ty.* == .tuple) {
+            self.heap_tuple_call_results.put(reg, {}) catch return CodegenError.OutOfMemory;
+        }
         return reg;
     }
 
@@ -17915,6 +18084,12 @@ pub const Codegen = struct {
                     const val_reg = try self.genOwnedStringLiteral(let.value.literal.string_val, hoisted_allocs);
                     self.outPrint("    {s} = {s}\n", .{ let.name, val_reg }) catch return CodegenError.CodegenError;
                 } else {
+                    // TASK-106 N2: a `let x = f()` whose declared type is
+                    // an eligible 2-3 scalar tuple / small struct also
+                    // takes the caller-stack-slot (sret) call path.
+                    const prev_sret_call = self.sret_call_site;
+                    self.sret_call_site = let.value.* == .call_expr and self.isSretReturnType(let_ty);
+                    defer self.sret_call_site = prev_sret_call;
                     const raw_val_reg = try self.genExpr(let.value, hoisted_allocs);
                     if (self.async_pending_return_emitted) return;
                     // SEG-100 (xcix)(A): genExpr emits a void call bare and
@@ -17929,6 +18104,15 @@ pub const Codegen = struct {
                     // DEF-5 clone_on_extract: bind a deep clone when the
                     // value is a handle field read through a borrow/deref.
                     var val_reg = (try self.cloneBorrowedHandleFieldValue(let.value, raw_val_reg)) orelse raw_val_reg;
+                    // TASK-106 N2: carry the "caller stack slot, no heap
+                    // shell" marker onto the named binding so its scope
+                    // exit does not free a stack slot as a heap cell.
+                    if (self.sret_result_regs.remove(raw_val_reg)) {
+                        self.sret_result_regs.put(let.name, {}) catch return CodegenError.OutOfMemory;
+                    }
+                    if (!std.mem.eql(u8, val_reg, raw_val_reg) and self.sret_result_regs.remove(val_reg)) {
+                        self.sret_result_regs.put(let.name, {}) catch return CodegenError.OutOfMemory;
+                    }
                     if (self.task_future_objects.get(val_reg)) |future_obj| {
                         self.task_future_objects.put(let.name, future_obj) catch return CodegenError.OutOfMemory;
                         _ = self.task_future_objects.remove(val_reg);
@@ -18212,6 +18396,12 @@ pub const Codegen = struct {
                         return;
                     }
                 }
+                // TASK-106 N2: request the caller-stack-slot (sret) call
+                // variant for this destructure of a call result. The flag
+                // is consumed/reset by the direct-call emitter.
+                const prev_sret_call = self.sret_call_site;
+                self.sret_call_site = let.value.* == .call_expr;
+                defer self.sret_call_site = prev_sret_call;
                 const value_reg = try self.genExpr(let.value, hoisted_allocs);
                 const value_ty = self.tc.expr_types.get(let.value) orelse return CodegenError.CodegenError;
                 if (let.is_slice) {
@@ -18301,7 +18491,20 @@ pub const Codegen = struct {
                     // Fresh temps and moved (non-Copy) roots keep the
                     // release settlement.
                     const copy_root = let.value.* == .identifier and value_ty.* == .tuple and self.typeIsCopyBinding(value_ty);
-                    if (!copy_root) try self.emitRelease(value_reg);
+                    // TASK-106 N1: a fresh call-result tuple register owns
+                    // a heap shell (the callee's `alloc`). emitRelease() on
+                    // an unregistered temp emits only `!reg`, so the shell
+                    // leaked once per destructure. Free it through a
+                    // throwaway copy and retire the temp register. Named
+                    // bindings / Copy roots / stack slots never enter the
+                    // map, so no borrowed or non-heap value is freed here.
+                    if (self.sret_result_regs.remove(value_reg)) {
+                        // TASK-106 N2: caller stack slot, not a heap shell.
+                        self.outPrint("    !{s}\n", .{value_reg}) catch return CodegenError.CodegenError;
+                    } else if (self.heap_tuple_call_results.remove(value_reg)) {
+                        try self.emitAggregateCellFree(value_reg);
+                        self.outPrint("    !{s}\n", .{value_reg}) catch return CodegenError.CodegenError;
+                    } else if (!copy_root) try self.emitRelease(value_reg);
                 } else if (callArgNeedsRelease(let.value)) {
                     try self.emitRelease(value_reg);
                 }
@@ -18730,12 +18933,26 @@ pub const Codegen = struct {
                         try self.genRawPointerStringLiteralArg(v.literal.string_val)
                     else if (v.* == .tuple_literal and self.current_fn_ret_ty != null and self.current_fn_ret_ty.?.* == .tuple and self.current_fn_ret_ty.?.tuple.elems.len == v.tuple_literal.elements.len)
                         blk: {
-                            const tuple_reg = try self.newTmp();
+                            const tuple_reg = if (self.sret_out) |out_name| out_name else try self.newTmp();
+                            // TASK-106 N2: return-position literal writes
+                            // into the caller's sret slot, not a heap shell.
+                            const prev_sret_expr = self.sret_return_expr;
+                            self.sret_return_expr = self.sret_out != null;
+                            defer self.sret_return_expr = prev_sret_expr;
                             try self.genTupleLiteralInto(tuple_reg, &v.tuple_literal, self.current_fn_ret_ty, hoisted_allocs);
+                            self.sret_return_expr = prev_sret_expr;
                             break :blk tuple_reg;
                         }
-                    else
-                        try self.genExpr(v, hoisted_allocs);
+                    else sret_ret: {
+                        // TASK-106 N2: a struct literal return expression
+                        // materializes into the caller's sret slot.
+                        const prev_sret_expr = self.sret_return_expr;
+                        self.sret_return_expr = self.sret_out != null and v.* == .struct_literal;
+                        defer self.sret_return_expr = prev_sret_expr;
+                        const generated = try self.genExpr(v, hoisted_allocs);
+                        self.sret_return_expr = prev_sret_expr;
+                        break :sret_ret generated;
+                    };
                     if (self.async_pending_return_emitted) return;
                     // DEF-5 clone_on_extract: `return q.field` through a
                     // borrow hands the caller a deep clone it truly owns.
@@ -18878,7 +19095,17 @@ pub const Codegen = struct {
                     }
                 }
                 try self.emitVaEndIfVariadic();
-                if (val_reg) |vr| {
+                if (self.sret_out) |out_name| {
+                    // TASK-106 N2: sret variant returns the caller's slot.
+                    if (val_reg) |vr| {
+                        if (self.current_fn_ret_ty != null and !std.mem.eql(u8, vr, out_name)) {
+                            try self.emitCopySretScalarsInto(out_name, vr, self.current_fn_ret_ty.?);
+                            // Mirror the original `return reg` consumption.
+                            self.outPrint("    !{s}\n", .{vr}) catch return CodegenError.CodegenError;
+                        }
+                    }
+                    self.outPrint("    return {s}\n", .{out_name}) catch return CodegenError.CodegenError;
+                } else if (val_reg) |vr| {
                     self.outPrint("    return {s}\n", .{vr}) catch return CodegenError.CodegenError;
                 } else {
                     self.outPrint("    return\n", .{}) catch return CodegenError.CodegenError;
@@ -19332,7 +19559,13 @@ pub const Codegen = struct {
         if (lit.ty.* != .user_defined) return CodegenError.CodegenError;
         const struct_decl = self.structDeclForType(lit.ty) orelse return CodegenError.CodegenError;
 
-        self.outPrint("    {s} = alloc {}\n", .{ target, structSize(struct_decl) }) catch return CodegenError.CodegenError;
+        // TASK-106 N2: return-position struct literal of an sret variant
+        // writes into the caller's slot; no heap shell is allocated.
+        if (self.sret_return_expr and self.sret_out != null and std.mem.eql(u8, target, self.sret_out.?)) {
+            // caller slot already allocated
+        } else {
+            self.outPrint("    {s} = alloc {}\n", .{ target, structSize(struct_decl) }) catch return CodegenError.CodegenError;
+        }
 
         if (lit.update_expr) |update_expr| {
             const update_reg = try self.genExpr(update_expr, hoisted_allocs);
@@ -19852,7 +20085,18 @@ pub const Codegen = struct {
         }
         const tuple = ast.TupleType{ .elems = try elems.toOwnedSlice() };
 
-        self.outPrint("    {s} = alloc {}\n", .{ target, tupleSize(tuple) }) catch return CodegenError.CodegenError;
+        // TASK-106 N2: in a return-position tuple literal of an sret
+        // variant, write straight into the caller's slot. No `alloc`
+        // shell is created, so the hot path performs zero heap allocation
+        // for the returned tuple.
+        if (self.sret_return_expr) {
+            const out_name = self.sret_out orelse return CodegenError.CodegenError;
+            if (!std.mem.eql(u8, target, out_name)) {
+                self.outPrint("    {s} = {s}\n", .{ target, out_name }) catch return CodegenError.CodegenError;
+            }
+        } else {
+            self.outPrint("    {s} = alloc {}\n", .{ target, tupleSize(tuple) }) catch return CodegenError.CodegenError;
+        }
         for (lit.elements, 0..) |elem, i| {
             const layout = tupleFieldLayout(tuple, i) orelse return CodegenError.CodegenError;
             const elem_expected: ?*const ast.Type = if (use_expected) tuple.elems[i] else null;
@@ -22934,7 +23178,9 @@ pub const Codegen = struct {
                 return reg;
             },
             .struct_literal => |lit| {
-                const reg = try self.newTmp();
+                // TASK-106 N2: a return-position struct literal writes
+                // into the caller's sret slot instead of a fresh shell.
+                const reg = if (self.sret_return_expr and self.sret_out != null) self.sret_out.? else try self.newTmp();
                 try self.genStructLiteralInto(reg, &lit, hoisted_allocs);
                 return reg;
             },
@@ -25905,6 +26151,15 @@ pub const Codegen = struct {
                     var arg_consume_regs = std.array_list.Managed([]const u8).init(self.allocator);
                     defer arg_consume_regs.deinit();
                     const maybe_func = self.tc.funcs.get(call.func_name);
+                    // TASK-106 N2: capture the destructure call-site request
+                    // at branch entry so a nested call in an argument cannot
+                    // steal the sret variant selection.
+                    const sret_requested = self.sret_call_site;
+                    self.sret_call_site = false;
+                    const sret_eligible = sret_requested and maybe_func != null and
+                        self.isSretReturnType(maybe_func.?.ret_ty) and !maybe_func.?.is_async and
+                        !maybe_func.?.is_variadic and !maybe_func.?.is_extern and
+                        !maybe_func.?.is_decl_only;
                     for (call.args, 0..) |arg, i| {
                         const sibling_mark = try self.pushCallSiblingArgExprs(call.args, i);
                         defer self.popExprLaterNodesTo(sibling_mark);
@@ -25961,21 +26216,48 @@ pub const Codegen = struct {
                     else
                         false;
                     const reg = if (returns_void) "return_ty_sentinel" else try self.newTmp();
-                    const lowered_call = try self.loweredFuncSymbol(call.func_name);
+                    var lowered_call = try self.loweredFuncSymbol(call.func_name);
                     defer self.allocator.free(lowered_call);
+                    // TASK-106 N2: allocate the result slot in the CALLER's
+                    // frame and pass it to the sret variant. It is unique
+                    // per call site and per invocation (thread-safe), not
+                    // a per-function static slot.
+                    var sret_slot: ?[]const u8 = null;
+                    if (sret_eligible) {
+                        const sret_name = try std.fmt.allocPrint(self.allocator, "{s}__sret", .{call.func_name});
+                        defer self.allocator.free(sret_name);
+                        self.allocator.free(lowered_call);
+                        lowered_call = try self.loweredFuncSymbol(sret_name);
+                        const slot = try self.newTmp();
+                        self.stack_alloc_bindings.put(slot, {}) catch return CodegenError.OutOfMemory;
+                        self.outPrint("    {s} = stack_alloc {}\n", .{ slot, self.sretSlotSize(maybe_func.?.ret_ty) }) catch return CodegenError.CodegenError;
+                        sret_slot = slot;
+                    }
                     if (returns_void) {
                         self.outPrint("    call @{s}(", .{lowered_call}) catch return CodegenError.CodegenError;
                     } else {
                         self.outPrint("    {s} = call @{s}(", .{ reg, lowered_call }) catch return CodegenError.CodegenError;
                     }
+                    if (sret_slot) |slot| {
+                        self.outPrint("{s}", .{slot}) catch return CodegenError.CodegenError;
+                    }
                     for (arg_regs.items, 0..) |ar, i| {
-                        if (i > 0) self.outPrint(", ", .{}) catch return CodegenError.CodegenError;
+                        if (i > 0 or sret_slot != null) self.outPrint(", ", .{}) catch return CodegenError.CodegenError;
                         self.outPrint("{s}", .{ar}) catch return CodegenError.CodegenError;
                     }
                     self.outPrint(")\n", .{}) catch return CodegenError.CodegenError;
                     try self.emitLoweredCallArgCleanups(arg_release_regs.items, arg_consume_regs.items);
-                    if (!returns_void) {
+                    if (sret_slot != null) {
+                        // N2 result is a pointer to the caller's stack slot,
+                        // not a heap shell: destructure must not free it.
+                        self.sret_result_regs.put(reg, {}) catch return CodegenError.OutOfMemory;
+                    } else if (!returns_void) {
                       if (maybe_func) |func| {
+                        // TASK-106 N1: value-returning tuple calls materialise
+                        // a heap shell; record the temp for destructure free.
+                        if (func.ret_ty.* == .tuple) {
+                            self.heap_tuple_call_results.put(reg, {}) catch return CodegenError.OutOfMemory;
+                        }
                         if (lowering_rules.planAsyncJoin2AwaitContinuation(func) != null) {
                             try self.future_state_vtables.put(reg, try self.asyncJoin2AwaitVTableName(call.func_name));
                             try self.recordFutureReadiness(reg, .unknown);

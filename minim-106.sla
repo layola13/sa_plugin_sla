@@ -1,0 +1,28 @@
+// Task 106 minimal reproducer: by-value (bool, u64, u64) return whose
+// call result is destructured on every iteration of a 1,000,000-iteration
+// hot loop. `make` is a plain `fn` (a real SA @call boundary, not a macro).
+//
+// Baseline defect: the callee materialises the returned tuple as a heap
+// shell; the caller loads the three fields, then the destructure emits a
+// no-op release for the shell register -> one shell leak per call.
+fn make(seed: u64) -> (bool, u64, u64) {
+    (seed != 0, seed + 1, seed + 2)
+}
+
+fn main() -> i32 {
+    let acc: u64 = 0;
+    for i in 0..1000000 {
+        let (ok, a, b) = make(i as u64);
+        if ok {
+            acc = acc + a;
+        };
+        acc = acc + b;
+    }
+    // Exact value asserted so the sret stores are verified, not just the
+    // "did not crash" path. acc = sum(i+2 for i=0..999999) +
+    // sum(i+1 for i=1..999999) = 1000001999999.
+    if acc != 1000001999999 {
+        return 1;
+    };
+    return 0;
+}

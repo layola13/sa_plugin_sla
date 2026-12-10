@@ -136,6 +136,17 @@ pub const Lexer = struct {
         return Token{ .tag = .invalid, .loc = .{ .start = start, .end = self.index } };
     }
 
+    /// Report unfinished editor input once, then stay at a stable EOF.
+    /// Token spans remain ordered: use the unmatched tail (or EOF in an
+    /// interpolation), never rewind across tokens already returned.
+    fn endUnfinishedTemplate(self: *Lexer, start: usize) Token {
+        self.index = self.buffer.len;
+        self.in_template = false;
+        self.interp_depth = 0;
+        self.tmpl_sp = 0;
+        return self.invalidAt(start);
+    }
+
     /// Scans one template-literal piece. Called with in_template set;
     /// whitespace is significant here. Returns template_string chunks,
     /// template_interp (`${`), or template_end (closing backtick).
@@ -163,14 +174,14 @@ pub const Lexer = struct {
         while (self.index < self.buffer.len) {
             const c = self.buffer[self.index];
             if (c == '\\') {
-                self.index += 2;
+                self.index += @min(2, self.buffer.len - self.index);
                 continue;
             }
             if (c == '`') break;
             if (c == '$' and self.index + 1 < self.buffer.len and self.buffer[self.index + 1] == '{') break;
             self.index += 1;
         }
-        if (self.index >= self.buffer.len) return self.invalidAt(start);
+        if (self.index >= self.buffer.len) return self.endUnfinishedTemplate(start);
         return Token{ .tag = .template_string, .loc = .{ .start = start, .end = self.index } };
     }
 
@@ -184,6 +195,7 @@ pub const Lexer = struct {
             self.skipWhitespace();
 
             if (self.index >= self.buffer.len) {
+                if (self.tmpl_sp != 0) return self.endUnfinishedTemplate(self.index);
                 return Token{
                     .tag = .eof,
                     .loc = .{ .start = self.index, .end = self.index },
@@ -364,7 +376,7 @@ pub const Lexer = struct {
                 },
                 '"' => {
                     while (self.index < self.buffer.len and self.buffer[self.index] != '"') : (self.index += 1) {
-                        if (self.buffer[self.index] == '\\') {
+                        if (self.buffer[self.index] == '\\' and self.index + 1 < self.buffer.len) {
                             self.index += 1;
                         }
                     }
@@ -590,4 +602,40 @@ test "malformed exponents are not swallowed" {
     try std.testing.expectEqual(Token.Tag.identifier, n.next().tag);
     try std.testing.expectEqual(Token.Tag.plus, n.next().tag);
     try std.testing.expectEqual(Token.Tag.identifier, n.next().tag);
+}
+
+test "editor templates: complete tokens and stable normal EOF" {
+    const source = "`hello ${name}!`";
+    var lexer = Lexer.init(source);
+    for ([_]Token.Tag{ .template_start, .template_string, .template_interp, .identifier, .r_brace, .template_string, .template_end, .eof, .eof }) |tag| {
+        const t = lexer.next();
+        try std.testing.expectEqual(tag, t.tag);
+        try std.testing.expect(t.loc.start <= t.loc.end and t.loc.end <= source.len);
+    }
+    var empty = Lexer.init("");
+    try std.testing.expectEqual(Token.Tag.eof, empty.next().tag);
+}
+
+test "editor templates: one bounded diagnostic per unfinished source and then EOF" {
+    const drafts = [_][]const u8{ "let message = `Hello, editor", "let message = `Hello ${name", "let message = `Hello ${`inner", "let message = `Hello\\", "let message = \"Hello\\" };
+    for (drafts) |source| {
+        var lexer = Lexer.init(source);
+        var previous_end: usize = 0;
+        var diagnostics: usize = 0;
+        var reached = false;
+        for (0..source.len + 3) |_| {
+            const t = lexer.next();
+            try std.testing.expect(previous_end <= t.loc.start and t.loc.start <= t.loc.end and t.loc.end <= source.len);
+            previous_end = t.loc.end;
+            if (t.tag == .invalid) diagnostics += 1;
+            if (t.tag == .eof) {
+                reached = true;
+                try std.testing.expectEqual(source.len, t.loc.end);
+                try std.testing.expectEqual(Token.Tag.eof, lexer.next().tag);
+                break;
+            }
+        }
+        try std.testing.expect(reached);
+        try std.testing.expectEqual(@as(usize, 1), diagnostics);
+    }
 }

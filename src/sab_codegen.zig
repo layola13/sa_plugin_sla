@@ -12894,6 +12894,28 @@ pub const Codegen = struct {
         try self.emitDeepValueDrop(old, value_ty, plan, key, assign_node, true, true);
     }
 
+    /// CLXVI: drop the value stored at a deref target's address when
+    /// the value is a String/Vec fat handle, without touching the
+    /// handle cell itself. Mirrors the text backend's
+    /// emitOverwrittenFatHandleDropText: element drops through the
+    /// handle address, then free just the old buffer.
+    fn emitOverwrittenFatHandleDrop(self: *Codegen, assign_node: *const ast.Node, target: *const ast.Node, addr_reg: u32, value_ty: *const ast.Type) !void {
+        if (self.tc.assignDropMode(assign_node) == null) return;
+        const plan = self.tc.planValueDrop(value_ty) catch return;
+        if (plan.* == .none) return;
+        const key = try self.dropPlaceKey(target);
+        if (key.len == 0) return;
+        if (self.tc.dropTaintCoversAt(assign_node, key)) return;
+        switch (plan.*) {
+            .deep_vec => |elem_plan| try self.emitVecElementDrops(addr_reg, value_ty, elem_plan, key, assign_node),
+            else => {},
+        }
+        const buf = try self.intern(try self.newTmp());
+        try self.emitLoad(buf, addr_reg, 0, .ptr);
+        try self.ensureStdDeps("sa_std/alloc/vec.sa", &.{"sa_mem_free"});
+        try self.emitCallBody(null, try std.fmt.allocPrint(self.allocator, "@sa_mem_free(^{s})", .{self.symbols.items[buf]}));
+    }
+
     /// DEF deep-drop crash-A (replace semantics): after an annotated
     /// assignment's store, write an empty handle into the source
     /// place so the transferred value has exactly one owner (the
@@ -12965,8 +12987,23 @@ pub const Codegen = struct {
                 else => return Error.UnsupportedSabDirectFeature,
             };
             const target = try self.genExpr(source_expr);
-            const value = try self.genExpr(assign.value);
-            try self.emitOverwrittenPlaceDrop(node, assign.target, target, inner_ty);
+            // CLXVI: a string literal is a Slice (16 bytes), not a
+            // String handle (24 bytes) -- materialize it as an owned
+            // String first, like the plain-assign site does, or the
+            // 24-byte handle copy below over-reads stack bytes into
+            // the len slot (text backend's deref_lit failure).
+            const value = if (lowering_rules.isStringType(inner_ty) and assign.value.* == .literal and assign.value.literal == .string_val)
+                try self.genOwnedStringLiteral(assign.value.literal.string_val)
+            else
+                try self.genExpr(assign.value);
+            // CLXVI (muse 44828): see the text backend's deref arm --
+            // a String/Vec handle is three words and its old buffer
+            // must be freed in place, not VEC_FREEd as a handle.
+            if (lowering_rules.isStringType(inner_ty) or lowering_rules.vecElementType(inner_ty) != null) {
+                try self.emitOverwrittenFatHandleDrop(node, assign.target, target, inner_ty);
+            } else {
+                try self.emitOverwrittenPlaceDrop(node, assign.target, target, inner_ty);
+            }
             if (inner_ty.* == .user_defined) {
                 if (self.structDeclForType(inner_ty)) |decl| {
                     // DEF-SLA-DEREF-STRUCT-ASSIGN-GARBAGE (CLAIMS
@@ -13011,6 +13048,34 @@ pub const Codegen = struct {
                     self.refcell_borrow_values.contains(target),
                 );
                 if (target_lifecycle.shouldRelease()) try self.emitRelease(target);
+                try self.emitReplaceSourceNull(node);
+                return;
+            }
+            if (lowering_rules.isStringType(inner_ty) or lowering_rules.vecElementType(inner_ty) != null) {
+                // CLXVI: a String/Vec handle is (ptr, len, cap) -- 24
+                // bytes, not one store word. Mirrors the text
+                // backend's struct arm and the DEF-SLA-DEREF-STRUCT-
+                // ASSIGN-GARBAGE fix.
+                try self.ensureStdDeps("sa_std/core/mem.sa", &.{"sa_mem_copy"});
+                try self.emitCallBody(null, try std.fmt.allocPrint(
+                    self.allocator,
+                    "@sa_mem_copy(&{s}, &{s}, {d})",
+                    .{ self.symbols.items[target], self.symbols.items[value], 24 },
+                ));
+                // CLXVI literal: releaseStoredExprResultIfNeeded below
+                // is a no-op for string literals, so consume the
+                // owned-string temp here (DEF-IDX-B idiom): its buffer
+                // now belongs to the target handle.
+                if (assign.value.* == .literal and assign.value.literal == .string_val) {
+                    try self.emitConsumedMarker(value);
+                    try self.markConsumed(value);
+                }
+                const target_lifecycle = lowering_rules.planDerefAssignmentTargetLifecycle(
+                    source_expr.* != .identifier,
+                    self.refcell_borrow_values.contains(target),
+                );
+                if (target_lifecycle.shouldRelease()) try self.emitRelease(target);
+                try self.releaseStoredExprResultIfNeeded(assign.value, value, inner_ty);
                 try self.emitReplaceSourceNull(node);
                 return;
             }

@@ -2272,6 +2272,30 @@ pub const Codegen = struct {
         try self.emitDeepValueDropText(old_reg, value_ty, plan, key, assign_node, true, true);
     }
 
+    /// CLXVI: drop the value stored at a deref target's address when
+    /// the value is a String/Vec fat handle, without touching the
+    /// handle cell itself. The shared overwritten-place drop loads
+    /// word +0 (the buffer pointer) and VEC_FREEs it as a handle,
+    /// which reads buffer contents as a pointer and frees the cell
+    /// the new value is about to overwrite. Instead: deep-drop the
+    /// elements (Vec of owning elements) through the handle address,
+    /// then free just the old buffer with @sa_mem_free.
+    fn emitOverwrittenFatHandleDropText(self: *Codegen, assign_node: *const ast.Node, target: *const ast.Node, addr_reg: []const u8, value_ty: *const ast.Type) CodegenError!void {
+        if (self.tc.assignDropMode(assign_node) == null) return;
+        const plan = self.tc.planValueDrop(value_ty) catch return;
+        if (plan.* == .none) return;
+        const key = try self.dropPlaceKeyText(target);
+        if (key.len == 0) return;
+        if (self.dropTaintCovers(assign_node, key)) return;
+        switch (plan.*) {
+            .deep_vec => |elem_plan| try self.emitVecElementDropsText(addr_reg, value_ty, elem_plan, key, assign_node),
+            else => {},
+        }
+        const buf_reg = try self.newTmp();
+        self.outPrint("    {s} = load {s}+Vec_ptr as ptr\n", .{ buf_reg, addr_reg }) catch return CodegenError.CodegenError;
+        try self.emitArrayBufferDropText(buf_reg, key, assign_node, true);
+    }
+
     /// DEF deep-drop crash-A (replace semantics): after an annotated
     /// assignment's store, write an empty handle into the source
     /// place so the transferred value has exactly one owner (the
@@ -18899,8 +18923,24 @@ pub const Codegen = struct {
                         else => return CodegenError.CodegenError,
                     };
                     const target_reg = try self.genExpr(assign.target.deref_expr.expr, hoisted_allocs);
-                    const val_reg = try self.genExpr(assign.value, hoisted_allocs);
-                    try self.emitOverwrittenPlaceDropText(stmt, assign.target, target_reg, 0, inner_ty);
+                    // CLXVI: a string literal is a Slice (16 bytes), not a
+                    // String handle (24 bytes). Materialize it as an owned
+                    // String first, exactly like the let/const site does
+                    // (genOwnedStringLiteral), or the 24-byte handle copy
+                    // below over-reads 8 stack bytes into the len slot
+                    // (deref_lit: len printed a stack address, then abort).
+                    const val_reg = if (lowering_rules.isStringType(inner_ty) and assign.value.* == .literal and assign.value.literal == .string_val)
+                        try self.genOwnedStringLiteral(assign.value.literal.string_val, hoisted_allocs)
+                    else
+                        try self.genExpr(assign.value, hoisted_allocs);
+                    // CLXVI (muse 44828): a String/Vec handle is three
+                    // words and its old buffer must be freed in place,
+                    // not VEC_FREEd as a handle.
+                    if (lowering_rules.isStringType(inner_ty) or lowering_rules.vecElementType(inner_ty) != null) {
+                        try self.emitOverwrittenFatHandleDropText(stmt, assign.target, target_reg, inner_ty);
+                    } else {
+                        try self.emitOverwrittenPlaceDropText(stmt, assign.target, target_reg, 0, inner_ty);
+                    }
                     // DEF-SLA-DEREF-STRUCT-ASSIGN-GARBAGE (CLAIMS lxxxvii):
                     // a whole-struct / whole-array value is held by address,
                     // so `store target+0, val as ptr` wrote the SOURCE
@@ -18908,9 +18948,11 @@ pub const Codegen = struct {
                     // low word, slot.b stayed 0) with rc=0. Copy the value's
                     // bytes instead, using the real aggregate layout size —
                     // typeString/abiTypeSize is "ptr"/8 for every aggregate.
-                    // Scalars, String/Vec handles and enums keep the store
-                    // below: a handle word IS the value there. Mirrors Rust
-                    // sla commit 084709d's text-codegen deref arm.
+                    // Scalars and enums keep the store below: a single word
+                    // IS the value there. String/Vec handles do NOT: they
+                    // are three words (ptr, cap, len) and take the mem_copy
+                    // branch (CLXVI). Mirrors Rust sla commit 084709d's
+                    // text-codegen deref arm.
                     const agg_size: ?usize = switch (inner_ty.*) {
                         .user_defined => if (self.structDeclForType(inner_ty)) |decl| structSize(decl) else null,
                         .array => |arr| lowering_rules.inlineArraySize(arr),
@@ -18918,6 +18960,19 @@ pub const Codegen = struct {
                     };
                     if (agg_size) |size| {
                         self.outPrint("    call @sa_mem_copy(&{s}, &{s}, {})\n", .{ target_reg, val_reg, size }) catch return CodegenError.CodegenError;
+                    } else if (lowering_rules.isStringType(inner_ty) or lowering_rules.vecElementType(inner_ty) != null) {
+                        // CLXVI: a String/Vec handle is (ptr, cap, len) --
+                        // 24 bytes, not one store word. Mirrors the struct
+                        // arm above and the DEF-SLA-DEREF-STRUCT-
+                        // ASSIGN-GARBAGE fix.
+                        self.outPrint("    call @sa_mem_copy(&{s}, &{s}, 24)\n", .{ target_reg, val_reg }) catch return CodegenError.CodegenError;
+                        // CLXVI literal: finishStoredValueAfterSlotStore
+                        // below is a no-op for string literals
+                        // (callArgNeedsRelease is false), so forget the
+                        // owned-string temp here: its buffer now belongs
+                        // to the target handle, and the exit cleanup must
+                        // not free it again.
+                        if (assign.value.* == .literal and assign.value.literal == .string_val) try self.emitForgetMovedValue(val_reg);
                     } else {
                         self.outPrint("    store {s}+0, {s} as {s}\n", .{ target_reg, val_reg, typeString(inner_ty) }) catch return CodegenError.CodegenError;
                     }

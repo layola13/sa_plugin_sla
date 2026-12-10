@@ -1466,6 +1466,16 @@ pub const Codegen = struct {
         // slot is stack-managed in the caller's frame.
         if (self.sret_result_regs.remove(name) or self.sret_result_regs.remove(resolved_name)) {
             self.outPrint("    !{s}\n", .{resolved_name}) catch return CodegenError.CodegenError;
+            // (clxx): the retire-only release must stick. A loop-body
+            // sret binding is cleaned up twice on the same path (the
+            // last statement's exit cleanups, then the loop-body
+            // cleanups); without the consumed mark the second call
+            // falls through to the aggregate-cell free below, which
+            // frees the caller stack slot as a heap cell after the
+            // register was already retired (UseAfterMove, trap 1009).
+            // Every other retiring arm in this function records
+            // consumption; this one was the exception.
+            self.consumed_bindings.put(resolved_name, {}) catch return CodegenError.OutOfMemory;
             return;
         }
         try self.flushMutexGuardsForReceiver(resolved_name);

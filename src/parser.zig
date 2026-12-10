@@ -356,6 +356,10 @@ pub const Parser = struct {
             }
             if (end >= self.lex.buffer.len) break;
         }
+        if (lexer.unfinishedTemplateOpener(self.lex.buffer)) |offset| {
+            const open_pos = self.sourcePos(offset);
+            try writer.print("  | Note: unterminated template literal opened at line {}, column {}; finish the template with a closing backtick.\n", .{ open_pos.line, open_pos.column });
+        }
         if (self.tok.tag == .r_brace and err == ParserError.ExpectedDeclaration) {
             try writer.print("  |\n  | Note: unexpected closing brace at top level; this '}}' does not match any opening brace in the current declaration context.\n", .{});
             try writer.print("  | Hint: check whether the previous function, impl, struct, or module has an extra '}}'.\n", .{});

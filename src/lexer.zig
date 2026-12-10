@@ -604,6 +604,33 @@ test "malformed exponents are not swallowed" {
     try std.testing.expectEqual(Token.Tag.identifier, n.next().tag);
 }
 
+/// Locate the innermost unfinished template when rendering an existing syntax
+/// error. Only real lexer tokens count, not backticks in comments or strings.
+pub fn unfinishedTemplateOpener(source: []const u8) ?usize {
+    var scanner = Lexer.init(source);
+    var opens: [scanner.tmpl_stack.len]usize = undefined;
+    var depth: usize = 0;
+    while (true) {
+        const tok = scanner.next();
+        switch (tok.tag) {
+            .template_start => {
+                opens[depth] = tok.loc.start;
+                depth += 1;
+            },
+            .template_end => depth -= 1,
+            .eof => return if (depth == 0) null else opens[depth - 1],
+            else => {},
+        }
+    }
+}
+
+test "editor diagnostic points at the actual innermost template opener" {
+    try std.testing.expectEqual(@as(?usize, null), unfinishedTemplateOpener("let x = \"tick: `\"; // `"));
+    try std.testing.expectEqual(@as(?usize, null), unfinishedTemplateOpener("`done ${name}`"));
+    try std.testing.expectEqual(@as(?usize, 0), unfinishedTemplateOpener("`outer ${`closed`}"));
+    try std.testing.expectEqual(@as(?usize, 9), unfinishedTemplateOpener("`outer ${`unfinished"));
+}
+
 test "editor templates: complete tokens and stable normal EOF" {
     const source = "`hello ${name}!`";
     var lexer = Lexer.init(source);

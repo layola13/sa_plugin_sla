@@ -1,0 +1,52 @@
+// Task clxx minimal reproducer (muse 45992/46166): sret call returning a
+// struct inside a loop, plus an if with a terminating then-branch
+// (early return) in the loop body.
+//
+// Failure shape (p40 __psa_dict_find, L_MERGE_560): the then-branch
+// `return` cleanup retires the sret binding `kk` and the if emitter
+// rolls the consumed mark back for the surviving merge path, while the
+// sret marker itself was destructively removed -- so the loop-merge
+// cleanup fell through to the aggregate-cell free and freed the
+// caller stack slot (SIGABRT, rc=134) on the baseline plugin.
+// The fix keeps the sret marker (storage-class fact, not path state)
+// and lets the consumed guard make the release stick on one path.
+//
+// `find_val(5)` must print 5 (found at i=5 after 5 merge cleanups);
+// `find_val(99)` must print -1 (loop exhausts after 10 merge cleanups).
+// Expected output: "5\n-1\n".
+@derive(copy)
+struct PsaVal { tag: i64, ipay: i64, fpay: f64 }
+
+fn make_val(i: i64) -> PsaVal {
+    return PsaVal { tag: i, ipay: i, fpay: 0.0 };
+}
+
+fn key_eq(v: PsaVal, target: i64) -> bool {
+    return v.tag == target;
+}
+
+fn find_val(target: i64) -> i64 {
+    let i: i64 = 0;
+    while i < 10 {
+        let kk = make_val(i);
+        if key_eq(kk, target) {
+            return i;
+        };
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn main() -> i32 {
+    let found = find_val(5);
+    println("{}", found);
+    let missing = find_val(99);
+    println("{}", missing);
+    if found != 5 {
+        return 1;
+    };
+    if missing != -1 {
+        return 1;
+    };
+    return 0;
+}

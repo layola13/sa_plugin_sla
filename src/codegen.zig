@@ -1464,7 +1464,22 @@ pub const Codegen = struct {
         // TASK-106 N2: a binding/register holding a caller stack slot from
         // an sret call owns no heap cell. Retire the register only; the
         // slot is stack-managed in the caller's frame.
-        if (self.sret_result_regs.remove(name) or self.sret_result_regs.remove(resolved_name)) {
+        if (self.sret_result_regs.contains(name) or self.sret_result_regs.contains(resolved_name)) {
+            // (clxx rework, muse 45992): the marker is a storage-class
+            // fact, not path state -- it must NOT be destructively
+            // removed here. Branch emitters snapshot/restore
+            // consumed_bindings around then/else arms (e.g. the if-expr
+            // emitter restores pre_branch_consumed after a terminating
+            // then-branch), but no such snapshot covers
+            // sret_result_regs: a terminating then-branch return
+            // cleanup retired kk (removing the marker) while the
+            // consumed mark was rolled back for the surviving merge
+            // path, so the merge cleanup fell through to the
+            // aggregate-cell free below and freed the caller stack
+            // slot as a heap cell (SIGABRT, p40 L_MERGE_560). Keep
+            // the marker; the consumed guard below is what makes the
+            // release stick on one path.
+            if (self.consumed_bindings.contains(resolved_name)) return;
             self.outPrint("    !{s}\n", .{resolved_name}) catch return CodegenError.CodegenError;
             // (clxx): the retire-only release must stick. A loop-body
             // sret binding is cleaned up twice on the same path (the

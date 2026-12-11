@@ -19098,12 +19098,27 @@ pub const Codegen = struct {
                                 const layout = try self.fieldAddressLayout(arr.elem, field.field_name);
                                 const target_ty = self.resolvedTypeForExpr(assign.target) orelse return CodegenError.CodegenError;
                                 const addr = try self.genIndexAddress(&idx, hoisted_allocs, 87);
+                                // CLASSB segment 3 (task 170, single-field
+                                // segfault): an inline-POD element lives
+                                // in its slot (packed image with the
+                                // record layout), so the field store
+                                // addresses the slot directly; other
+                                // elements are reached through the record
+                                // pointer stored in the slot. The Vec
+                                // branch above already does this; the
+                                // array branch loaded the slot word as a
+                                // pointer, so a single-field store wrote
+                                // through the field value itself (rc=139).
+                                const pod_inline = self.inlinePodElement(arr.elem);
                                 const elem_reg = try self.newTmp();
-                                self.outPrint("    {s} = load {s}+0 as ptr\n", .{ elem_reg, addr.ptr }) catch return CodegenError.CodegenError;
+                                if (!pod_inline) {
+                                    self.outPrint("    {s} = load {s}+0 as ptr\n", .{ elem_reg, addr.ptr }) catch return CodegenError.CodegenError;
+                                }
+                                const store_base = if (pod_inline) addr.ptr else elem_reg;
                                 const val_reg = try self.genExpr(assign.value, hoisted_allocs);
-                                try self.emitOverwrittenPlaceDropText(stmt, assign.target, elem_reg, layout.offset, target_ty);
-                                self.outPrint("    store {s}+{}, {s} as {s}\n", .{ elem_reg, layout.offset, val_reg, typeString(target_ty) }) catch return CodegenError.CodegenError;
-                                try self.emitForgetMovedValue(elem_reg);
+                                try self.emitOverwrittenPlaceDropText(stmt, assign.target, store_base, layout.offset, target_ty);
+                                self.outPrint("    store {s}+{}, {s} as {s}\n", .{ store_base, layout.offset, val_reg, typeString(target_ty) }) catch return CodegenError.CodegenError;
+                                if (!pod_inline) try self.emitForgetMovedValue(elem_reg);
                                 try self.finishIndexAddress(addr);
                                 try self.finishStoredValueAfterSlotStore(assign.value, target_ty, val_reg);
                                 try self.emitReplaceSourceNullText(stmt, hoisted_allocs);

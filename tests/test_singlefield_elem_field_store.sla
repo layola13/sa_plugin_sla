@@ -1,0 +1,95 @@
+// Single-field struct element field-store segfault regression (task 170,
+// Muse DM 47740). A field STORE through an array/slice element of a
+// single-field struct segfaulted the built binary (rc=139): the array
+// branch of the field-assign arm loaded the element slot word as a
+// record pointer, but an inline-POD element lives in its slot as the
+// packed record image, so the store wrote through the field value
+// itself. The fix mirrors the Vec branch (CLASSB segment 3): use the
+// slot address directly when the element type is inline POD.
+// Controls: two-field element store, plain-var single-field store and
+// read-only single-field element read must stay green.
+
+struct Single {
+    b: i64,
+}
+
+struct Double {
+    a: i64,
+    b: i64,
+}
+
+fn idx_one() -> i64 {
+    return 1;
+}
+
+fn single_field_computed_index_store() -> i64 {
+    let a = [Single { b: 2 }, Single { b: 4 }];
+    let __t1 = idx_one();
+    a[__t1].b = a[__t1].b + 1;
+    return a[1].b;
+}
+
+fn single_field_literal_index_store() -> i64 {
+    let a = [Single { b: 2 }, Single { b: 4 }];
+    a[1].b = a[1].b + 1;
+    return a[1].b;
+}
+
+fn single_field_slice_store() -> i64 {
+    let a = [Single { b: 2 }, Single { b: 4 }];
+    let s = a[0..2];
+    s[1].b = s[1].b + 1;
+    return s[1].b;
+}
+
+fn single_field_slice_store_backing() -> i64 {
+    let a = [Single { b: 2 }, Single { b: 4 }];
+    let s = a[0..2];
+    s[1].b = s[1].b + 1;
+    return a[1].b;
+}
+
+fn two_field_elem_store() -> i64 {
+    let a = [Double { a: 1, b: 2 }, Double { a: 3, b: 4 }];
+    a[1].b = a[1].b + 1;
+    return a[1].b;
+}
+
+fn single_field_plain_var_store() -> i64 {
+    let t = Single { b: 20 };
+    t.b = t.b + 1;
+    return t.b;
+}
+
+fn single_field_elem_read() -> i64 {
+    let a = [Single { b: 2 }, Single { b: 4 }];
+    return a[1].b;
+}
+
+@test "single-field element field store via computed index"() {
+    if single_field_computed_index_store() != 5 { panic(9211); };
+}
+
+@test "single-field element field store via literal index"() {
+    if single_field_literal_index_store() != 5 { panic(9212); };
+}
+
+@test "single-field slice element field store"() {
+    if single_field_slice_store() != 5 { panic(9213); };
+}
+
+@test "single-field slice element field store lands in backing array"() {
+    if single_field_slice_store_backing() != 5 { panic(9214); };
+}
+
+@test "control two-field element field store"() {
+    if two_field_elem_store() != 5 { panic(9215); };
+}
+
+@test "control single-field plain-var field store"() {
+    if single_field_plain_var_store() != 21 { panic(9216); };
+}
+
+@test "control single-field element field read"() {
+    if single_field_elem_read() != 4 { panic(9217); };
+}

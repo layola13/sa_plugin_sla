@@ -8126,6 +8126,46 @@ test "sla test empty filter skips sab compilation" {
     try std.testing.expectError(error.FileNotFound, tdir.access(sab_path, .{}));
 }
 
+// Single-field struct element field-store segfault (task 170, Muse DM
+// 47740): a field store through an array/slice element of a
+// single-field struct segfaulted the built binary (signal 11) because
+// the array branch of the field-assign arm loaded the element slot
+// word as a record pointer, while an inline-POD element lives in its
+// slot as the packed record image. The four store cases below failed
+// with signal 11 at the c6e85c54 baseline; the three controls passed.
+// The SA text backend is pinned explicitly: it is the production path
+// where the defect lived. The child `sa test` resolves via SA_EXE /
+// PATH like any host-side run; see host_paths.resolveSaExecutable.
+test "sla test single-field struct element field store" {
+    var stderr_buf = std.array_list.Managed(u8).init(std.testing.allocator);
+    defer stderr_buf.deinit();
+    var stderr_fw = sio.ForwardWriter(sio.ManagedWriter).init(sio.managedWriter(&stderr_buf));
+
+    var ctx = plugin_api.Context{ .allocator = std.testing.allocator };
+    const args = [_][]const u8{
+        "sa",
+        "sla",
+        "test",
+        "tests/test_singlefield_elem_field_store.sla",
+        "--test-backend",
+        "sa",
+    };
+    // NOTE: the per-test [PASS] lines and the "7 passed" summary are
+    // written by the spawned `sa test` child straight to the host
+    // stdout, not through the writers below, so there is no captured
+    // summary string to assert on. rc 0 alone is the verdict: it means
+    // all 7 @test blocks passed (at the c6e85c54 baseline the four
+    // store blocks died with signal 11 and the command returned 1).
+    var stdout_buf = std.array_list.Managed(u8).init(std.testing.allocator);
+    defer stdout_buf.deinit();
+    var stdout_fw = sio.ForwardWriter(sio.ManagedWriter).init(sio.managedWriter(&stdout_buf));
+    const code = try runSlaCommandImpl(&ctx, args[0..], stdout_fw.writer(), stderr_fw.writer());
+
+    try stderr_fw.writer().flush();
+    if (code != @as(?u8, 0)) std.debug.print("{s}", .{stderr_buf.items});
+    try std.testing.expectEqual(@as(?u8, 0), code);
+}
+
 test "sla sab backend lowers plain structs directly" {
     var original_cwd = try sio.cwd().openDir(".", .{});
     defer original_cwd.close();

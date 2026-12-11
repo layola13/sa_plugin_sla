@@ -12215,6 +12215,12 @@ pub const Codegen = struct {
             defer kept_aliases.deinit();
             try self.genBlockKeepAliases(f.body[0 .. f.body.len - 1], &hoisted_allocs, &kept_aliases);
             if (!self.async_pending_return_emitted) {
+                // DEF-SLA-UNREACHABLE-AFTER-PANIC (tail-value prefix):
+                // the prefix block ends at the terminator, so
+                // genBlockInner saw no following statement and opened
+                // no unreachable label; the tail expression and its
+                // cleanups below are the dead tail and need one.
+                if (f.body.len > 1) try self.emitUnreachableLabelAfterTerminator(f.body[f.body.len - 2], true);
                 const tail_expr = f.body[f.body.len - 1].expr_stmt;
                 var tail_reg = if (lowering_rules.isStringType(f.ret_ty) and tail_expr.* == .literal and tail_expr.literal == .string_val)
                     try self.genOwnedStringLiteral(tail_expr.literal.string_val, &hoisted_allocs)

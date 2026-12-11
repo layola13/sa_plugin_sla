@@ -860,7 +860,7 @@ pub const Codegen = struct {
             scoped_aliases.deinit();
         }
 
-        for (body) |stmt| {
+        for (body, 0..) |stmt, stmt_index| {
             switch (stmt.*) {
                 .let_stmt => |let| {
                     if (lowering_rules.isDiscardName(let.name)) {
@@ -920,6 +920,7 @@ pub const Codegen = struct {
                 else => try self.genStmt(stmt, hoisted_allocs),
             }
             if (self.async_pending_return_emitted) break;
+            try self.emitUnreachableLabelAfterTerminator(stmt, stmt_index + 1 < body.len);
         }
     }
 
@@ -973,6 +974,7 @@ pub const Codegen = struct {
             } else {
                 try self.genStmt(stmt, hoisted_allocs);
             }
+            try self.emitUnreachableLabelAfterTerminator(stmt, true);
         }
 
         const last = body[body.len - 1];
@@ -1433,6 +1435,24 @@ pub const Codegen = struct {
 
     fn stmtTerminates(stmt: *const ast.Node) bool {
         return lowering_rules.stmtTerminates(stmt);
+    }
+
+    // DEF-SLA-UNREACHABLE-AFTER-PANIC: a terminating statement
+    // (panic/return/break/continue, or an if/match/switch whose arms
+    // all terminate) ends the current SA basic block. Statements
+    // after it in the same source block are unreachable, but they
+    // are still emitted; without a fresh label their definitions
+    // land in the terminated block's dead region, and the SA
+    // verifier does not scope them into successor blocks (the
+    // Vec deep-drop loop after `panic(..); return ..;` trapped
+    // UnknownRegister on its loop counter). Open an unreachable
+    // label so the dead tail is a well-formed block. Only when a
+    // following statement exists: a trailing label with no
+    // terminator would itself trap FallthroughForbidden.
+    fn emitUnreachableLabelAfterTerminator(self: *Codegen, stmt: *const ast.Node, has_following: bool) CodegenError!void {
+        if (!has_following or !stmtTerminates(stmt)) return;
+        const label = try self.newLabel("L_UNREACHABLE");
+        self.outPrint("{s}:\n", .{label}) catch return CodegenError.CodegenError;
     }
 
     // P1-8 (companion to restoreMutexReceiverAfterGuardRelease): a
@@ -12855,6 +12875,7 @@ pub const Codegen = struct {
                 }
             }
             if (self.async_pending_return_emitted) break;
+            try self.emitUnreachableLabelAfterTerminator(stmt, stmt_index + 1 < block.len);
         }
 
         if (kept_aliases) |out| {
@@ -12892,13 +12913,14 @@ pub const Codegen = struct {
         var scoped_var_aliases = std.array_list.Managed([]const u8).init(self.allocator);
         defer scoped_var_aliases.deinit();
 
-        for (block) |stmt| {
+        for (block, 0..) |stmt, stmt_index| {
             if (stmt.* == .var_stmt) {
                 _ = try self.pushBindingAlias(stmt.var_stmt.name);
                 try scoped_var_aliases.append(stmt.var_stmt.name);
             }
             try self.genStmt(stmt, hoisted_allocs);
             if (self.async_pending_return_emitted) break;
+            try self.emitUnreachableLabelAfterTerminator(stmt, stmt_index + 1 < block.len);
         }
 
         var i = scoped_var_aliases.items.len;
@@ -12918,6 +12940,7 @@ pub const Codegen = struct {
 
         for (block[0 .. block.len - 1]) |stmt| {
             try self.genStmt(stmt, hoisted_allocs);
+            try self.emitUnreachableLabelAfterTerminator(stmt, true);
         }
 
         const last = block[block.len - 1];
@@ -12964,6 +12987,7 @@ pub const Codegen = struct {
 
         for (block[0 .. block.len - 1]) |stmt| {
             try self.genStmt(stmt, hoisted_allocs);
+            try self.emitUnreachableLabelAfterTerminator(stmt, true);
         }
 
         const last = block[block.len - 1];

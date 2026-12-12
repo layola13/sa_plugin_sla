@@ -16390,15 +16390,43 @@ pub const Codegen = struct {
 
     fn genVecNewCall(self: *Codegen, expr: *const ast.Node, call: ast.CallExpr) anyerror!?u32 {
         const target_name = call.associated_target orelse return null;
-        if (!std.mem.eql(u8, target_name, "Vec") or !std.mem.eql(u8, call.func_name, "new") or call.args.len != 0) return null;
+        if (!std.mem.eql(u8, target_name, "Vec")) return null;
+        const is_new = std.mem.eql(u8, call.func_name, "new") and call.args.len == 0;
+        const is_with_capacity = std.mem.eql(u8, call.func_name, "with_capacity") and call.args.len == 1;
+        if (!is_new and !is_with_capacity) return null;
         const vec_ty = self.tc.expr_types.get(expr) orelse return Error.MissingType;
-        _ = lowering_rules.vecElementType(vec_ty) orelse return null;
+        const elem_ty = lowering_rules.vecElementType(vec_ty) orelse return null;
 
-        try self.ensureStdDeps("sa_std/vec.sa", &.{"sa_vec_new"});
+        // Vec::with_capacity (muse 49610): the SA-text backend
+        // lowers this to @sa_vec_with_capacity, but pulling that
+        // std body into direct SAB currently produces an artifact
+        // the host rejects with InvalidTag (verified 2026-12-12 on
+        // 25027: `sab build` succeeds, `build-exe --test-backend
+        // sab` fails InvalidTag, while Vec::new+push SAB runs).
+        // SAB is sealed/opt-in and its contract is to fail loudly
+        // on uncovered features, never emit an invalid artifact or
+        // silently fall back to text -- so refuse here until the
+        // std-body encoding gap is closed.
+        if (is_with_capacity) return Error.UnsupportedSabDirectFeature;
+        _ = elem_ty;
         const dst = try self.intern(try self.newTmp());
         try self.recordReg(dst);
+        try self.ensureStdDeps("sa_std/vec.sa", &.{"sa_vec_new"});
         try self.emitCallBody(dst, "@sa_vec_new()");
         return dst;
+    }
+
+    fn genVecReserveCall(self: *Codegen, call: ast.CallExpr) anyerror!?u32 {
+        if (!lowering_rules.isBareReserveBinaryCall(call)) return null;
+        const receiver_ty = self.tc.expr_types.get(call.args[0]) orelse return null;
+        if (lowering_rules.vecElementType(receiver_ty) == null) return null;
+        // Vec.reserve (muse 49610): same SAB std-body encoding gap
+        // as Vec::with_capacity above -- @sa_vec_reserve pulled
+        // into direct SAB yields a host-rejected InvalidTag
+        // artifact (verified 2026-12-12 on 25027), while the
+        // SA-text backend lowers it correctly. Fail loudly per
+        // the sealed-SAB contract instead of emitting it.
+        return Error.UnsupportedSabDirectFeature;
     }
 
     fn genGrowVecNewCall(self: *Codegen, expr: *const ast.Node, call: ast.CallExpr) anyerror!?u32 {
@@ -20806,6 +20834,7 @@ pub const Codegen = struct {
         if (try self.genVecLiteralCall(expr, call)) |reg| return reg;
         if (try self.genVecPopCall(call)) |reg| return reg;
         if (try self.genVecPushCall(call)) |reg| return reg;
+        if (try self.genVecReserveCall(call)) |reg| return reg;
         if (try self.genGrowVecPushCall(call)) |reg| return reg;
         if (try self.genVecRemoveCall(call)) |reg| return reg;
         if (try self.genMapInsertCall(expr, call)) |reg| return reg;

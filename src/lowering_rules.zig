@@ -4448,6 +4448,16 @@ pub fn isBarePopUnaryCall(call: ast.CallExpr) bool {
     return call.associated_target == null and isPopCall(call) and call.args.len == 1;
 }
 
+/// Shared pure `reserve` call-name fact.
+pub fn isReserveCall(call: ast.CallExpr) bool {
+    return std.mem.eql(u8, call.func_name, "reserve");
+}
+
+/// Shared pure bare binary `reserve(vec, additional)` call recognition.
+pub fn isBareReserveBinaryCall(call: ast.CallExpr) bool {
+    return call.associated_target == null and isReserveCall(call) and call.args.len == 2;
+}
+
 /// Shared pure `join` call-name fact.
 pub fn isJoinCall(call: ast.CallExpr) bool {
     return std.mem.eql(u8, call.func_name, "join");

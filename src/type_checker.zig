@@ -10068,6 +10068,20 @@ pub const TypeChecker = struct {
                 if (let.ty != null and let.value.* == .call_expr and let.value.call_expr.associated_target == null and std.mem.eql(u8, let.value.call_expr.func_name, "vec") and val_ty.* == .user_defined and declared_ty.* == .user_defined and std.mem.eql(u8, val_ty.user_defined.name, "Vec") and val_ty.user_defined.generics.len == 1 and std.mem.eql(u8, declared_ty.user_defined.name, "Vec") and declared_ty.user_defined.generics.len == 1) {
                     self.expr_types.put(let.value, declared_ty) catch return TypeError.OutOfMemory;
                 }
+                // Vec::with_capacity element-type unification (muse
+                // 49610): the call's recorded type carries an infer
+                // element (no parseable explicit generics on the
+                // associated call), so codegen would size the buffer
+                // with the default 8-byte slot -- safe over-allocation
+                // for compact elements (Vec<u8> allocates/memsets 8x),
+                // but wasteful for the preallocation use case. Record
+                // the declared Vec<T> for the call (same pattern as
+                // the vec(...) literal case above) so both backends
+                // derive the element slot size from T. Unannotated
+                // bindings keep the infer type and the safe default.
+                if (let.ty != null and let.value.* == .call_expr and std.mem.eql(u8, let.value.call_expr.associated_target orelse "", "Vec") and std.mem.eql(u8, let.value.call_expr.func_name, "with_capacity") and val_ty.* == .user_defined and declared_ty.* == .user_defined and std.mem.eql(u8, val_ty.user_defined.name, "Vec") and val_ty.user_defined.generics.len == 1 and std.mem.eql(u8, declared_ty.user_defined.name, "Vec") and declared_ty.user_defined.generics.len == 1) {
+                    self.expr_types.put(let.value, declared_ty) catch return TypeError.OutOfMemory;
+                }
                 // DEF-STRING-STR-CONTRACT (S05 ruling A): a Str-annotated
                 // let initialized from a raw String / string literal takes
                 // the same zero-copy ptr+len view as a call argument.
@@ -12164,6 +12178,13 @@ pub const TypeChecker = struct {
                         ty.* = .{ .user_defined = .{ .name = "Vec", .generics = generics } };
                         return ty;
                     }
+                    if (std.mem.eql(u8, target_name, "Vec") and std.mem.eql(u8, call.func_name, "with_capacity")) {
+                        if (call.args.len != 1) return TypeError.InvalidArgsCount;
+                        const cap_ty = try self.checkExpr(call.args[0], scope);
+                        if (!isNumericType(cap_ty)) return TypeError.TypeMismatch;
+                        const elem_ty = if (call.generics.len == 1) call.generics[0] else try self.makeInferType();
+                        return try self.makeVecType(elem_ty);
+                    }
                     if (std.mem.eql(u8, target_name, "GrowVec") and std.mem.eql(u8, call.func_name, "new")) {
                         if (call.args.len != 0) return TypeError.InvalidArgsCount;
                         const elem_ty = if (call.generics.len == 1) call.generics[0] else try self.makeInferType();
@@ -13132,6 +13153,20 @@ pub const TypeChecker = struct {
                     const elem_ty = vecElementType(recv_ty) orelse return TypeError.TypeMismatch;
                     if (elem_ty.* == .infer) return TypeError.TypeMismatch;
                     return try self.makeOptionType(elem_ty);
+                }
+
+                if (std.mem.eql(u8, call.func_name, "reserve") and call.args.len >= 1) {
+                    const recv_ty = try self.checkExpr(call.args[0], scope);
+                    if (vecElementType(recv_ty) != null) {
+                        if (call.args.len != 2) return TypeError.InvalidArgsCount;
+                        const additional_ty = try self.checkExpr(call.args[1], scope);
+                        if (!isNumericType(additional_ty)) return TypeError.TypeMismatch;
+                        const ret = try self.allocator.create(ast.Type);
+                        ret.* = .{ .primitive = .void_type };
+                        return ret;
+                    }
+                    // Non-Vec receiver: fall through so a user-defined
+                    // `reserve` method still resolves below.
                 }
 
                 if (lowering_rules.isRemoveCall(call)) {

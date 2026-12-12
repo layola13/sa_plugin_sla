@@ -24332,6 +24332,16 @@ pub const Codegen = struct {
                         self.outPrint("    EXPAND VEC_NEW {s}\n", .{reg}) catch return CodegenError.CodegenError;
                         return reg;
                     }
+                    if (std.mem.eql(u8, target, "Vec") and std.mem.eql(u8, call.func_name, "with_capacity")) {
+                        if (call.args.len != 1) return CodegenError.CodegenError;
+                        const result_ty = self.tc.expr_types.get(expr) orelse return CodegenError.CodegenError;
+                        const elem_ty = vecElementType(result_ty) orelse return CodegenError.CodegenError;
+                        const cap_reg = try self.genExpr(call.args[0], hoisted_allocs);
+                        const reg = try self.newTmp();
+                        self.outPrint("    {s} = call @sa_vec_with_capacity({s}, {})\n", .{ reg, cap_reg, self.vecElementSlotSize(elem_ty) }) catch return CodegenError.CodegenError;
+                        if (callArgNeedsRelease(call.args[0])) try self.emitRelease(cap_reg);
+                        return reg;
+                    }
                     if (std.mem.eql(u8, target, "GrowVec") and std.mem.eql(u8, call.func_name, "new")) {
                         if (call.args.len != 0) return CodegenError.CodegenError;
                         const result_ty = self.tc.expr_types.get(expr) orelse return CodegenError.CodegenError;
@@ -24779,6 +24789,23 @@ pub const Codegen = struct {
                     self.outPrint("{s}:\n", .{end_label}) catch return CodegenError.CodegenError;
                     if (callArgNeedsRelease(call.args[0])) try self.emitRelease(recv_reg);
                     return option_reg;
+                }
+                // Vec.reserve(additional): exact one-shot sizing via
+                // @sa_vec_reserve, which mutates the header in place
+                // and returns it (same rebind shape as VEC_PUSH).
+                // Only an identifier receiver is supported: its
+                // register is rebound to the returned header. Any
+                // other receiver shape fails loudly instead of
+                // silently reserving on a materialized clone.
+                if (lowering_rules.isReserveCall(call) and call.args.len == 2 and self.tc.expr_types.get(call.args[0]) != null and vecElementType(self.tc.expr_types.get(call.args[0]).?) != null) {
+                    if (call.args[0].* != .identifier) return CodegenError.CodegenError;
+                    const recv_ty = self.tc.expr_types.get(call.args[0]).?;
+                    const elem_ty = vecElementType(recv_ty).?;
+                    const recv_reg = try self.genExpr(call.args[0], hoisted_allocs);
+                    const additional_reg = try self.genExpr(call.args[1], hoisted_allocs);
+                    self.outPrint("    {s} = call @sa_vec_reserve(^{s}, {s}, {})\n", .{ recv_reg, recv_reg, additional_reg, self.vecElementSlotSize(elem_ty) }) catch return CodegenError.CodegenError;
+                    if (callArgNeedsRelease(call.args[1])) try self.emitRelease(additional_reg);
+                    return "return_ty_sentinel";
                 }
                 // Vec.remove only: a non-Vec receiver (HashMap /
                 // HashSet / BTreeMap remove) must fall through to

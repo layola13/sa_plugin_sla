@@ -2791,6 +2791,27 @@ pub const TypeChecker = struct {
         try self.commitFieldMove(scope, place, moved_by);
     }
 
+    /// Borrow-fix (muse 49763): does this place path cross an index
+    /// segment ("*" for a dynamic index, literal digits for a constant
+    /// one)? The take/replace let exemption is narrowed to such places
+    /// (t110 form3 `s.entries[e].litems`); a pure field path out of
+    /// borrowed content (`opts.v.data`, V12) is a genuine move of a
+    /// move-only value and falls through to the strict check, the same
+    /// rule the arg and return positions enforce.
+    fn placeHasIndexSeg(place: FieldPlace) bool {
+        for (place.segs) |seg| {
+            if (std.mem.eql(u8, seg, "*")) return true;
+            if (seg.len > 0 and std.ascii.isDigit(seg[0])) {
+                var all_digits = true;
+                for (seg) |c| {
+                    if (!std.ascii.isDigit(c)) all_digits = false;
+                }
+                if (all_digits) return true;
+            }
+        }
+        return false;
+    }
+
     /// (cxlviii) DEF-TAKE-REPLACE: a let initializer that reads an owned
     /// handle out of a field place rooted in a BORROW is legal when it is
     /// a take: the receiver gets the buffers and the field slot gets a
@@ -2815,7 +2836,7 @@ pub const TypeChecker = struct {
         if (!self.literalFieldOwnsHandles(value_ty, 0) or !valueAssignableToBorrowedFieldTake(value)) {
             // fall through to strict partial-move tracking
         } else if (self.placeOfExpr(value)) |place| {
-            if (place.segs.len > 0 and !self.fieldPlaceConsumed(scope, place) and
+            if (place.segs.len > 0 and placeHasIndexSeg(place) and !self.fieldPlaceConsumed(scope, place) and
                 self.liveFieldBorrowConflict(scope, place) == null)
             {
                 if (scope.lookup(place.root)) |sym| {
@@ -4011,7 +4032,7 @@ pub const TypeChecker = struct {
         // (cxlviii) DEF-TAKE-REPLACE: a raw pointer / borrow field is an
         // address copy, not a move of storage. `g_poke((*job).ctx)` must
         // not mark `job.*.ctx` consumed and disable the whole owner.
-        return self.typeIsCopy(ty) or isBorrowLikeType(ty);
+        return self.isCopyByFieldOwnership(ty, 0) or isBorrowLikeType(ty);
     }
 
     /// A plain by-value argument is a real move only when its type is
@@ -7093,6 +7114,48 @@ pub const TypeChecker = struct {
 
     fn structHasDerive(decl: *const ast.StructDecl, name: []const u8) bool {
         return lowering_rules.structHasDerive(decl, name);
+    }
+
+    /// Borrow-fix (muse 49763, invariants 46212 I1-I6): the single
+    /// Copy classification shared by the arg, let and return positions.
+    /// A struct is Copy iff every field is transitively Copy (all-scalar
+    /// Flags{u64,u64} / One{v:u64} are Copy without a derive); any
+    /// owning field (Vec/String/Box/...) makes it move-only. References
+    /// and raw pointers are Copy (reborrow / address copy). Moving a
+    /// move-only value out of borrowed content is rejected at all three
+    /// positions; copying a Copy value never is.
+    fn isCopyByFieldOwnership(self: *TypeChecker, ty: *const ast.Type, depth: usize) bool {
+        if (depth > 8) return false;
+        if (self.typeIsCopy(@constCast(ty))) return true;
+        return switch (ty.*) {
+            .primitive => lowering_rules.primitiveIsCopyValue(ty.primitive),
+            .pointer, .borrow, .fn_ptr => true,
+            .tuple => |tuple| blk: {
+                for (tuple.elems) |elem| {
+                    if (!self.isCopyByFieldOwnership(elem, depth + 1)) break :blk false;
+                }
+                break :blk true;
+            },
+            .array => |arr| self.isCopyByFieldOwnership(arr.elem, depth + 1),
+            .user_defined => |ud| blk: {
+                if (lowering_rules.typeHasCopyDeriveBase(ty)) |decision| break :blk decision;
+                if (self.enums.get(ud.name)) |decl| {
+                    for (decl.variants) |variant| {
+                        for (variant.fields) |vf| {
+                            if (!self.isCopyByFieldOwnership(vf.ty, depth + 1)) break :blk false;
+                        }
+                    }
+                    break :blk true;
+                }
+                const decl = self.structDeclForType(@constCast(ty)) orelse break :blk false;
+                if (decl.is_opaque or decl.is_union) break :blk false;
+                for (decl.fields) |field| {
+                    if (!self.isCopyByFieldOwnership(field.ty, depth + 1)) break :blk false;
+                }
+                break :blk true;
+            },
+            else => false,
+        };
     }
 
     fn typeIsCopy(self: *TypeChecker, ty: *ast.Type) bool {
@@ -10526,6 +10589,23 @@ pub const TypeChecker = struct {
                     // and stays unchecked here.
                     if (ret_ty.* == .borrow) {
                         try self.checkReturnedBorrowEscape(scope, val);
+                    }
+                    // Borrow-fix (muse 49763): return position enforces
+                    // the same rule as arg/let -- returning a move-only
+                    // place out of borrowed content (V13 `return
+                    // opts.v.data`) is a genuine move; returning a Copy
+                    // place (V7 `return opts.flags`) copies and is legal.
+                    if (nodeHasPlaceShape(val)) {
+                        if (self.placeOfExpr(val)) |place| {
+                            if (place.segs.len > 0 and !self.isCopyByFieldOwnership(val_ty, 0)) {
+                                if (scope.lookup(place.root)) |sym| {
+                                    if (isBorrowLikeType(sym.ty)) {
+                                        self.setError("BorrowUseAfterInvalidation: return cannot move `{s}` out of borrowed content", .{self.fieldPlaceDesc(place)});
+                                        return TypeError.BorrowUseAfterInvalidation;
+                                    }
+                                }
+                            }
+                        }
                     }
                     // F2-A C1: escape route 1 (return).
                     try self.checkArenaReturnFlow(val, scope);

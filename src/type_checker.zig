@@ -8155,6 +8155,17 @@ pub const TypeChecker = struct {
         return lowering_rules.resultErrType(ty);
     }
 
+    // muse 49845: an unannotated constructor (let r = Ok(x) / Err(e) / None)
+    // leaves the other generic as .infer; a pattern binding must not carry
+    // .infer into the arm, where consumers (format/cast dispatch) need a
+    // concrete type and otherwise fail with a bare CodegenError. Default
+    // the binding payload to i32 at the binding point only, so return
+    // context can still unify the constructor itself.
+    fn patternBindingPayloadType(self: *TypeChecker, payload_ty: *ast.Type) TypeError!*ast.Type {
+        if (payload_ty.* == .infer) return self.makeI32Type();
+        return payload_ty;
+    }
+
     fn patternBindingType(self: *TypeChecker, pattern: ast.EnumPattern, value_ty: *const ast.Type, comptime context: []const u8) TypeError!?*ast.Type {
         if (optionInnerType(value_ty)) |inner_ty| {
             if (!std.mem.eql(u8, pattern.enum_name, "Option")) {
@@ -8166,7 +8177,7 @@ pub const TypeChecker = struct {
                     self.setError("Some pattern requires one binding", .{});
                     return TypeError.InvalidArgsCount;
                 }
-                return inner_ty;
+                return try self.patternBindingPayloadType(inner_ty);
             }
             if (std.mem.eql(u8, pattern.variant_name, "None")) {
                 if (pattern.bindings.len != 0) {
@@ -8190,14 +8201,14 @@ pub const TypeChecker = struct {
                     self.setError("Ok pattern requires one binding", .{});
                     return TypeError.InvalidArgsCount;
                 }
-                return ok_ty;
+                return try self.patternBindingPayloadType(ok_ty);
             }
             if (std.mem.eql(u8, pattern.variant_name, "Err")) {
                 if (pattern.bindings.len != 1) {
                     self.setError("Err pattern requires one binding", .{});
                     return TypeError.InvalidArgsCount;
                 }
-                return err_ty;
+                return try self.patternBindingPayloadType(err_ty);
             }
             self.setError("unsupported Result variant {s} in " ++ context, .{pattern.variant_name});
             return TypeError.TypeMismatch;

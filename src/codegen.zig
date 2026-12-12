@@ -18893,12 +18893,61 @@ pub const Codegen = struct {
             .const_stmt => |c| {
                 const const_ty = if (c.ty) |explicit| explicit else self.resolvedTypeForExpr(c.value) orelse self.tc.expr_types.get(c.value) orelse return CodegenError.CodegenError;
                 try self.rememberLocalBindingType(c.name, const_ty);
+                // muse 49959: const mirrors the let arm's ownership
+                // bookkeeping -- an owned String const carries the
+                // buffer release obligation, and a const alias of a
+                // closure binding registers for call dispatch.
+                if (c.value.* == .identifier) {
+                    if (self.closure_bindings.get(c.value.identifier)) |aliased_closure| {
+                        try self.closure_bindings.put(c.name, aliased_closure);
+                    }
+                }
+                if (isOwnedStringType(const_ty)) {
+                    self.string_buf_bindings.put(c.name, {}) catch return CodegenError.OutOfMemory;
+                }
                 try self.markOwnedCollectionBinding(c.name, const_ty);
-                if (self.bindingNeedsAddressableStorage(c.name, const_ty)) {
-                    const val_reg = try self.genExpr(c.value, hoisted_allocs);
+                if (self.bindingNeedsAddressableStorage(c.name, const_ty) and !isStackAllocCall(c.value)) {
+                    const val_reg = if (lowering_rules.isStringType(const_ty) and c.value.* == .literal and c.value.literal == .string_val)
+                        try self.genOwnedStringLiteral(c.value.literal.string_val, hoisted_allocs)
+                    else
+                        try self.genExpr(c.value, hoisted_allocs);
+                    if (self.async_pending_return_emitted) return;
                     self.stack_alloc_bindings.put(c.name, {}) catch return CodegenError.OutOfMemory;
                     self.outPrint("    {s} = stack_alloc {}\n", .{ c.name, typeSize(const_ty) }) catch return CodegenError.CodegenError;
                     self.outPrint("    store {s}+0, {s} as {s}\n", .{ c.name, val_reg, typeString(const_ty) }) catch return CodegenError.CodegenError;
+                    // muse 49959: let twin -- retire a fresh value temp
+                    // by forget now that the value lives in the cell.
+                    if (self.fieldBaseResultNeedsRelease(c.value, val_reg)) try self.emitSlotTransferredRetire(const_ty, val_reg);
+                } else if (self.bindingNeedsAssignedValueSlot(c.name, const_ty) and !isStackAllocCall(c.value)) {
+                    // muse 49959: assigned-value slot path, mirroring
+                    // the let arm -- the slot holds an owned clone (or
+                    // a take/replace transfer), the store carries the
+                    // consume marker for a checker-consumed identifier
+                    // source, and the move is recorded so the source
+                    // drop is suppressed.
+                    const raw_val_reg = if (lowering_rules.isStringType(const_ty) and c.value.* == .literal and c.value.literal == .string_val)
+                        try self.genOwnedStringLiteral(c.value.literal.string_val, hoisted_allocs)
+                    else
+                        try self.genExpr(c.value, hoisted_allocs);
+                    if (self.async_pending_return_emitted) return;
+                    const val_reg = if (self.tc.takeReplaceSrc(c.value) != null)
+                        raw_val_reg
+                    else
+                        (try self.cloneBorrowedHandleFieldValue(c.value, raw_val_reg)) orelse raw_val_reg;
+                    self.stack_alloc_bindings.put(c.name, {}) catch return CodegenError.OutOfMemory;
+                    self.assigned_value_slots.put(c.name, {}) catch return CodegenError.OutOfMemory;
+                    self.outPrint("    {s} = stack_alloc {}\n", .{ c.name, typeSize(const_ty) }) catch return CodegenError.CodegenError;
+                    const moves_identifier = self.storedIdentifierNeedsRelease(c.value, const_ty) and
+                        !self.refcell_borrow_handles.contains(val_reg);
+                    const store_reg = if (moves_identifier and !std.mem.startsWith(u8, val_reg, "^"))
+                        try std.fmt.allocPrint(self.allocator, "^{s}", .{val_reg})
+                    else
+                        val_reg;
+                    self.outPrint("    store {s}+0, {s} as {s}\n", .{ c.name, store_reg, typeString(const_ty) }) catch return CodegenError.CodegenError;
+                    if (self.refcell_borrow_handles.contains(val_reg)) {
+                        try self.storeResultSlotTransferredValueState(c.name, val_reg, const_ty, callArgNeedsRelease(c.value));
+                    } else if (self.fieldBaseResultNeedsRelease(c.value, val_reg)) try self.emitSlotTransferredRetire(const_ty, val_reg);
+                    if (self.storedIdentifierNeedsRelease(c.value, const_ty)) try self.markConsumedBinding(val_reg);
                 } else if (isStackAllocCall(c.value)) {
                     self.stack_alloc_bindings.put(c.name, {}) catch return CodegenError.OutOfMemory;
                     self.outPrint("    {s} = stack_alloc {}\n", .{ c.name, self.stackAllocSize(&c.value.call_expr) }) catch return CodegenError.CodegenError;
@@ -18931,7 +18980,34 @@ pub const Codegen = struct {
                     const val_reg = try self.genDynCoercionExpr(c.value, plan, hoisted_allocs);
                     self.outPrint("    {s} = {s}\n", .{ c.name, val_reg }) catch return CodegenError.CodegenError;
                 } else {
-                    const val_reg = try self.genExpr(c.value, hoisted_allocs);
+                    // muse 49959: the general path mirrors the let arm
+                    // -- a field/index extraction binds an owned clone
+                    // (or a take/replace transfer) instead of aliasing
+                    // the borrowed view register, an sret call result
+                    // carries its stack-slot marker onto the binding,
+                    // a Vec source that must stay live binds a deep
+                    // clone, and a checker-consumed identifier source
+                    // is marked consumed so its scope-exit drop is
+                    // suppressed (the SA assignment itself is the move).
+                    const prev_sret_call = self.sret_call_site;
+                    self.sret_call_site = c.value.* == .call_expr and self.isSretReturnType(const_ty);
+                    defer self.sret_call_site = prev_sret_call;
+                    const raw_val_reg = try self.genExpr(c.value, hoisted_allocs);
+                    if (self.async_pending_return_emitted) return;
+                    if (c.value.* == .call_expr and isVoidType(const_ty)) {
+                        self.void_call_bindings.put(c.name, {}) catch return CodegenError.OutOfMemory;
+                        return;
+                    }
+                    var val_reg = if (self.tc.takeReplaceSrc(c.value) != null)
+                        raw_val_reg
+                    else
+                        (try self.cloneBorrowedHandleFieldValue(c.value, raw_val_reg)) orelse raw_val_reg;
+                    if (self.sret_result_regs.remove(raw_val_reg)) {
+                        self.sret_result_regs.put(c.name, {}) catch return CodegenError.OutOfMemory;
+                    }
+                    if (!std.mem.eql(u8, val_reg, raw_val_reg) and self.sret_result_regs.remove(val_reg)) {
+                        self.sret_result_regs.put(c.name, {}) catch return CodegenError.OutOfMemory;
+                    }
                     if (self.task_future_objects.get(val_reg)) |future_obj| {
                         self.task_future_objects.put(c.name, future_obj) catch return CodegenError.OutOfMemory;
                         _ = self.task_future_objects.remove(val_reg);
@@ -18964,8 +19040,31 @@ pub const Codegen = struct {
                         _ = self.mpsc_sender_channels.remove(val_reg);
                         self.consumed_bindings.put(val_reg, {}) catch return CodegenError.OutOfMemory;
                     }
+                    var const_vec_cloned = false;
+                    if (c.value.* == .identifier and self.identifierMustStayLiveForLaterUse(c.value.identifier)) {
+                        if (self.resolvedTypeForExpr(c.value) orelse self.tc.expr_types.get(c.value)) |value_ty| {
+                            if (lowering_rules.growVecElementType(value_ty)) |elem_ty| {
+                                val_reg = try self.genGrowVecCloneValueDeep(val_reg, elem_ty);
+                                const_vec_cloned = true;
+                            } else if (vecElementType(value_ty)) |elem_ty| {
+                                val_reg = try self.genVecCloneValueDeep(val_reg, elem_ty);
+                                const_vec_cloned = true;
+                            }
+                        }
+                    }
+                    const const_value_is_copy = const_ty.* == .primitive or const_ty.* == .fn_ptr or self.typeIsCopyStruct(const_ty);
+                    if (!const_vec_cloned and lowering_rules.storedValueMovesIdentifier(c.value, const_ty, const_value_is_copy) != null) {
+                        try self.markConsumedBinding(val_reg);
+                    }
                     self.outPrint("    {s} = {s}\n", .{ c.name, val_reg }) catch return CodegenError.CodegenError;
                 }
+                // muse 49959: let twins -- restore a take/replace
+                // source field after the binding owns its handle, and
+                // give a value-aggregate const its stack home.
+                if (self.tc.takeReplaceSrc(c.value)) |src| {
+                    try self.emitTakeReplaceSourceNull(src, hoisted_allocs);
+                }
+                try self.emitAggregateHomeIfNeeded(c.name, const_ty, false);
             },
             .assign_stmt => |assign| {
                 if (assign.target.* == .index_expr) {

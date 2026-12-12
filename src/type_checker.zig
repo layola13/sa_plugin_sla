@@ -10356,10 +10356,69 @@ pub const TypeChecker = struct {
                         return TypeError.TypeMismatch;
                     }
                 }
+                // muse 49959: a local const mirrors the let arm's
+                // ownership discipline. A whole-binding const of an
+                // owned value is a shallow copy-as-move in both
+                // emitters, so record the transfer exactly like let
+                // (same exemptions: Copy / borrow-like sources and
+                // scalar-element Vecs keep the source live); a place
+                // read into a const records the place transfer via
+                // consumeLetPlace. Without this the checker accepted
+                // aliasing consts that crashed or trapped at the SA
+                // layer (c03-c06, c13, c17) and rejected nothing
+                // while codegen still dropped the source (c08/c16).
+                if (c.value.* == .identifier) {
+                    if (scope.lookup(c.value.identifier)) |source| {
+                        const vec_owns_elems = blk: {
+                            if (lowering_rules.vecElementType(source.ty)) |elem| break :blk self.literalFieldOwnsHandles(elem, 0);
+                            if (lowering_rules.growVecElementType(source.ty)) |elem| break :blk self.literalFieldOwnsHandles(elem, 0);
+                            break :blk false;
+                        };
+                        const vec_scalar_shared = !lowering_rules.isDiscardName(c.name) and
+                            (lowering_rules.vecElementType(source.ty) != null or lowering_rules.growVecElementType(source.ty) != null) and
+                            !vec_owns_elems;
+                        if (!vec_scalar_shared and !self.typeIsCopy(source.ty) and !isBorrowLikeType(source.ty)) {
+                            if (self.rootHasLiveFieldBorrow(scope, c.value.identifier)) |conflict| {
+                                self.setError("BorrowConflict: cannot move `{s}` into `{s}` while `{s}` is still borrowed by `{s}`", .{ c.value.identifier, c.name, self.fieldPlaceDesc(conflict.place), conflict.borrower });
+                                return TypeError.InvalidBorrow;
+                            }
+                            try self.consumeBinding(scope, c.value.identifier, source, "implicit const move");
+                            // Moving an owner kills its views (let twin).
+                            {
+                                var vit = self.view_origin_of.valueIterator();
+                                while (vit.next()) |origin| {
+                                    if (std.mem.eql(u8, origin.*, c.value.identifier)) {
+                                        try self.invalidated_origins.put(c.value.identifier, {});
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if (c.value.* != .identifier) {
+                    const const_ctx = std.fmt.allocPrint(self.allocator, "const binding `{s}`", .{c.name}) catch return TypeError.OutOfMemory;
+                    try self.consumeLetPlace(scope, c.value, val_ty, const_ctx);
+                }
                 try self.defineSymbol(scope, c.name, declared_ty, true);
                 // F2+F10 (X_checker_unified): same initializer
                 // recording as the let arm.
                 if (scope.lookupLocal(c.name)) |sym| sym.init_node = c.value;
+                // muse 49959: view-origin and field-borrow registration,
+                // mirroring the let arm, so a const view binding is
+                // tracked like a let view binding.
+                if (self.viewOriginOfExpr(c.value)) |vorigin| {
+                    try self.view_origin_of.put(c.name, vorigin);
+                    try self.view_def_depth.put(c.name, self.closure_depth);
+                }
+                if (isFieldBorrowLikeType(declared_ty)) {
+                    if (directBorrowSource(c.value)) |source| {
+                        scope.lookupLocal(c.name).?.borrow_source = source;
+                    }
+                    if (self.borrowPlaceOfValue(scope, c.value)) |place| {
+                        try self.registerFieldBorrow(scope, place, c.name);
+                    }
+                }
             },
             .var_stmt => |v| {
                 if (v.ty.* != .primitive) {

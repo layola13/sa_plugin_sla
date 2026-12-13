@@ -1,0 +1,31 @@
+// Ordinary rate cards traverse the enum boundary before match reads the array.
+// Decimal weights keep equal totals from masking a swapped or missing zone.
+enum Dispatch {
+    Domestic { rates: [i32; 3], surcharge: i32 },
+    Free,
+}
+
+fn quote(^ticket: Dispatch) -> i32 {
+    match ticket {
+        Dispatch::Domestic { rates, surcharge } => {
+            return rates[0] + rates[1] * 10 + rates[2] * 100 + surcharge;
+        },
+        Dispatch::Free => { return 0; },
+    };
+}
+
+@test "different rates retain all three zones and the neighboring surcharge"() {
+    let card = Dispatch::Domestic { rates: [17, 41, 63], surcharge: 4 };
+    if quote(^card) != 6731 { panic(7341); };
+}
+
+@test "flat rates keep their declared width with a repeated payload"() {
+    const card = Dispatch::Domestic { surcharge: 7, rates: [28; 3] };
+    if quote(^card) != 3115 { panic(7342); };
+}
+
+@test "named shipping label retains its complete constant text"() {
+    const label: String = "North";
+    if len(label) != 5 { panic(7343); };
+    if !str_eq(label, "North") { panic(7344); };
+}

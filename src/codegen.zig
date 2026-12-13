@@ -18775,7 +18775,7 @@ pub const Codegen = struct {
                 } else if (let.value.* == .array_literal) {
                     try self.genArrayLiteralInto(let.name, let.value, &let.value.array_literal, let_ty, hoisted_allocs);
                 } else if (let.value.* == .repeat_array_literal) {
-                    try self.genRepeatArrayLiteralInto(let.name, let.value, &let.value.repeat_array_literal, hoisted_allocs);
+                    try self.genRepeatArrayLiteralInto(let.name, let.value, &let.value.repeat_array_literal, let_ty, hoisted_allocs);
                 } else if (let.value.* == .identifier and self.typeIsCopyStruct(let_ty)) {
                     const source_reg = try self.genExpr(let.value, hoisted_allocs);
                     try self.genCopyValueInto(let.name, source_reg, let_ty);
@@ -19313,7 +19313,7 @@ pub const Codegen = struct {
                 } else if (c.value.* == .array_literal) {
                     try self.genArrayLiteralInto(c.name, c.value, &c.value.array_literal, const_ty, hoisted_allocs);
                 } else if (c.value.* == .repeat_array_literal) {
-                    try self.genRepeatArrayLiteralInto(c.name, c.value, &c.value.repeat_array_literal, hoisted_allocs);
+                    try self.genRepeatArrayLiteralInto(c.name, c.value, &c.value.repeat_array_literal, const_ty, hoisted_allocs);
                 } else if (c.value.* == .identifier and self.typeIsCopyStruct(const_ty)) {
                     const source_reg = try self.genExpr(c.value, hoisted_allocs);
                     try self.genCopyValueInto(c.name, source_reg, const_ty);
@@ -20719,7 +20719,7 @@ pub const Codegen = struct {
                     continue;
                 }
             }
-            const elem_expected: ?*const ast.Type = if (eff_ty.* == .tuple) eff_ty else null;
+            const elem_expected: ?*const ast.Type = if (eff_ty.* == .tuple or eff_ty.* == .array) eff_ty else null;
             var val_reg = try self.genExprWithExpectedTy(elem, elem_expected, hoisted_allocs);
             val_reg = try self.prepareIndexTransferValue(elem, val_reg, hoisted_allocs);
             // DEF-ARR-CTOR-COPY: a Copy aggregate element taken from a
@@ -20800,10 +20800,18 @@ pub const Codegen = struct {
         target: []const u8,
         node: *const ast.Node,
         lit: *const ast.RepeatArrayLiteral,
+        expected_ty: ?*const ast.Type,
         hoisted_allocs: *const std.array_list.Managed([]const u8),
     ) CodegenError!void {
         const array_ty = self.tc.expr_types.get(node) orelse return CodegenError.CodegenError;
-        const arr = arrayType(array_ty) orelse return CodegenError.CodegenError;
+        var arr = arrayType(array_ty) orelse return CodegenError.CodegenError;
+        // A repeated literal has the same contextual element layout as an
+        // explicit list. Keep the checked length and scalar evaluation rule.
+        if (expected_ty) |ty| {
+            if (arrayType(ty)) |decl| {
+                if (decl.len == lit.len and decl.len == arr.len) arr.elem = decl.elem;
+            }
+        }
         const elem_size = typeSize(arr.elem);
         const total_size = @max(elem_size * arr.len, 1);
         self.outPrint("    {s} = alloc {}\n", .{ target, total_size }) catch return CodegenError.CodegenError;
@@ -20866,7 +20874,7 @@ pub const Codegen = struct {
         } else {
             const elem_ty_str = typeString(arr.elem);
             for (0..arr.len) |i| {
-                var slot_reg = try self.genExpr(lit.value, hoisted_allocs);
+                var slot_reg = try self.genExprWithExpectedTy(lit.value, arr.elem, hoisted_allocs);
                 slot_reg = try self.prepareIndexTransferValue(lit.value, slot_reg, hoisted_allocs);
                 // DEF-ARR-CTOR-COPY (repeat form): [binding; N] with a
                 // Copy aggregate binding aliased the one record into
@@ -20923,10 +20931,8 @@ pub const Codegen = struct {
         }
     }
 
-    /// CLOSING-E (rosetta/47): generate an expression against an
-    /// optional contextual type. Only tuple literals use the context
-    /// today (their layout must follow the declared tuple type);
-    /// everything else delegates to genExpr unchanged.
+    /// Lower contextual literals at the layout of the destination slot.
+    /// Non-literal expressions keep their own checked representation.
     fn genExprWithExpectedTy(self: *Codegen, expr: *ast.Node, expected_ty: ?*const ast.Type, hoisted_allocs: *const std.array_list.Managed([]const u8)) CodegenError![]const u8 {
         // CLOSING-77 (str_eq lowering inconsistency, rosetta/77_http_route):
         // a string literal materializes as a Slice record, but a raw_ptr
@@ -20963,6 +20969,11 @@ pub const Codegen = struct {
                     }
                 }
             }
+        }
+        if (expr.* == .repeat_array_literal and expected_ty != null) {
+            const reg = try self.newTmp();
+            try self.genRepeatArrayLiteralInto(reg, expr, &expr.repeat_array_literal, expected_ty, hoisted_allocs);
+            return reg;
         }
         return try self.genExpr(expr, hoisted_allocs);
     }
@@ -21131,7 +21142,13 @@ pub const Codegen = struct {
             }
             const value = literal_value orelse return CodegenError.CodegenError;
             const layout = enumFieldLayout(variant, field.name) orelse return CodegenError.CodegenError;
-            const val_reg0 = try self.genExpr(value, hoisted_allocs);
+            // The enum cell stores a handle, but the payload itself must
+            // use the declared field layout that match bindings will read.
+            const field_context: ?*const ast.Type = switch (field.ty.*) {
+                .array, .tuple => field.ty,
+                else => null,
+            };
+            const val_reg0 = try self.genExprWithExpectedTy(value, field_context, hoisted_allocs);
             const val_reg = try self.prepareIndexTransferValue(value, val_reg0, hoisted_allocs);
             self.outPrint("    store {s}+{}, {s} as {s}\n", .{ target, layout.offset, val_reg, layout.ty_str }) catch return CodegenError.CodegenError;
             // DEF-TEXT31-ENUM-WRAP-TEMP: the payload is stored into the
@@ -24150,7 +24167,7 @@ pub const Codegen = struct {
             },
             .repeat_array_literal => |lit| {
                 const reg = try self.newTmp();
-                try self.genRepeatArrayLiteralInto(reg, expr, &lit, hoisted_allocs);
+                try self.genRepeatArrayLiteralInto(reg, expr, &lit, null, hoisted_allocs);
                 return reg;
             },
             .match_expr => |mat| {
@@ -28482,4 +28499,44 @@ test "SLA text iterator: views share their source without overwriting held prefi
     try t.expectEqual(4, cg.iter_chain_stages.items.len);
     const original = (try cg.iterChainPlan(&local)).?;
     try t.expect(original.tail == prefix.tail and original.source == prefix.source);
+}
+
+test "SLA text layout: enum arrays honor their declared stride for lists and repeats" {
+    const source =
+        \\enum Dispatch { Domestic { rates: [i32; 3] }, Free }
+        \\fn zones() -> Dispatch { return Dispatch::Domestic { rates: [17, 41, 63] }; }
+        \\fn flat() -> Dispatch { return Dispatch::Domestic { rates: [28; 3] }; }
+    ;
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var p = @import("parser.zig").Parser.init(alloc, source);
+    const prog = try p.parseProgram();
+    var tc = type_checker.TypeChecker.init(alloc);
+    defer tc.deinit();
+    tc.check_text_outputs = true;
+    try tc.checkProgram(prog);
+    var cg = Codegen.init(alloc, &tc);
+    defer cg.deinit();
+    const sa = try cg.generate(prog);
+    var rows = std.mem.splitScalar(u8, sa, '\n');
+    var arrays: usize = 0;
+    while (rows.next()) |row| {
+        const suffix = " = alloc 12";
+        if (!std.mem.endsWith(u8, row, suffix)) continue;
+        const reg = std.mem.trim(u8, row[0 .. row.len - suffix.len], " ");
+        const store = try std.fmt.allocPrint(alloc, "    store {s}+", .{reg});
+        var offset: usize = 0;
+        while (offset < 12) {
+            const line = rows.next() orelse return error.TestUnexpectedResult;
+            if (!std.mem.startsWith(u8, line, store)) continue;
+            const slot = try std.fmt.allocPrint(alloc, "{s}{d}, ", .{ store, offset });
+            try t.expect(std.mem.startsWith(u8, line, slot));
+            try t.expect(std.mem.endsWith(u8, line, " as i32"));
+            offset += 4;
+        }
+        arrays += 1;
+    }
+    try t.expectEqual(2, arrays);
 }

@@ -20978,6 +20978,18 @@ pub const Codegen = struct {
         }
     }
 
+    // A tagged value stores the array pointer, not its stride. The
+    // consumer reads at the declared width of the selected variant.
+    // Only that variant may provide an array layout to a literal.
+    fn genTaggedPayload(self: *Codegen, arg: *ast.Node, payload: ?*const ast.Type, hoisted_allocs: *const std.array_list.Managed([]const u8)) CodegenError![]const u8 {
+        const layout = if (payload) |ty| switch (ty.*) {
+            .array => ty,
+            else => null,
+        } else null;
+        const raw = try self.genExprWithExpectedTy(arg, layout, hoisted_allocs);
+        return self.prepareIndexTransferValue(arg, raw, hoisted_allocs);
+    }
+
     /// Lower contextual literals at the layout of the destination slot.
     /// Non-literal expressions keep their own checked representation.
     fn genExprWithExpectedTy(self: *Codegen, expr: *ast.Node, expected_ty: ?*const ast.Type, hoisted_allocs: *const std.array_list.Managed([]const u8)) CodegenError![]const u8 {
@@ -24477,16 +24489,8 @@ pub const Codegen = struct {
                 }
                 if (lowering_rules.isOptionSomeCall(call)) {
                     if (call.args.len != 1) return CodegenError.CodegenError;
-                    // The Some cell holds a pointer. Its array literal must
-                    // use the element stride seen by the declared reader,
-                    // not the default width of an unsuffixed integer.
                     const payload = if (expr_slot_ty) |slot| optionInnerType(slot) else null;
-                    const layout = if (payload) |ty| switch (ty.*) {
-                        .array => ty,
-                        else => null,
-                    } else null;
-                    const value_reg0 = try self.genExprWithExpectedTy(call.args[0], layout, hoisted_allocs);
-                    const value_reg = try self.prepareIndexTransferValue(call.args[0], value_reg0, hoisted_allocs);
+                    const value_reg = try self.genTaggedPayload(call.args[0], payload, hoisted_allocs);
                     const reg = try self.newTmp();
                     self.outPrint("    EXPAND OPTION_NEW_SOME {s}, {s}\n", .{ reg, value_reg }) catch return CodegenError.CodegenError;
                     try self.releaseOrMarkMovedConstructorPayload(call.args[0], value_reg, hoisted_allocs);
@@ -24501,8 +24505,8 @@ pub const Codegen = struct {
                 }
                 if (lowering_rules.isResultOkCall(call)) {
                     if (call.args.len != 1) return CodegenError.CodegenError;
-                    const value_reg0 = try self.genExpr(call.args[0], hoisted_allocs);
-                    const value_reg = try self.prepareIndexTransferValue(call.args[0], value_reg0, hoisted_allocs);
+                    const payload = if (expr_slot_ty) |slot| resultOkType(slot) else null;
+                    const value_reg = try self.genTaggedPayload(call.args[0], payload, hoisted_allocs);
                     const reg = try self.newTmp();
                     self.outPrint("    EXPAND RESULT_NEW_OK {s}, {s}\n", .{ reg, value_reg }) catch return CodegenError.CodegenError;
                     try self.releaseOrMarkMovedConstructorPayload(call.args[0], value_reg, hoisted_allocs);
@@ -24511,8 +24515,8 @@ pub const Codegen = struct {
                 }
                 if (lowering_rules.isResultErrCall(call)) {
                     if (call.args.len != 1) return CodegenError.CodegenError;
-                    const value_reg0 = try self.genExpr(call.args[0], hoisted_allocs);
-                    const value_reg = try self.prepareIndexTransferValue(call.args[0], value_reg0, hoisted_allocs);
+                    const payload = if (expr_slot_ty) |slot| resultErrType(slot) else null;
+                    const value_reg = try self.genTaggedPayload(call.args[0], payload, hoisted_allocs);
                     const reg = try self.newTmp();
                     self.outPrint("    EXPAND RESULT_NEW_ERR {s}, {s}\n", .{ reg, value_reg }) catch return CodegenError.CodegenError;
                     try self.releaseOrMarkMovedConstructorPayload(call.args[0], value_reg, hoisted_allocs);
@@ -28706,4 +28710,37 @@ test "SLA text ownership: a fresh line result gives its label one lexical cleanu
     try t.expectEqual(1, std.mem.count(u8, sa[discard..], "EXPAND STRING_BUF_FREE "));
     try t.expectEqual(1, std.mem.count(u8, sa[body..], "EXPAND STRING_BUF_FREE sku\n"));
     try t.expectEqual(0, std.mem.count(u8, sa[body..], "EXPAND STRING_BUF_FREE units"));
+}
+
+test "SLA text layout: Result array stores use the selected arm, independent of its sibling" {
+    const source =
+        \\fn accepted() -> Result<[i32; 3], [i64; 3]> { return Ok([15, 31, 58]); }
+        \\fn deferred() -> Result<[i64; 3], [i32; 3]> { Err([29; 3]) }
+        \\fn annual() -> Result<[i32; 3], [i64; 3]> { return Err([51, 49, 25]); }
+        \\fn daily() -> Result<[i64; 3], [i32; 3]> { Ok([14; 3]) }
+    ;
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var p = @import("parser.zig").Parser.init(alloc, source);
+    const prog = try p.parseProgram();
+    var tc = type_checker.TypeChecker.init(alloc);
+    defer tc.deinit();
+    tc.check_text_outputs = true;
+    try tc.checkProgram(prog);
+    var cg = Codegen.init(alloc, &tc);
+    defer cg.deinit();
+    const sa = try cg.generate(prog);
+    const a = std.mem.indexOf(u8, sa, "@sla__accepted(") orelse return error.TestUnexpectedResult;
+    const b = std.mem.indexOfPos(u8, sa, a, "@sla__deferred(") orelse return error.TestUnexpectedResult;
+    const c = std.mem.indexOfPos(u8, sa, b, "@sla__annual(") orelse return error.TestUnexpectedResult;
+    const d = std.mem.indexOfPos(u8, sa, c, "@sla__daily(") orelse return error.TestUnexpectedResult;
+    for ([_][]const u8{ sa[a..b], sa[b..c], sa[c..d], sa[d..] }, 0..) |part, i| {
+        const ok = i == 0 or i == 3;
+        const narrow = i < 2;
+        try t.expectEqual(1, std.mem.count(u8, part, if (ok) "EXPAND RESULT_NEW_OK " else "EXPAND RESULT_NEW_ERR "));
+        try t.expectEqual(1, std.mem.count(u8, part, if (narrow) " = alloc 12\n" else " = alloc 24\n"));
+        try t.expectEqual(3, std.mem.count(u8, part, if (narrow) " as i32\n" else " as i64\n"));
+    }
 }

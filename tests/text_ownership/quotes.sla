@@ -1,0 +1,30 @@
+@import "sa_std/core/result.sa"
+
+fn quote(^data: Result<[i32; 3], [i32; 3]>) -> i32 {
+    match data {
+        Ok(prices) => { return prices[0] + prices[1] * 10 + prices[2] * 100; },
+        Err(delays) => { return 10000 + delays[0] + delays[1] * 10 + delays[2] * 100; },
+    };
+}
+
+fn daily_prices() -> Result<[i32; 3], [i32; 3]> {
+    return Ok([15, 31, 58]);
+}
+
+fn waiting_days() -> Result<[i32; 3], [i32; 3]> {
+    Err([29; 3])
+}
+
+@test "ordered prices and uniform delays retain all three entries"() {
+    let daily = daily_prices();
+    if quote(^daily) != 6125 { panic(7381); };
+    let waiting = waiting_days();
+    if quote(^waiting) != 13219 { panic(7382); };
+}
+
+@test "each local result uses the declared quote layout"() {
+    let fixed: Result<[i32; 3], [i32; 3]> = Ok([14; 3]);
+    if quote(^fixed) != 1554 { panic(7383); };
+    const later: Result<[i32; 3], [i32; 3]> = Err([51, 49, 25]);
+    if quote(^later) != 13041 { panic(7384); };
+}

@@ -85,6 +85,43 @@ fn jsonErrorsFor(options: plugin_cli.SlaCliOptions, extra_args: []const []const 
     return options.json or options.error_format_json or hasJsonArg(extra_args) or hasErrorFormatJsonArg(extra_args);
 }
 
+fn writeCheckJson(
+    allocator: std.mem.Allocator,
+    stderr: *std.Io.Writer,
+    file: []const u8,
+    err: anyerror,
+    message: []const u8,
+    line: ?usize,
+    column: ?usize,
+) !void {
+    const diag = .{
+        .code = @errorName(err),
+        .message = message,
+        .file = file,
+        .line = line,
+        .column = column,
+    };
+    const json_bytes = try std.json.Stringify.valueAlloc(allocator, diag, .{});
+    defer allocator.free(json_bytes);
+    try stderr.writeAll(json_bytes);
+    try stderr.writeByte('\n');
+}
+
+fn reportMissingCheckImport(
+    allocator: std.mem.Allocator,
+    stderr: *std.Io.Writer,
+    file: []const u8,
+    missing: []const u8,
+    json: bool,
+) !void {
+    const prefix = "Import Error: failed to resolve @import modules: FileNotFound: ";
+    if (!json) return stderr.print(prefix ++ "{s}\n", .{missing});
+    // Prescan records an import path, not a location in the checked file.
+    const message = try std.mem.concat(allocator, u8, &.{ prefix, missing });
+    defer allocator.free(message);
+    try writeCheckJson(allocator, stderr, file, error.FileNotFound, message, null, null);
+}
+
 /// Pass the cache-off intent to the host build/test subprocess: the
 /// host spelling is `--no-incremental`. Skipped when the user already
 /// passed it, so the flag is never duplicated.
@@ -626,6 +663,8 @@ pub fn runSlaCommandImpl(
         };
         plugin_compile_options.slaProfileStage(stderr, profile, "check source expand", stage_start);
 
+        const json_diagnostics = jsonErrorsFor(options, args[options.passthrough_start..]);
+
         stage_start = sio.nanoTimestamp();
         const sla_base_dir = std.fs.path.dirname(file) orelse ".";
         var p = parser_mod.Parser.initWithDirAndOptions(allocator, expanded_content, sla_base_dir, .{
@@ -633,7 +672,7 @@ pub fn runSlaCommandImpl(
         });
         const prog = p.parseProgram() catch |err| {
             if (p.prescan_import_failure) |failed_import| {
-                try stderr.print("Import Error: failed to resolve @import modules: FileNotFound: {s}\n", .{failed_import});
+                try reportMissingCheckImport(allocator, stderr, file, failed_import, json_diagnostics);
                 return 1;
             }
             try p.printDiagnostic(stderr, file, err);
@@ -661,7 +700,7 @@ pub fn runSlaCommandImpl(
             .no_cache = noCacheFor(options, args[options.passthrough_start..]),
         }, &import_modules, &root_import_groups, &contract_imports) catch |err| {
             if (p.prescan_import_failure) |failed_import| {
-                try stderr.print("Import Error: failed to resolve @import modules: FileNotFound: {s}\n", .{failed_import});
+                try reportMissingCheckImport(allocator, stderr, file, failed_import, json_diagnostics);
                 return 1;
             }
             try stderr.print("Import Error: failed to expand @import SLA sources: {}\n", .{err});
@@ -733,18 +772,8 @@ pub fn runSlaCommandImpl(
                     column = pos.column;
                 }
             }
-            if (jsonErrorsFor(options, args[options.passthrough_start..])) {
-                const diag = .{
-                    .code = @errorName(err),
-                    .message = tc.last_error,
-                    .file = file,
-                    .line = line,
-                    .column = column,
-                };
-                const json_bytes = try std.json.Stringify.valueAlloc(allocator, diag, .{});
-                defer allocator.free(json_bytes);
-                try stderr.writeAll(json_bytes);
-                try stderr.writeByte('\n');
+            if (json_diagnostics) {
+                try writeCheckJson(allocator, stderr, file, err, tc.last_error, line, column);
             } else if (line) |ln| {
                 try stderr.print("Type Check Error: failed to verify types: {s} ({}) at {s}:{}:{}\n", .{ tc.last_error, err, file, ln, column.? });
             } else {

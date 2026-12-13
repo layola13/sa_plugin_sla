@@ -83,18 +83,27 @@ pub const Desugarer = struct {
     const ExitChain = struct {
         blocks: []const DeferList = &.{},
         loop_start: usize = 0,
-        scalar_return: bool = false,
-        // Only the immediate branches of a returned if expression
+        // An explicitly typed local can have a scalar initializer even
+        // in a function with no result. Neither context is inferred.
+        scalar_slots: enum { none, locals, locals_and_result } = .none,
+        // Only the immediate branches of a value-producing if expression
         // produce its value. Ordinary statement blocks never do.
         value_branch: bool = false,
     };
 
     fn functionScope(self: *const Desugarer, func: *const ast.FuncDecl) ExitChain {
         if (!self.text_exits or func.is_async or func.is_arena or func.ret_ty.* != .primitive) return .{};
-        return .{ .scalar_return = switch (func.ret_ty.primitive) {
+        if (isScalar(func.ret_ty)) return .{ .scalar_slots = .locals_and_result };
+        if (func.ret_ty.primitive == .void_type) return .{ .scalar_slots = .locals };
+        return .{};
+    }
+
+    fn isScalar(ty: *const ast.Type) bool {
+        if (ty.* != .primitive) return false;
+        return switch (ty.primitive) {
             .i8, .i16, .i32, .i64, .isize, .u8, .u16, .u32, .u64, .usize, .f32, .f64, .integer, .float, .boolean => true,
             else => false,
-        } };
+        };
     }
 
     fn hasTail(block: []const *ast.Node) bool {
@@ -110,7 +119,7 @@ pub const Desugarer = struct {
 
     fn enteringLoop(self: *const Desugarer, parent: ExitChain) ExitChain {
         if (!self.text_exits) return .{};
-        return .{ .blocks = parent.blocks, .loop_start = parent.blocks.len, .scalar_return = parent.scalar_return };
+        return .{ .blocks = parent.blocks, .loop_start = parent.blocks.len, .scalar_slots = parent.scalar_slots };
     }
 
     fn processBlock(self: *Desugarer, stmts: []const *ast.Node, outer: ExitChain) DesugarError![]const *ast.Node {
@@ -123,7 +132,7 @@ pub const Desugarer = struct {
         try chain.appendSlice(outer.blocks);
         try chain.append(defers);
 
-        const nested: ExitChain = .{ .blocks = chain.items, .loop_start = outer.loop_start, .scalar_return = outer.scalar_return };
+        const nested: ExitChain = .{ .blocks = chain.items, .loop_start = outer.loop_start, .scalar_slots = outer.scalar_slots };
         var saved_tail: ?*ast.Node = null;
         var last_was_exit = false;
         for (stmts, 0..) |stmt, index| {
@@ -140,7 +149,7 @@ pub const Desugarer = struct {
                     // Return statements are handled here, not by
                     // processStmtChildren. Expand value branches before
                     // taking any enclosing return snapshot.
-                    if (outer.scalar_return) {
+                    if (outer.scalar_slots == .locals_and_result) {
                         if (ret.value) |value| {
                             if (ordinaryIf(value)) try self.processIf(value, nested, true);
                         }
@@ -262,7 +271,16 @@ pub const Desugarer = struct {
                 if (stmt.for_stmt.end) |end| try self.processExpr(end, chain);
                 stmt.for_stmt.body = try self.processBlock(stmt.for_stmt.body, self.enteringLoop(chain));
             },
-            .let_stmt => try self.processExpr(stmt.let_stmt.value, chain),
+            .let_stmt => |binding| {
+                // Do not append a cleanup as the branch's new value. A
+                // typed scalar initializer uses the same snapshots as a
+                // scalar result, before the binding itself comes in scope.
+                if (chain.scalar_slots != .none and binding.ty != null and isScalar(binding.ty.?) and ordinaryIf(binding.value)) {
+                    try self.processIf(binding.value, chain, true);
+                } else {
+                    try self.processExpr(binding.value, chain);
+                }
+            },
             .let_else_stmt => {
                 try self.processExpr(stmt.let_else_stmt.value, chain);
                 stmt.let_else_stmt.else_block = try self.processBlock(stmt.let_else_stmt.else_block, chain);
@@ -534,4 +552,49 @@ test "text defer exits: the selected scalar branch keeps its tail across cleanup
     try equal(no[0].let_stmt.name, no[3].expr_stmt.identifier);
     try equal("finish_quote", body[1].expr_stmt.call_expr.func_name);
     try equal(body[0].let_stmt.name, body[2].return_stmt.value.?.identifier);
+}
+
+test "text defer exits: an explicit scalar local receives the selected value before outer cleanup" {
+    const expect = std.testing.expect;
+    const equal = std.testing.expectEqualStrings;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var parser = @import("parser.zig").Parser.init(a,
+        \\fn show(standard: bool, total: i32) {
+        \\    defer finish_quote();
+        \\    let amount: i32 = if standard {
+        \\        defer finish_standard();
+        \\        base(total)
+        \\    } else {
+        \\        total
+        \\    };
+        \\    publish(amount);
+        \\}
+        \\fn finish_quote() {}
+        \\fn finish_standard() {}
+        \\fn base(total: i32) -> i32 { return total + 4; }
+        \\fn publish(amount: i32) {}
+    );
+    const program = try parser.parseProgram();
+    var pass = Desugarer.init(a);
+    pass.text_exits = true;
+    try pass.desugarProgram(program);
+
+    const body = program.program.decls[0].func_decl.body;
+    try expect(body.len == 3 and body[0].* == .let_stmt);
+    const binding = body[0].let_stmt;
+    try equal("amount", binding.name);
+    try expect(binding.ty.?.primitive == .i32);
+    const yes = binding.value.if_expr.then_block;
+    try expect(yes.len == 3 and yes[0].* == .let_stmt);
+    try equal("base", yes[0].let_stmt.value.call_expr.func_name);
+    try equal("finish_standard", yes[1].expr_stmt.call_expr.func_name);
+    try equal(yes[0].let_stmt.name, yes[2].expr_stmt.identifier);
+    const no = binding.value.if_expr.else_block.?;
+    try expect(no.len == 1);
+    try equal("total", no[0].expr_stmt.identifier);
+    try equal("publish", body[1].expr_stmt.call_expr.func_name);
+    try equal(binding.name, body[1].expr_stmt.call_expr.args[0].identifier);
+    try equal("finish_quote", body[2].expr_stmt.call_expr.func_name);
 }

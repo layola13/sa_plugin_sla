@@ -2521,7 +2521,7 @@ pub const Codegen = struct {
     }
 
     fn typeOwnsForIndexTake(self: *Codegen, ty: *const ast.Type, depth: usize) bool {
-        if (depth > 8) return false;
+        if (depth > 8 or cloneSlotIsAddress(ty)) return false;
         if (lowering_rules.isStringType(ty)) return true;
         if (vecElementType(ty) != null) return true;
         if (lowering_rules.growVecElementType(ty) != null) return true;
@@ -2686,7 +2686,7 @@ pub const Codegen = struct {
         const target_ty = self.resolvedTypeForExpr(idx.target) orelse return false;
         const is_grow = lowering_rules.growVecElementType(target_ty) != null;
         const elem_ty = vecElementType(target_ty) orelse lowering_rules.growVecElementType(target_ty) orelse return false;
-        if (!self.emptyValueMakeable(elem_ty, 0)) return false;
+        if (cloneSlotIsAddress(elem_ty) or !self.emptyValueMakeable(elem_ty, 0)) return false;
         const empty_reg = (try self.genEmptyValueReg(elem_ty)) orelse return false;
         const ptr_def = if (is_grow) "GrowVec_ptr" else "Vec_ptr";
         const vec_receiver = try self.genVecOwnerReceiver(idx.target, hoisted_allocs);
@@ -15744,6 +15744,10 @@ pub const Codegen = struct {
         // ownership-transfer point, same as field extraction.
         if (expr.* != .field_expr and expr.* != .index_expr and !self.isSmartPointerDerefExpr(expr)) return null;
         const result_ty = self.tc.expr_types.get(expr) orelse return null;
+        // An address-typed result aliases its referent even at a transfer
+        // site. This is about the projected type, not the receiver: an
+        // owned field of a borrowed record can still require a copy.
+        if (cloneSlotIsAddress(result_ty)) return null;
         // 50156 C: a Vec/GrowVec whole-element place transfers by
         // true take/replace instead of clone: the shallow register
         // moves to the new owner and the source slot receives a
@@ -28718,6 +28722,52 @@ test "SLA text ownership: embedded address slots agree with drop plans and keep 
     const before = cg.out.items.len;
     try t.expect((try cg.genDeepCloneValue("caption", &borrowed)) != null);
     try t.expectEqual(1, std.mem.count(u8, cg.out.items[before..], "EXPAND STRING_BUF_CLONE "));
+}
+
+test "SLA text ownership: a projected address is neither copied as an owner nor replaced with an empty owner" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var tc = type_checker.TypeChecker.init(alloc);
+    defer tc.deinit();
+    tc.check_text_outputs = true;
+    var cg = Codegen.init(alloc, &tc);
+    defer cg.deinit();
+    var hoisted = std.array_list.Managed([]const u8).init(alloc);
+    defer hoisted.deinit();
+
+    var label = ast.Type{ .user_defined = .{ .name = "String", .generics = &.{} } };
+    var view = ast.Type{ .borrow = &label };
+    var addr = ast.Type{ .pointer = &label };
+    var source = ast.Node{ .identifier = "entries" };
+    var i = ast.Node{ .identifier = "position" };
+    var selected = ast.Node{ .index_expr = .{ .target = &source, .index = &i } };
+    var holder = ast.Node{ .identifier = "record" };
+    var field = ast.Node{ .field_expr = .{ .expr = &holder, .field_name = "title" } };
+    var reads = ast.Type{ .user_defined = .{ .name = "Vec", .generics = &.{&view} } };
+    var cells = ast.Type{ .user_defined = .{ .name = "GrowVec", .generics = &.{&addr} } };
+    for ([_]*ast.Type{ &reads, &cells }) |collection| {
+        const slot = collection.user_defined.generics[0];
+        try tc.expr_types.put(&source, collection);
+        try tc.expr_types.put(&selected, slot);
+        try tc.expr_types.put(&field, slot);
+        try t.expect(!cg.indexTakeQualifies(&selected));
+        try t.expectEqualStrings("picked", try cg.prepareIndexTransferValue(&selected, "picked", &hoisted));
+        try cg.emitIndexTakeAfterStore(&selected, &hoisted);
+        try t.expect(!try cg.emitIndexTakeNull(&selected.index_expr, &hoisted));
+        try t.expect((try cg.cloneBorrowedHandleFieldValue(&field, "title", &hoisted)) == null);
+        try t.expectEqual(0, cg.out.items.len);
+    }
+
+    var owned = ast.Type{ .user_defined = .{ .name = "Vec", .generics = &.{&label} } };
+    var reader = ast.Type{ .borrow = &owned };
+    try tc.expr_types.put(&source, &reader);
+    try tc.expr_types.put(&selected, &label);
+    try t.expect(cg.indexTakeQualifies(&selected));
+    try tc.expr_types.put(&field, &label);
+    try t.expect((try cg.cloneBorrowedHandleFieldValue(&field, "title", &hoisted)) != null);
+    try t.expectEqual(1, std.mem.count(u8, cg.out.items, "EXPAND STRING_BUF_CLONE "));
 }
 
 test "SLA text ownership: a fresh line result gives its label one lexical cleanup" {

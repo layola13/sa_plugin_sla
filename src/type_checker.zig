@@ -879,6 +879,9 @@ pub const TypeChecker = struct {
         place: FieldPlace,
         borrower: []const u8,
         def_scope: *Scope,
+        // A known direct loan of a local value. Unknown origins and
+        // aliases keep the existing conservative overlap rule.
+        value_root_uid: ?u64 = null,
     };
 
     // SEG93: a recorded by-value move of a place. The root binding's
@@ -2794,10 +2797,40 @@ pub const TypeChecker = struct {
         return false;
     }
 
+    // Only distinguish local numeric values with independent storage.
+    // A reference, a pointer projection, or a collection handle can still
+    // designate the same storage despite different root declarations.
+    fn textValueRootUid(self: *TypeChecker, scope: *Scope, name: []const u8) ?u64 {
+        if (!self.check_text_outputs or self.text_probing_overload) return null;
+        const sym = scope.lookup(name) orelse return null;
+        if (sym.storage_external or sym.borrow_source != null) return null;
+        if (self.global_scope) |globals| {
+            if (globals.lookupLocal(name) == sym) return null;
+        }
+        const initializer = sym.init_node orelse return null;
+        switch (sym.ty.*) {
+            .primitive => if (!isNumericType(sym.ty) or initializer.* != .literal) return null,
+            .array => |arr| if (!isNumericType(arr.elem) or initializer.* != .array_literal) return null,
+            .user_defined => |ud| {
+                if (initializer.* != .struct_literal or initializer.struct_literal.update_expr != null) return null;
+                const decl = self.structs.get(ud.name) orelse return null;
+                if (decl.fields.len == 0 or !structFieldsAllNumeric(decl)) return null;
+            },
+            else => return null,
+        }
+        return self.moveRootUid(sym);
+    }
+
+    fn separateTextBorrowRoot(self: *TypeChecker, scope: *Scope, entry: FieldBorrow) bool {
+        const original = entry.value_root_uid orelse return false;
+        const current = self.textValueRootUid(scope, entry.place.root) orelse return false;
+        return current != original;
+    }
+
     fn liveFieldBorrowConflict(self: *TypeChecker, scope: *Scope, place: FieldPlace) ?FieldBorrow {
         for (self.field_borrows.items) |entry| {
             if (!self.fieldBorrowIsLive(scope, entry)) continue;
-            if (fieldPlacesOverlap(entry.place, place)) return entry;
+            if (fieldPlacesOverlap(entry.place, place) and !self.separateTextBorrowRoot(scope, entry)) return entry;
         }
         return null;
     }
@@ -2806,6 +2839,7 @@ pub const TypeChecker = struct {
         for (self.field_borrows.items) |entry| {
             if (!std.mem.eql(u8, entry.place.root, root)) continue;
             if (!self.fieldBorrowIsLive(scope, entry)) continue;
+            if (self.separateTextBorrowRoot(scope, entry)) continue;
             return entry;
         }
         return null;
@@ -2835,8 +2869,16 @@ pub const TypeChecker = struct {
     }
 
     fn registerFieldBorrow(self: *TypeChecker, scope: *Scope, place: FieldPlace, borrower: []const u8) TypeError!void {
+        // A rebinding can carry a loan from a different lexical frame.
+        return self.registerDeclaredBorrow(scope, place, borrower, false);
+    }
+
+    fn registerDeclaredBorrow(self: *TypeChecker, scope: *Scope, place: FieldPlace, borrower: []const u8, direct: bool) TypeError!void {
         self.dropFieldBorrowsOf(scope, borrower);
-        self.field_borrows.append(.{ .place = place, .borrower = borrower, .def_scope = scope }) catch return TypeError.OutOfMemory;
+        // Registration follows declaration, so a same-spelled borrower
+        // could already hide the source. Never infer an id in that case.
+        const uid = if (direct and !std.mem.eql(u8, place.root, borrower)) self.textValueRootUid(scope, place.root) else null;
+        self.field_borrows.append(.{ .place = place, .borrower = borrower, .def_scope = scope, .value_root_uid = uid }) catch return TypeError.OutOfMemory;
     }
 
     // ---- SEG93: per-field move tracking (option A, Rust partial moves) ----
@@ -10414,7 +10456,7 @@ pub const TypeChecker = struct {
 
     fn fieldBorrowRecorded(borrows: []const FieldBorrow, entry: FieldBorrow) bool {
         for (borrows) |b| {
-            if (std.mem.eql(u8, b.borrower, entry.borrower) and fieldPlacesIdentical(b.place, entry.place)) return true;
+            if (b.value_root_uid == entry.value_root_uid and std.mem.eql(u8, b.borrower, entry.borrower) and fieldPlacesIdentical(b.place, entry.place)) return true;
         }
         return false;
     }
@@ -10714,7 +10756,7 @@ pub const TypeChecker = struct {
                             scope.lookupLocal(let.name).?.borrow_source = source;
                         }
                         if (self.borrowPlaceOfValue(scope, let.value)) |place| {
-                            try self.registerFieldBorrow(scope, place, let.name);
+                            try self.registerDeclaredBorrow(scope, place, let.name, let.value.* == .borrow_expr);
                         }
                     }
                 }
@@ -10864,7 +10906,7 @@ pub const TypeChecker = struct {
                         scope.lookupLocal(c.name).?.borrow_source = source;
                     }
                     if (self.borrowPlaceOfValue(scope, c.value)) |place| {
-                        try self.registerFieldBorrow(scope, place, c.name);
+                        try self.registerDeclaredBorrow(scope, place, c.name, c.value.* == .borrow_expr);
                     }
                 }
             },
@@ -16303,4 +16345,75 @@ test "SLA text scope states: branch and loop boundaries retain separate outer ob
     var name = ast.Node{ .identifier = "amount" };
     try t.expectError(TypeError.UseBeforeInit, tc.checkExpr(&name, inner));
     try t.expectError(TypeError.UseAfterMove, tc.checkExpr(&name, outer));
+}
+
+test "SLA text local loans: distinct local price records can each lend their cents field" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const source =
+        \\struct Rate { cents: i32, days: i32, }
+        \\fn cost() -> i32 {
+        \\    let price = Rate { cents: 11, days: 2 };
+        \\    let charge = &price.cents;
+        \\    var tax: i32;
+        \\    {
+        \\        let price = Rate { cents: 2, days: 1 };
+        \\        let fee = &price.cents;
+        \\        tax = *fee;
+        \\    }
+        \\    return *charge + tax;
+        \\}
+    ;
+    var parser = @import("parser.zig").Parser.init(arena.allocator(), source);
+    const program = try parser.parseProgram();
+    var tc = TypeChecker.init(arena.allocator());
+    defer tc.deinit();
+    tc.check_text_outputs = true;
+    try tc.checkProgram(program);
+}
+
+test "SLA text local loans: outer loan survives shadowing and ambiguous overlaps stay conflicts" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var tc = TypeChecker.init(alloc);
+    defer tc.deinit();
+    tc.check_text_outputs = true;
+    const outer = try Scope.init(alloc, null);
+    defer outer.deinit();
+    const inner = try Scope.init(alloc, outer);
+    defer inner.deinit();
+    var price = ast.Type{ .primitive = .i32 };
+    var rates = ast.Type{ .array = .{ .elem = &price, .len = 2 } };
+    var loan = ast.Type{ .borrow = &price };
+    var first = ast.Node{ .literal = .{ .int_val = 1 } };
+    var last = ast.Node{ .literal = .{ .int_val = 2 } };
+    var base = ast.Node{ .array_literal = .{ .elements = &.{ &first, &last } } };
+    var local = ast.Node{ .array_literal = .{ .elements = &.{ &last, &first } } };
+    try outer.define("rates", &rates, false);
+    outer.lookupLocal("rates").?.init_node = &base;
+    try inner.define("rates", &rates, false);
+    inner.lookupLocal("rates").?.init_node = &local;
+    try outer.define("a", &loan, false);
+    try inner.define("b", &loan, false);
+    const left = TypeChecker.FieldPlace{ .root = "rates", .segs = &.{"0"} };
+    const right = TypeChecker.FieldPlace{ .root = "rates", .segs = &.{"1"} };
+    const unknown = TypeChecker.FieldPlace{ .root = "rates", .segs = &.{"*"} };
+    try tc.registerDeclaredBorrow(outer, left, "a", true);
+    try t.expect(tc.liveFieldBorrowConflict(inner, left) == null);
+    try t.expect(tc.rootHasLiveFieldBorrow(inner, "rates") == null);
+    try tc.registerDeclaredBorrow(inner, left, "b", true);
+    for ([_]*Scope{ outer, inner }) |scope| {
+        try t.expect(tc.liveFieldBorrowConflict(scope, left) != null);
+        try t.expect(tc.liveFieldBorrowConflict(scope, right) == null);
+        try t.expect(tc.liveFieldBorrowConflict(scope, unknown) != null);
+        try t.expect(tc.rootHasLiveFieldBorrow(scope, "rates") != null);
+    }
+    tc.dropFieldBorrowsOf(inner, "b");
+    try t.expect(tc.liveFieldBorrowConflict(inner, left) == null);
+    try t.expect(tc.liveFieldBorrowConflict(outer, left) != null);
+    try outer.define("alias", &loan, false);
+    try tc.registerFieldBorrow(outer, left, "alias");
+    try t.expect(tc.liveFieldBorrowConflict(inner, left) != null);
 }

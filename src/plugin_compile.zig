@@ -748,6 +748,7 @@ fn runSlaFrontend(
     // stage ever sees a defer_stmt.
     stage_start = sio.nanoTimestamp();
     var defer_desugarer = defer_desugar.Desugarer.init(allocator);
+    defer_desugarer.text_exits = tc.check_text_outputs;
     defer_desugarer.desugarProgram(expanded_prog) catch |err| {
         try stderr.print("Defer Desugar Error: {s} ({})\n", .{ defer_desugarer.errorMessage(), err });
         return null;

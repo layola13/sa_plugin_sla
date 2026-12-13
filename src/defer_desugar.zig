@@ -26,6 +26,8 @@ pub const DesugarError = error{ DesugarFailed, OutOfMemory };
 pub const Desugarer = struct {
     allocator: std.mem.Allocator,
     counter: usize = 0,
+    // Set by the ordinary text check and build entry points only.
+    text_exits: bool = false,
     err_buf: [512]u8 = undefined,
     err_len: usize = 0,
 
@@ -57,16 +59,16 @@ pub const Desugarer = struct {
     pub fn desugarProgram(self: *Desugarer, program: *ast.Node) DesugarError!void {
         for (program.program.decls) |decl| {
             switch (decl.*) {
-                .func_decl => decl.func_decl.body = try self.processBlock(decl.func_decl.body, &.{}),
-                .test_decl => decl.test_decl.body = try self.processBlock(decl.test_decl.body, &.{}),
+                .func_decl => decl.func_decl.body = try self.processBlock(decl.func_decl.body, .{}),
+                .test_decl => decl.test_decl.body = try self.processBlock(decl.test_decl.body, .{}),
                 .impl_decl => {
                     for (decl.impl_decl.methods) |method| {
                         if (method.* == .func_decl) {
-                            method.func_decl.body = try self.processBlock(method.func_decl.body, &.{});
+                            method.func_decl.body = try self.processBlock(method.func_decl.body, .{});
                         }
                     }
                 },
-                .macro_decl => decl.macro_decl.body = try self.processBlock(decl.macro_decl.body, &.{}),
+                .macro_decl => decl.macro_decl.body = try self.processBlock(decl.macro_decl.body, .{}),
                 else => {},
             }
         }
@@ -76,19 +78,26 @@ pub const Desugarer = struct {
     /// registration order.
     const DeferList = std.array_list.Managed(*ast.Node);
 
-    /// Process one statement list. `outer` is the chain of defer
-    /// lists of enclosing blocks within the current loop body (or
-    /// the whole function outside loops), innermost last; `return`
-    /// runs the whole chain, break/continue run the whole chain too
-    /// (the chain is reset at loop boundaries by the caller).
-    fn processBlock(self: *Desugarer, stmts: []const *ast.Node, outer: []const DeferList) DesugarError![]const *ast.Node {
+    /// A return exits the whole function. Loop control exits only
+    /// the suffix starting with the nearest enclosing loop body.
+    const ExitChain = struct {
+        blocks: []const DeferList = &.{},
+        loop_start: usize = 0,
+    };
+
+    fn enteringLoop(self: *const Desugarer, parent: ExitChain) ExitChain {
+        if (!self.text_exits) return .{};
+        return .{ .blocks = parent.blocks, .loop_start = parent.blocks.len };
+    }
+
+    fn processBlock(self: *Desugarer, stmts: []const *ast.Node, outer: ExitChain) DesugarError![]const *ast.Node {
         var out = std.array_list.Managed(*ast.Node).init(self.allocator);
         errdefer out.deinit();
         var defers = DeferList.init(self.allocator);
         defer defers.deinit();
         var chain = std.array_list.Managed(DeferList).init(self.allocator);
         defer chain.deinit();
-        for (outer) |list| try chain.append(list);
+        try chain.appendSlice(outer.blocks);
         try chain.append(defers);
 
         var last_was_exit = false;
@@ -129,12 +138,12 @@ pub const Desugarer = struct {
                     last_was_exit = true;
                 },
                 .break_stmt, .continue_stmt => {
-                    try self.emitDefers(&out, chain.items);
+                    try self.emitDefers(&out, chain.items[outer.loop_start..]);
                     try out.append(stmt);
                     last_was_exit = true;
                 },
                 else => {
-                    try self.processStmtChildren(stmt, chain.items);
+                    try self.processStmtChildren(stmt, .{ .blocks = chain.items, .loop_start = outer.loop_start });
                     try out.append(stmt);
                 },
             }
@@ -191,20 +200,18 @@ pub const Desugarer = struct {
     }
 
     /// Recurse into a statement's nested blocks and expressions.
-    /// Loop bodies reset the defer chain: a break inside the loop
-    /// crosses only blocks within the loop body; defers registered
-    /// outside the loop run when the loop's enclosing block exits.
-    fn processStmtChildren(self: *Desugarer, stmt: *ast.Node, chain: []const DeferList) DesugarError!void {
+    /// A loop adds a control boundary, not a new function scope.
+    fn processStmtChildren(self: *Desugarer, stmt: *ast.Node, chain: ExitChain) DesugarError!void {
         switch (stmt.*) {
             .block_stmt => stmt.block_stmt.body = try self.processBlock(stmt.block_stmt.body, chain),
             .while_stmt => {
                 try self.processExpr(stmt.while_stmt.cond, chain);
-                stmt.while_stmt.body = try self.processBlock(stmt.while_stmt.body, &.{});
+                stmt.while_stmt.body = try self.processBlock(stmt.while_stmt.body, self.enteringLoop(chain));
             },
             .for_stmt => {
                 try self.processExpr(stmt.for_stmt.start, chain);
                 if (stmt.for_stmt.end) |end| try self.processExpr(end, chain);
-                stmt.for_stmt.body = try self.processBlock(stmt.for_stmt.body, &.{});
+                stmt.for_stmt.body = try self.processBlock(stmt.for_stmt.body, self.enteringLoop(chain));
             },
             .let_stmt => try self.processExpr(stmt.let_stmt.value, chain),
             .let_else_stmt => {
@@ -227,7 +234,7 @@ pub const Desugarer = struct {
     /// bodies and friends). Defers registered there bind to those
     /// blocks; returns and breaks inside them cross the expression
     /// block first, so the chain passes through.
-    fn processExpr(self: *Desugarer, expr: *ast.Node, chain: []const DeferList) DesugarError!void {
+    fn processExpr(self: *Desugarer, expr: *ast.Node, chain: ExitChain) DesugarError!void {
         switch (expr.*) {
             .if_expr => {
                 try self.processExpr(expr.if_expr.cond, chain);
@@ -302,7 +309,7 @@ pub const Desugarer = struct {
         // hide inside a nested block expression, which processBlock
         // handles with a fresh chain via processExpr's unsafe/if
         // arms. The body itself is processed with an empty chain.
-        try self.processExpr(body, &.{});
+        try self.processExpr(body, .{});
         return body;
     }
 
@@ -364,3 +371,67 @@ pub const Desugarer = struct {
         return copy;
     }
 };
+
+test "text defer exits: a nested return leaves the function, not just the loop" {
+    const expect = std.testing.expect;
+    const Check = struct {
+        fn calls(stmts: []const *ast.Node, names: []const []const u8) !void {
+            try std.testing.expectEqual(names.len, stmts.len);
+            for (stmts, names) |stmt, name| {
+                try std.testing.expect(stmt.* == .expr_stmt and stmt.expr_stmt.* == .call_expr);
+                try std.testing.expectEqualStrings(name, stmt.expr_stmt.call_expr.func_name);
+            }
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var parser = @import("parser.zig").Parser.init(a,
+        \\fn quote(open: bool, ready: bool, skip: bool, total: i32) -> i32 {
+        \\    defer finish_day();
+        \\    defer finish_book();
+        \\    while open {
+        \\        defer finish_batch();
+        \\        for row in 0..2 {
+        \\            defer finish_row();
+        \\            if ready {
+        \\                defer finish_branch();
+        \\                return compute(total);
+        \\            };
+        \\            if skip { continue; };
+        \\            break;
+        \\        }
+        \\        break;
+        \\    }
+        \\    return total;
+        \\}
+        \\fn finish_day() {}
+        \\fn finish_book() {}
+        \\fn finish_batch() {}
+        \\fn finish_row() {}
+        \\fn finish_branch() {}
+        \\fn compute(value: i32) -> i32 { return value + 4; }
+    );
+    const program = try parser.parseProgram();
+    var pass = Desugarer.init(a);
+    pass.text_exits = true;
+    try pass.desugarProgram(program);
+
+    const body = program.program.decls[0].func_decl.body;
+    try expect(body.len == 4 and body[0].* == .while_stmt and body[3].* == .return_stmt);
+    try Check.calls(body[1..3], &.{ "finish_book", "finish_day" });
+    const batch = body[0].while_stmt.body;
+    try expect(batch.len == 3 and batch[0].* == .for_stmt and batch[2].* == .break_stmt);
+    try Check.calls(batch[1..2], &.{"finish_batch"});
+    const row = batch[0].for_stmt.body;
+    try expect(row.len == 4 and row[3].* == .break_stmt);
+    try Check.calls(row[2..3], &.{"finish_row"});
+    const skip = row[1].expr_stmt.if_expr.then_block;
+    try expect(skip.len == 2 and skip[1].* == .continue_stmt);
+    try Check.calls(skip[0..1], &.{"finish_row"});
+    const early = row[0].expr_stmt.if_expr.then_block;
+    try expect(early.len == 7 and early[0].* == .let_stmt and early[6].* == .return_stmt);
+    try std.testing.expectEqualStrings("compute", early[0].let_stmt.value.call_expr.func_name);
+    try Check.calls(early[1..6], &.{ "finish_branch", "finish_row", "finish_batch", "finish_book", "finish_day" });
+    try std.testing.expectEqualStrings(early[0].let_stmt.name, early[6].return_stmt.value.?.identifier);
+}

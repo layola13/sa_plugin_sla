@@ -711,6 +711,7 @@ pub fn runSlaCommandImpl(
         // Goroutine syntax batch: same defer desugar as the main
         // frontend, before monomorphization.
         var check_defer_desugarer = defer_desugar.Desugarer.init(allocator);
+        check_defer_desugarer.text_exits = true;
         check_defer_desugarer.desugarProgram(expanded_prog) catch |err| {
             try stderr.print("Defer Desugar Error: {s} ({})\n", .{ check_defer_desugarer.errorMessage(), err });
             return 1;

@@ -1,0 +1,38 @@
+@import "sa_std/core/option.sa"
+
+fn service_quote(^ticket: Option<[i32; 3]>) -> i32 {
+    match ticket {
+        Some(row) => { return row[0] + row[1] * 10 + row[2] * 100; },
+        None => { return 0; },
+    };
+}
+
+fn reserved() -> Option<[i32; 3]> {
+    return Some([52, 31, 23]);
+}
+
+fn fixed() -> Option<[i32; 3]> {
+    Option::Some([29; 3])
+}
+
+@test "selected optional rates use the declared units"() {
+    let card: Option<[i32; 3]> = Some([13, 21, 37]);
+    if service_quote(^card) != 3923 { panic(7351); };
+}
+
+@test "uniform optional rates honor a named constant"() {
+    const card: Option<[i32; 3]> = Option::Some([18; 3]);
+    if service_quote(^card) != 1998 { panic(7352); };
+}
+
+@test "explicit and implicit return preserve all optional zones"() {
+    let evening = reserved();
+    if service_quote(^evening) != 2662 { panic(7353); };
+    let morning = fixed();
+    if service_quote(^morning) != 3219 { panic(7354); };
+}
+
+@test "no booked rate returns the empty quote"() {
+    let empty: Option<[i32; 3]> = None;
+    if service_quote(^empty) != 0 { panic(7355); };
+}

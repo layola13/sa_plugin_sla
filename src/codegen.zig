@@ -12558,7 +12558,7 @@ pub const Codegen = struct {
                     const prev_sret_expr = self.sret_return_expr;
                     self.sret_return_expr = self.sret_out != null and tail_expr.* == .struct_literal;
                     defer self.sret_return_expr = prev_sret_expr;
-                    const generated = try self.genExpr(tail_expr, &hoisted_allocs);
+                    const generated = try self.genExprInSlot(tail_expr, f.ret_ty, &hoisted_allocs);
                     self.sret_return_expr = prev_sret_expr;
                     break :sret_tail generated;
                 };
@@ -16298,7 +16298,7 @@ pub const Codegen = struct {
                         break :blk .{ .reg = tuple_reg, .release_after_call = false, .consume_reg = tuple_reg };
                     }
                 }
-                const arg_reg = if (param != null) try self.genExpr(arg, hoisted_allocs) else try self.genCallArg(arg, hoisted_allocs);
+                const arg_reg = if (param) |target_param| try self.genExprInSlot(arg, target_param.ty, hoisted_allocs) else try self.genCallArg(arg, hoisted_allocs);
                 const abi_moves_arg = if (param) |target_param|
                     std.mem.eql(u8, self.abiParamPrefix(target_param), "^")
                 else
@@ -18654,7 +18654,7 @@ pub const Codegen = struct {
                     const val_reg = if (lowering_rules.isStringType(let_ty) and let.value.* == .literal and let.value.literal == .string_val)
                         try self.genOwnedStringLiteral(let.value.literal.string_val, hoisted_allocs)
                     else
-                        try self.genExpr(let.value, hoisted_allocs);
+                        try self.genExprInSlot(let.value, let_ty, hoisted_allocs);
                     if (self.async_pending_return_emitted) return;
                     self.stack_alloc_bindings.put(let.name, {}) catch return CodegenError.OutOfMemory;
                     self.outPrint("    {s} = stack_alloc {}\n", .{ let.name, typeSize(let_ty) }) catch return CodegenError.CodegenError;
@@ -18678,7 +18678,7 @@ pub const Codegen = struct {
                     const raw_val_reg = if (lowering_rules.isStringType(let_ty) and let.value.* == .literal and let.value.literal == .string_val)
                         try self.genOwnedStringLiteral(let.value.literal.string_val, hoisted_allocs)
                     else
-                        try self.genExpr(let.value, hoisted_allocs);
+                        try self.genExprInSlot(let.value, let_ty, hoisted_allocs);
                     if (self.async_pending_return_emitted) return;
                     // DEF-5 clone_on_extract: the slot must hold an owned
                     // clone, not the borrowed field view. (cxlviii): a
@@ -18805,7 +18805,7 @@ pub const Codegen = struct {
                     const prev_sret_call = self.sret_call_site;
                     self.sret_call_site = let.value.* == .call_expr and self.isSretReturnType(let_ty);
                     defer self.sret_call_site = prev_sret_call;
-                    const raw_val_reg = try self.genExpr(let.value, hoisted_allocs);
+                    const raw_val_reg = try self.genExprInSlot(let.value, let_ty, hoisted_allocs);
                     if (self.async_pending_return_emitted) return;
                     // SEG-100 (xcix)(A): genExpr emits a void call bare and
                     // returns the void sentinel. There is no value to copy
@@ -19260,7 +19260,7 @@ pub const Codegen = struct {
                     const val_reg = if (lowering_rules.isStringType(const_ty) and c.value.* == .literal and c.value.literal == .string_val)
                         try self.genOwnedStringLiteral(c.value.literal.string_val, hoisted_allocs)
                     else
-                        try self.genExpr(c.value, hoisted_allocs);
+                        try self.genExprInSlot(c.value, const_ty, hoisted_allocs);
                     if (self.async_pending_return_emitted) return;
                     self.stack_alloc_bindings.put(c.name, {}) catch return CodegenError.OutOfMemory;
                     self.outPrint("    {s} = stack_alloc {}\n", .{ c.name, typeSize(const_ty) }) catch return CodegenError.CodegenError;
@@ -19278,7 +19278,7 @@ pub const Codegen = struct {
                     const raw_val_reg = if (lowering_rules.isStringType(const_ty) and c.value.* == .literal and c.value.literal == .string_val)
                         try self.genOwnedStringLiteral(c.value.literal.string_val, hoisted_allocs)
                     else
-                        try self.genExpr(c.value, hoisted_allocs);
+                        try self.genExprInSlot(c.value, const_ty, hoisted_allocs);
                     if (self.async_pending_return_emitted) return;
                     const val_reg = if (self.tc.takeReplaceSrc(c.value) != null)
                         raw_val_reg
@@ -19342,7 +19342,7 @@ pub const Codegen = struct {
                     const prev_sret_call = self.sret_call_site;
                     self.sret_call_site = c.value.* == .call_expr and self.isSretReturnType(const_ty);
                     defer self.sret_call_site = prev_sret_call;
-                    const raw_val_reg = try self.genExpr(c.value, hoisted_allocs);
+                    const raw_val_reg = try self.genExprInSlot(c.value, const_ty, hoisted_allocs);
                     if (self.async_pending_return_emitted) return;
                     if (c.value.* == .call_expr and isVoidType(const_ty)) {
                         self.void_call_bindings.put(c.name, {}) catch return CodegenError.OutOfMemory;
@@ -19436,7 +19436,7 @@ pub const Codegen = struct {
                     const val_reg = if (lowering_rules.isStringType(inner_ty) and assign.value.* == .literal and assign.value.literal == .string_val)
                         try self.genOwnedStringLiteral(assign.value.literal.string_val, hoisted_allocs)
                     else
-                        try self.genExpr(assign.value, hoisted_allocs);
+                        try self.genExprInSlot(assign.value, inner_ty, hoisted_allocs);
                     // CLXVI (muse 44828): a String/Vec handle is three
                     // words and its old buffer must be freed in place,
                     // not VEC_FREEd as a handle.
@@ -19530,7 +19530,7 @@ pub const Codegen = struct {
                                 self.outPrint("    {s} = load {s}+0 as ptr\n", .{ owner_reg, slot_reg }) catch return CodegenError.CodegenError;
                             }
                             const owner_addr = if (pod_inline) slot_reg else owner_reg;
-                            const val_reg = try self.genExpr(assign.value, hoisted_allocs);
+                            const val_reg = try self.genExprInSlot(assign.value, target_ty, hoisted_allocs);
                             try self.emitOverwrittenPlaceDropText(stmt, assign.target, owner_addr, layout.offset, target_ty);
                             self.outPrint("    store {s}+{}, {s} as {s}\n", .{ owner_addr, layout.offset, val_reg, typeString(target_ty) }) catch return CodegenError.CodegenError;
                             if (!pod_inline) try self.emitForgetMovedValue(owner_reg);
@@ -19594,7 +19594,7 @@ pub const Codegen = struct {
                                     self.outPrint("    {s} = load {s}+0 as ptr\n", .{ elem_reg, addr.ptr }) catch return CodegenError.CodegenError;
                                 }
                                 const store_base = if (pod_inline) addr.ptr else elem_reg;
-                                const val_reg = try self.genExpr(assign.value, hoisted_allocs);
+                                const val_reg = try self.genExprInSlot(assign.value, target_ty, hoisted_allocs);
                                 try self.emitOverwrittenPlaceDropText(stmt, assign.target, store_base, layout.offset, target_ty);
                                 self.outPrint("    store {s}+{}, {s} as {s}\n", .{ store_base, layout.offset, val_reg, typeString(target_ty) }) catch return CodegenError.CodegenError;
                                 if (!pod_inline) try self.emitForgetMovedValue(elem_reg);
@@ -19612,7 +19612,7 @@ pub const Codegen = struct {
                     }
                     const base_reg = try self.genExpr(field.expr, hoisted_allocs);
                     const target_ty = self.resolvedTypeForExpr(assign.target) orelse return CodegenError.CodegenError;
-                    const val_reg = try self.genExpr(assign.value, hoisted_allocs);
+                    const val_reg = try self.genExprInSlot(assign.value, target_ty, hoisted_allocs);
                     // DAG-NI: a field-to-field whole-array assignment
                     // (`q.bytes = p.bytes`) must copy the array, not
                     // store the source pointer. An array value is a
@@ -19673,7 +19673,7 @@ pub const Codegen = struct {
                     const raw_val_reg = if (lowering_rules.isStringType(target_ty) and assign.value.* == .literal and assign.value.literal == .string_val)
                         try self.genOwnedStringLiteral(assign.value.literal.string_val, hoisted_allocs)
                     else
-                        try self.genExpr(assign.value, hoisted_allocs);
+                        try self.genExprInSlot(assign.value, target_ty, hoisted_allocs);
                     // DEF-5 clone_on_extract: `u = b.field` through a
                     // borrow assigns a deep clone both phi arms own.
                     // 50156 C: when the checker annotated a replace
@@ -19841,7 +19841,7 @@ pub const Codegen = struct {
                         const prev_sret_expr = self.sret_return_expr;
                         self.sret_return_expr = self.sret_out != null and v.* == .struct_literal;
                         defer self.sret_return_expr = prev_sret_expr;
-                        const generated = try self.genExpr(v, hoisted_allocs);
+                        const generated = try self.genExprInSlot(v, self.current_fn_ret_ty, hoisted_allocs);
                         self.sret_return_expr = prev_sret_expr;
                         break :sret_ret generated;
                     };
@@ -20719,7 +20719,7 @@ pub const Codegen = struct {
                     continue;
                 }
             }
-            const elem_expected: ?*const ast.Type = if (eff_ty.* == .tuple or eff_ty.* == .array) eff_ty else null;
+            const elem_expected: ?*const ast.Type = if (eff_ty.* == .tuple or eff_ty.* == .array or optionInnerType(eff_ty) != null) eff_ty else null;
             var val_reg = try self.genExprWithExpectedTy(elem, elem_expected, hoisted_allocs);
             val_reg = try self.prepareIndexTransferValue(elem, val_reg, hoisted_allocs);
             // DEF-ARR-CTOR-COPY: a Copy aggregate element taken from a
@@ -20975,7 +20975,7 @@ pub const Codegen = struct {
             try self.genRepeatArrayLiteralInto(reg, expr, &expr.repeat_array_literal, expected_ty, hoisted_allocs);
             return reg;
         }
-        return try self.genExpr(expr, hoisted_allocs);
+        return try self.genExprInSlot(expr, expected_ty, hoisted_allocs);
     }
 
     fn genTupleLiteralInto(
@@ -21146,7 +21146,7 @@ pub const Codegen = struct {
             // use the declared field layout that match bindings will read.
             const field_context: ?*const ast.Type = switch (field.ty.*) {
                 .array, .tuple => field.ty,
-                else => null,
+                else => if (optionInnerType(field.ty) != null) field.ty else null,
             };
             const val_reg0 = try self.genExprWithExpectedTy(value, field_context, hoisted_allocs);
             const val_reg = try self.prepareIndexTransferValue(value, val_reg0, hoisted_allocs);
@@ -21798,7 +21798,7 @@ pub const Codegen = struct {
             const vec_receiver = try self.genVecOwnerReceiver(idx.target, hoisted_allocs);
             const vec_reg = vec_receiver.reg;
             const index_reg = try self.genExpr(idx.index, hoisted_allocs);
-            const val_reg = try self.genExpr(value, hoisted_allocs);
+            const val_reg = try self.genExprInSlot(value, elem_ty, hoisted_allocs);
             const len_reg = try self.newTmp();
             const in_bounds_reg = try self.newTmp();
             const hit_label = try self.newLabel("L_VEC_INDEX_ASSIGN_OK");
@@ -21917,7 +21917,7 @@ pub const Codegen = struct {
             return;
         }
         const addr = try self.genIndexAddress(idx, hoisted_allocs, 87);
-        const val_reg = try self.genExpr(value, hoisted_allocs);
+        const val_reg = try self.genExprInSlot(value, addr.elem_ty, hoisted_allocs);
         {
             const base_key = try self.dropPlaceKeyText(idx.target);
             const elem_key = if (base_key.len == 0) "" else if (idx.index.* == .literal and idx.index.literal == .int_val)
@@ -23518,6 +23518,12 @@ pub const Codegen = struct {
     }
 
     fn genExpr(self: *Codegen, expr: *ast.Node, hoisted_allocs: *const std.array_list.Managed([]const u8)) CodegenError![]const u8 {
+        return self.genExprInSlot(expr, null, hoisted_allocs);
+    }
+
+    // The destination belongs only to this expression. Nested calls and
+    // inferred locals never inherit an enclosing constructor's slot.
+    fn genExprInSlot(self: *Codegen, expr: *ast.Node, expr_slot_ty: ?*const ast.Type, hoisted_allocs: *const std.array_list.Managed([]const u8)) CodegenError![]const u8 {
         @setEvalBranchQuota(10000);
         switch (expr.*) {
             .literal => |lit| {
@@ -24424,7 +24430,15 @@ pub const Codegen = struct {
                 }
                 if (lowering_rules.isOptionSomeCall(call)) {
                     if (call.args.len != 1) return CodegenError.CodegenError;
-                    const value_reg0 = try self.genExpr(call.args[0], hoisted_allocs);
+                    // The Some cell holds a pointer. Its array literal must
+                    // use the element stride seen by the declared reader,
+                    // not the default width of an unsuffixed integer.
+                    const payload = if (expr_slot_ty) |slot| optionInnerType(slot) else null;
+                    const layout = if (payload) |ty| switch (ty.*) {
+                        .array => ty,
+                        else => null,
+                    } else null;
+                    const value_reg0 = try self.genExprWithExpectedTy(call.args[0], layout, hoisted_allocs);
                     const value_reg = try self.prepareIndexTransferValue(call.args[0], value_reg0, hoisted_allocs);
                     const reg = try self.newTmp();
                     self.outPrint("    EXPAND OPTION_NEW_SOME {s}, {s}\n", .{ reg, value_reg }) catch return CodegenError.CodegenError;
@@ -28539,4 +28553,35 @@ test "SLA text layout: enum arrays honor their declared stride for lists and rep
         arrays += 1;
     }
     try t.expectEqual(2, arrays);
+}
+
+test "SLA text layout: Some takes the declared array width only from its own slot" {
+    const source =
+        \\fn reserved() -> Option<[i32; 3]> { return Some([52, 31, 23]); }
+        \\fn fixed() -> Option<[i32; 3]> { Option::Some([29; 3]) }
+        \\fn wide() -> Option<[i64; 3]> { return Some([99, 31, 24]); }
+    ;
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var p = @import("parser.zig").Parser.init(alloc, source);
+    const prog = try p.parseProgram();
+    var tc = type_checker.TypeChecker.init(alloc);
+    defer tc.deinit();
+    tc.check_text_outputs = true;
+    try tc.checkProgram(prog);
+    var cg = Codegen.init(alloc, &tc);
+    defer cg.deinit();
+    const sa = try cg.generate(prog);
+    const a = std.mem.indexOf(u8, sa, "@sla__reserved(") orelse return error.TestUnexpectedResult;
+    const b = std.mem.indexOfPos(u8, sa, a, "@sla__fixed(") orelse return error.TestUnexpectedResult;
+    const c = std.mem.indexOfPos(u8, sa, b, "@sla__wide(") orelse return error.TestUnexpectedResult;
+    for ([_][]const u8{ sa[a..b], sa[b..c] }) |part| {
+        try t.expectEqual(1, std.mem.count(u8, part, " = alloc 12\n"));
+        try t.expectEqual(3, std.mem.count(u8, part, " as i32\n"));
+        try t.expectEqual(1, std.mem.count(u8, part, "EXPAND OPTION_NEW_SOME "));
+    }
+    try t.expectEqual(1, std.mem.count(u8, sa[c..], " = alloc 24\n"));
+    try t.expectEqual(3, std.mem.count(u8, sa[c..], " as i64\n"));
 }

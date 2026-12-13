@@ -1531,17 +1531,24 @@ pub const Codegen = struct {
         if (binding.* != .tuple or self.borrowedPayload(resolved) or self.stack_alloc_bindings.contains(resolved) or
             self.slot_aliased_bindings.contains(resolved) or self.global_const_bindings.contains(resolved) or
             self.sret_result_regs.contains(resolved)) return self.emitRelease(reg);
-        if (names.len != binding.tuple.elems.len) return CodegenError.CodegenError;
-        for (names, binding.tuple.elems) |name, elem_ty| {
+        try self.adoptUnpackedLabels(resolved, binding.tuple, names);
+        try self.emitResolvedRelease(reg, resolved, names);
+    }
+
+    // The caller of a tuple-returning function receives a fresh shell,
+    // rather than a named aggregate. Its extracted labels still own the
+    // buffers, and must participate in the same lexical cleanup ledger.
+    fn adoptUnpackedLabels(self: *Codegen, shell: []const u8, tuple: ast.TupleType, names: []const []const u8) CodegenError!void {
+        if (names.len != tuple.elems.len) return CodegenError.CodegenError;
+        for (names, tuple.elems) |name, elem_ty| {
             if (!takesTupleString(name, elem_ty)) continue;
             // String lives directly in a value register, even when its
             // address is taken. Never attach ownership to another alias.
             if (!std.mem.eql(u8, self.resolveBindingName(name), name) or
-                std.mem.eql(u8, name, resolved)) return CodegenError.CodegenError;
+                std.mem.eql(u8, name, shell)) return CodegenError.CodegenError;
             try self.rememberLoadClassBinding(name, elem_ty);
             self.string_buf_bindings.put(name, {}) catch return CodegenError.OutOfMemory;
         }
-        try self.emitResolvedRelease(reg, resolved, names);
     }
 
     fn emitResolvedRelease(self: *Codegen, name: []const u8, resolved_name: []const u8, unpacked: ?[]const []const u8) CodegenError!void {
@@ -19217,6 +19224,15 @@ pub const Codegen = struct {
                     for (let.names, 0..) |name, i| {
                         const layout = tupleFieldLayout(value_ty.tuple, i) orelse return CodegenError.CodegenError;
                         const elem_ty = value_ty.tuple.elems[i];
+                        if (isDiscardName(name) and isOwnedStringType(elem_ty) and self.heap_tuple_call_results.contains(value_reg)) {
+                            // No binding will schedule a discarded label.
+                            // Unlike a local, a fresh shell is freed shallowly.
+                            const discarded = try self.newTmp();
+                            self.outPrint("    {s} = load {s}+{} as ptr\n", .{ discarded, value_reg, layout.offset }) catch return CodegenError.CodegenError;
+                            const plan = self.tc.planValueDrop(elem_ty) catch return CodegenError.CodegenError;
+                            try self.emitDeepValueDropText(discarded, elem_ty, plan, discarded, null, false, true);
+                            continue;
+                        }
                         if (!isDiscardName(name) and self.bindingNeedsAddressableStorage(name, elem_ty)) {
                             // DEF-TEXT-VIEW-STORE: a component binding the
                             // storage plan marks addressable (a later use
@@ -19261,6 +19277,7 @@ pub const Codegen = struct {
                         // TASK-106 N2: caller stack slot, not a heap shell.
                         self.outPrint("    !{s}\n", .{value_reg}) catch return CodegenError.CodegenError;
                     } else if (self.heap_tuple_call_results.remove(value_reg)) {
+                        try self.adoptUnpackedLabels(value_reg, value_ty.tuple, let.names);
                         try self.emitAggregateCellFree(value_reg);
                         self.outPrint("    !{s}\n", .{value_reg}) catch return CodegenError.CodegenError;
                     } else if (!copy_root and let.value.* == .identifier) {
@@ -28645,4 +28662,48 @@ test "SLA text ownership: transfer the named label, retain the discarded label o
     try cg.emitRelease("kept");
     try cg.emitRelease("kept");
     try t.expectEqualStrings("    EXPAND STRING_BUF_FREE kept\n", cg.out.items[shell_end..]);
+}
+
+test "SLA text ownership: a fresh line result gives its label one lexical cleanup" {
+    const t = std.testing;
+    const source =
+        \\fn line() -> (String, i32) {
+        \\    const name: String = "Reed";
+        \\    const count: i32 = 27;
+        \\    return (name, count);
+        \\}
+        \\
+        \\@test "local constant label reaches the correct line number"() {
+        \\    let (sku, units) = line();
+        \\    if units != 27 { panic(7373); };
+        \\    if !str_eq(sku, "Reed") { panic(7374); };
+        \\}
+        \\
+        \\@test "quantity only"() {
+        \\    let (_, quantity) = line();
+        \\    if quantity != 27 { panic(7375); };
+        \\}
+    ;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var p = @import("parser.zig").Parser.init(alloc, source);
+    const prog = try p.parseProgram();
+    var tc = type_checker.TypeChecker.init(alloc);
+    defer tc.deinit();
+    tc.check_text_outputs = true;
+    try tc.checkProgram(prog);
+    var cg = Codegen.init(alloc, &tc);
+    defer cg.deinit();
+    const sa = try cg.generate(prog);
+    const body = std.mem.indexOf(u8, sa, "@test ") orelse return error.TestUnexpectedResult;
+    try t.expectEqual(0, std.mem.count(u8, sa[0..body], "EXPAND STRING_BUF_FREE name"));
+    const discard = std.mem.indexOf(u8, sa, "@test \"quantity only\"") orelse return error.TestUnexpectedResult;
+    try t.expectEqual(1, std.mem.count(u8, sa[body..discard], "call @sa_mem_free("));
+    const label_drop = std.mem.indexOf(u8, sa[discard..], "EXPAND STRING_BUF_FREE tmp_") orelse return error.TestUnexpectedResult;
+    const shell_drop = std.mem.indexOf(u8, sa[discard..], "call @sa_mem_free(") orelse return error.TestUnexpectedResult;
+    try t.expect(label_drop < shell_drop);
+    try t.expectEqual(1, std.mem.count(u8, sa[discard..], "EXPAND STRING_BUF_FREE "));
+    try t.expectEqual(1, std.mem.count(u8, sa[body..], "EXPAND STRING_BUF_FREE sku\n"));
+    try t.expectEqual(0, std.mem.count(u8, sa[body..], "EXPAND STRING_BUF_FREE units"));
 }

@@ -7522,7 +7522,34 @@ pub const TypeChecker = struct {
     /// smart-pointer and map/set handle families that the literal
     /// transfer plan also treats as pointer-backed moves.
     fn literalFieldOwnsHandles(self: *TypeChecker, ty: *const ast.Type, depth: usize) bool {
-        if (depth > 8) return false;
+        var wrappers: usize = 64;
+        return self.fieldHandlesWithin(ty, depth, &wrappers);
+    }
+
+    // Builtin variants describe their payload in type arguments, not
+    // in the declared-enum registry. Inspect both Result arms: the tag
+    // is a run-time fact. Keep a shared work bound for nested wrappers;
+    // exhausting it is not proof that an aggregate is freely copyable.
+    fn fieldHandlesWithin(self: *TypeChecker, ty: *const ast.Type, depth: usize, wrappers: *usize) bool {
+        if (self.check_text_outputs) {
+            // The std type predicates normally peel address wrappers;
+            // this is an ownership decision, not a method lookup.
+            if (ty.* == .pointer or ty.* == .borrow) return false;
+            if (ty.* == .user_defined and (optionInnerType(ty) != null or resultOkType(ty) != null)) {
+                if (wrappers.* == 0) return true;
+                wrappers.* -= 1;
+                for (ty.user_defined.generics) |payload| {
+                    if (self.fieldHandlesWithin(payload, depth, wrappers)) return true;
+                }
+                return false;
+            }
+        }
+        if (depth > 8) {
+            return self.check_text_outputs and switch (ty.*) {
+                .user_defined, .tuple, .array => true,
+                else => false,
+            };
+        }
         if (isStringType(ty)) return true;
         if (lowering_rules.vecElementType(ty) != null) return true;
         if (lowering_rules.growVecElementType(ty) != null) return true;
@@ -7535,21 +7562,21 @@ pub const TypeChecker = struct {
                 if (self.enums.get(ud.name)) |decl| {
                     for (decl.variants) |variant| {
                         for (variant.fields) |vf| {
-                            if (self.literalFieldOwnsHandles(vf.ty, depth + 1)) return true;
+                            if (self.fieldHandlesWithin(vf.ty, depth + 1, wrappers)) return true;
                         }
                     }
                     return false;
                 }
                 const decl = self.structDeclForType(@constCast(ty)) orelse return false;
                 for (decl.fields) |field| {
-                    if (self.literalFieldOwnsHandles(field.ty, depth + 1)) return true;
+                    if (self.fieldHandlesWithin(field.ty, depth + 1, wrappers)) return true;
                 }
                 return false;
             },
-            .array => |arr| return self.literalFieldOwnsHandles(arr.elem, depth + 1),
+            .array => |arr| return self.fieldHandlesWithin(arr.elem, depth + 1, wrappers),
             .tuple => |tuple| {
                 for (tuple.elems) |elem| {
-                    if (self.literalFieldOwnsHandles(elem, depth + 1)) return true;
+                    if (self.fieldHandlesWithin(elem, depth + 1, wrappers)) return true;
                 }
                 return false;
             },
@@ -15978,4 +16005,37 @@ test "SLA text ownership: a local const record fill carries the actual store pro
     try t.expectEqual(ValueState.consumed, scope.lookupLocal("label").?.state);
     try t.expectError(TypeError.UseAfterMove, tc.checkExpr(&label, scope));
     try t.expect(std.mem.indexOf(u8, tc.last_error, "Packing.address") != null);
+}
+
+test "SLA text ownership: builtin wrappers preserve the owned arm without adopting a borrow" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var tc = TypeChecker.init(alloc);
+    defer tc.deinit();
+    tc.check_text_outputs = true;
+    const scope = try Scope.init(alloc, null);
+    defer scope.deinit();
+    const label = try tc.makeStringType();
+    var count = ast.Type{ .primitive = .u32 };
+    var borrowed = ast.Type{ .borrow = label };
+    var address = ast.Type{ .pointer = label };
+    const readable = try tc.makeOptionType(&borrowed);
+    const copy = try tc.makeResultType(&count, readable);
+    try t.expect(!tc.literalFieldOwnsHandles(copy, 0));
+    try t.expect(!tc.literalFieldOwnsHandles(try tc.makeOptionType(&address), 0));
+    try t.expect(!tc.literalFieldOwnsHandles(&borrowed, 0));
+
+    const delivery = try tc.makeResultType(&count, try tc.makeOptionType(label));
+    const pickup = try tc.makeOptionType(try tc.makeResultType(label, &count));
+    try t.expect(tc.literalFieldOwnsHandles(delivery, 0));
+    try t.expect(tc.literalFieldOwnsHandles(pickup, 0));
+    try scope.define("delivery", delivery, true);
+    var source = ast.Node{ .identifier = "delivery" };
+    var store = ast.Node{ .call_expr = .{ .func_name = "Some", .generics = &.{}, .args = &.{&source} } };
+    _ = try tc.checkExpr(&store, scope);
+    try t.expectEqual(ValueState.consumed, scope.lookupLocal("delivery").?.state);
+    try t.expectError(TypeError.UseAfterMove, tc.checkExpr(&source, scope));
+    try t.expect(std.mem.indexOf(u8, tc.last_error, "Some") != null);
 }

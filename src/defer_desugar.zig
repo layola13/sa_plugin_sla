@@ -59,12 +59,12 @@ pub const Desugarer = struct {
     pub fn desugarProgram(self: *Desugarer, program: *ast.Node) DesugarError!void {
         for (program.program.decls) |decl| {
             switch (decl.*) {
-                .func_decl => decl.func_decl.body = try self.processBlock(decl.func_decl.body, .{}),
+                .func_decl => decl.func_decl.body = try self.processBlock(decl.func_decl.body, self.functionScope(&decl.func_decl)),
                 .test_decl => decl.test_decl.body = try self.processBlock(decl.test_decl.body, .{}),
                 .impl_decl => {
                     for (decl.impl_decl.methods) |method| {
                         if (method.* == .func_decl) {
-                            method.func_decl.body = try self.processBlock(method.func_decl.body, .{});
+                            method.func_decl.body = try self.processBlock(method.func_decl.body, self.functionScope(&method.func_decl));
                         }
                     }
                 },
@@ -83,11 +83,34 @@ pub const Desugarer = struct {
     const ExitChain = struct {
         blocks: []const DeferList = &.{},
         loop_start: usize = 0,
+        scalar_return: bool = false,
+        // Only the immediate branches of a returned if expression
+        // produce its value. Ordinary statement blocks never do.
+        value_branch: bool = false,
     };
+
+    fn functionScope(self: *const Desugarer, func: *const ast.FuncDecl) ExitChain {
+        if (!self.text_exits or func.is_async or func.is_arena or func.ret_ty.* != .primitive) return .{};
+        return .{ .scalar_return = switch (func.ret_ty.primitive) {
+            .i8, .i16, .i32, .i64, .isize, .u8, .u16, .u32, .u64, .usize, .f32, .f64, .integer, .float, .boolean => true,
+            else => false,
+        } };
+    }
+
+    fn hasTail(block: []const *ast.Node) bool {
+        return block.len != 0 and block[block.len - 1].* == .expr_stmt;
+    }
+
+    fn ordinaryIf(value: *const ast.Node) bool {
+        if (value.* != .if_expr or value.if_expr.let_chain != null) return false;
+        const other = value.if_expr.else_block orelse return false;
+        // A deferred call must never supply a missing branch value.
+        return hasTail(value.if_expr.then_block) and hasTail(other);
+    }
 
     fn enteringLoop(self: *const Desugarer, parent: ExitChain) ExitChain {
         if (!self.text_exits) return .{};
-        return .{ .blocks = parent.blocks, .loop_start = parent.blocks.len };
+        return .{ .blocks = parent.blocks, .loop_start = parent.blocks.len, .scalar_return = parent.scalar_return };
     }
 
     fn processBlock(self: *Desugarer, stmts: []const *ast.Node, outer: ExitChain) DesugarError![]const *ast.Node {
@@ -100,8 +123,10 @@ pub const Desugarer = struct {
         try chain.appendSlice(outer.blocks);
         try chain.append(defers);
 
+        const nested: ExitChain = .{ .blocks = chain.items, .loop_start = outer.loop_start, .scalar_return = outer.scalar_return };
+        var saved_tail: ?*ast.Node = null;
         var last_was_exit = false;
-        for (stmts) |stmt| {
+        for (stmts, 0..) |stmt, index| {
             last_was_exit = false;
             switch (stmt.*) {
                 .defer_stmt => |defer_stmt| {
@@ -112,6 +137,14 @@ pub const Desugarer = struct {
                     chain.items[chain.items.len - 1] = defers;
                 },
                 .return_stmt => |ret| {
+                    // Return statements are handled here, not by
+                    // processStmtChildren. Expand value branches before
+                    // taking any enclosing return snapshot.
+                    if (outer.scalar_return) {
+                        if (ret.value) |value| {
+                            if (ordinaryIf(value)) try self.processIf(value, nested, true);
+                        }
+                    }
                     // Go semantics: the return value is evaluated
                     // BEFORE deferred calls run. Snapshot it first
                     // when this exit path has any defers to run.
@@ -143,8 +176,23 @@ pub const Desugarer = struct {
                     last_was_exit = true;
                 },
                 else => {
-                    try self.processStmtChildren(stmt, .{ .blocks = chain.items, .loop_start = outer.loop_start });
-                    try out.append(stmt);
+                    const tail = outer.value_branch and index + 1 == stmts.len and stmt.* == .expr_stmt;
+                    if (tail and ordinaryIf(stmt.expr_stmt)) {
+                        // Includes an else-if, represented as an expression
+                        // statement in a one-element else block.
+                        try self.processIf(stmt.expr_stmt, nested, true);
+                    } else {
+                        try self.processStmtChildren(stmt, nested);
+                    }
+                    if (tail and defers.items.len != 0) {
+                        // Preserve the branch type and evaluate its value once,
+                        // before its own LIFO cleanup, not after it.
+                        const name = try self.freshName("__dfret_");
+                        try out.append(try self.newNode(.{ .let_stmt = .{ .name = name, .ty = null, .value = stmt.expr_stmt } }));
+                        saved_tail = try self.newNode(.{ .expr_stmt = try self.newNode(.{ .identifier = name }) });
+                    } else {
+                        try out.append(stmt);
+                    }
                 },
             }
         }
@@ -156,6 +204,7 @@ pub const Desugarer = struct {
             defer own.deinit();
             try own.append(defers);
             try self.emitDefers(&out, own.items);
+            if (saved_tail) |tail| try out.append(tail);
         }
         return try out.toOwnedSlice();
     }
@@ -230,19 +279,23 @@ pub const Desugarer = struct {
         }
     }
 
+    fn processIf(self: *Desugarer, expr: *ast.Node, chain: ExitChain, value_branch: bool) DesugarError!void {
+        try self.processExpr(expr.if_expr.cond, chain);
+        var branch = chain;
+        branch.value_branch = value_branch;
+        expr.if_expr.then_block = try self.processBlock(expr.if_expr.then_block, branch);
+        if (expr.if_expr.else_block) |else_block| {
+            expr.if_expr.else_block = try self.processBlock(else_block, branch);
+        }
+    }
+
     /// Process statement lists nested inside an expression (if/match
     /// bodies and friends). Defers registered there bind to those
     /// blocks; returns and breaks inside them cross the expression
     /// block first, so the chain passes through.
     fn processExpr(self: *Desugarer, expr: *ast.Node, chain: ExitChain) DesugarError!void {
         switch (expr.*) {
-            .if_expr => {
-                try self.processExpr(expr.if_expr.cond, chain);
-                expr.if_expr.then_block = try self.processBlock(expr.if_expr.then_block, chain);
-                if (expr.if_expr.else_block) |else_block| {
-                    expr.if_expr.else_block = try self.processBlock(else_block, chain);
-                }
-            },
+            .if_expr => try self.processIf(expr, chain, false),
             .switch_expr => {
                 try self.processExpr(expr.switch_expr.val, chain);
                 const cases = try self.allocator.alloc(ast.Case, expr.switch_expr.cases.len);
@@ -434,4 +487,51 @@ test "text defer exits: a nested return leaves the function, not just the loop" 
     try std.testing.expectEqualStrings("compute", early[0].let_stmt.value.call_expr.func_name);
     try Check.calls(early[1..6], &.{ "finish_branch", "finish_row", "finish_batch", "finish_book", "finish_day" });
     try std.testing.expectEqualStrings(early[0].let_stmt.name, early[6].return_stmt.value.?.identifier);
+}
+
+test "text defer exits: the selected scalar branch keeps its tail across cleanup" {
+    const expect = std.testing.expect;
+    const equal = std.testing.expectEqualStrings;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var parser = @import("parser.zig").Parser.init(a,
+        \\fn quote(standard: bool, total: i32) -> i32 {
+        \\    defer finish_quote();
+        \\    return if standard {
+        \\        defer finish_standard();
+        \\        base(total)
+        \\    } else {
+        \\        defer finish_discount();
+        \\        defer finish_tax();
+        \\        sale(total)
+        \\    };
+        \\}
+        \\fn finish_quote() {}
+        \\fn finish_standard() {}
+        \\fn finish_discount() {}
+        \\fn finish_tax() {}
+        \\fn base(total: i32) -> i32 { return total + 4; }
+        \\fn sale(total: i32) -> i32 { return total + 2; }
+    );
+    const program = try parser.parseProgram();
+    var pass = Desugarer.init(a);
+    pass.text_exits = true;
+    try pass.desugarProgram(program);
+
+    const body = program.program.decls[0].func_decl.body;
+    try expect(body.len == 3 and body[0].* == .let_stmt and body[2].* == .return_stmt);
+    const choice = body[0].let_stmt.value.if_expr;
+    const yes = choice.then_block;
+    const no = choice.else_block.?;
+    try expect(yes.len == 3 and no.len == 4);
+    try equal("base", yes[0].let_stmt.value.call_expr.func_name);
+    try equal("finish_standard", yes[1].expr_stmt.call_expr.func_name);
+    try equal(yes[0].let_stmt.name, yes[2].expr_stmt.identifier);
+    try equal("sale", no[0].let_stmt.value.call_expr.func_name);
+    try equal("finish_tax", no[1].expr_stmt.call_expr.func_name);
+    try equal("finish_discount", no[2].expr_stmt.call_expr.func_name);
+    try equal(no[0].let_stmt.name, no[3].expr_stmt.identifier);
+    try equal("finish_quote", body[1].expr_stmt.call_expr.func_name);
+    try equal(body[0].let_stmt.name, body[2].return_stmt.value.?.identifier);
 }

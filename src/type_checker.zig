@@ -10314,25 +10314,55 @@ pub const TypeChecker = struct {
         };
     }
 
-    fn saveScopeStates(self: *TypeChecker, scope: *Scope) TypeError!std.StringHashMap(ValueState) {
-        var states = std.StringHashMap(ValueState).init(self.allocator);
+    // A lexical snapshot contains every enclosing frame. In text mode
+    // the declaration, not its spelling, is the identity: restoring an
+    // outer state onto a shadowing local loses its initialization proof.
+    // Use the same stable ids as the place ledger, never symbol pointers.
+    const ScopeStates = union(enum) {
+        bindings: std.AutoHashMap(u64, ValueState),
+        names: std.StringHashMap(ValueState),
+
+        fn deinit(self: *ScopeStates) void {
+            switch (self.*) {
+                inline else => |*states| states.deinit(),
+            }
+        }
+
+        fn get(self: *const ScopeStates, symbol: *const Symbol) ?ValueState {
+            return switch (self.*) {
+                .bindings => |states| states.get(symbol.uid),
+                .names => |states| states.get(symbol.name),
+            };
+        }
+    };
+
+    fn saveScopeStates(self: *TypeChecker, scope: *Scope) TypeError!ScopeStates {
+        var states: ScopeStates = if (self.check_text_outputs)
+            .{ .bindings = std.AutoHashMap(u64, ValueState).init(self.allocator) }
+        else
+            .{ .names = std.StringHashMap(ValueState).init(self.allocator) };
+        errdefer states.deinit();
         var curr: ?*Scope = scope;
         while (curr) |s| {
             var iter = s.symbols.iterator();
             while (iter.next()) |entry| {
-                try states.put(entry.key_ptr.*, entry.value_ptr.state);
+                const symbol = entry.value_ptr;
+                switch (states) {
+                    .bindings => |*by_id| try by_id.put(self.moveRootUid(symbol), symbol.state),
+                    .names => |*by_name| try by_name.put(entry.key_ptr.*, symbol.state),
+                }
             }
             curr = s.parent;
         }
         return states;
     }
 
-    fn restoreScopeStates(_: *TypeChecker, scope: *Scope, saved: *const std.StringHashMap(ValueState)) void {
+    fn restoreScopeStates(_: *TypeChecker, scope: *Scope, saved: *const ScopeStates) void {
         var curr: ?*Scope = scope;
         while (curr) |s| {
             var iter = s.symbols.iterator();
             while (iter.next()) |entry| {
-                if (saved.get(entry.key_ptr.*)) |state| entry.value_ptr.state = state;
+                if (saved.get(entry.value_ptr)) |state| entry.value_ptr.state = state;
             }
             curr = s.parent;
         }
@@ -10439,8 +10469,8 @@ pub const TypeChecker = struct {
     fn mergeMultiBranchScopeStates(
         self: *TypeChecker,
         scope: *Scope,
-        saved_states: *const std.StringHashMap(ValueState),
-        live_states: []const std.StringHashMap(ValueState),
+        saved_states: *const ScopeStates,
+        live_states: []const ScopeStates,
         live_bodies: []const []const *ast.Node,
     ) TypeError!void {
         switch (control_flow_rules.planMultiBranchStateMerge(live_states.len)) {
@@ -10457,7 +10487,7 @@ pub const TypeChecker = struct {
                         const name = entry.key_ptr.*;
                         if (isInternalSymbol(name)) continue;
                         for (live_states, 0..) |states, idx| {
-                            branch_values[idx] = states.get(name) orelse .active;
+                            branch_values[idx] = states.get(entry.value_ptr) orelse .active;
                         }
                         const merged = control_flow_rules.intersectLiveBranchValueStates(branch_values);
                         entry.value_ptr.state = merged;
@@ -10477,13 +10507,13 @@ pub const TypeChecker = struct {
         }
     }
 
-    fn restoreUninitializedFromSaved(self: *TypeChecker, scope: *Scope, saved: *const std.StringHashMap(ValueState)) void {
+    fn restoreUninitializedFromSaved(self: *TypeChecker, scope: *Scope, saved: *const ScopeStates) void {
         _ = self;
         var curr: ?*Scope = scope;
         while (curr) |s| {
             var iter = s.symbols.iterator();
             while (iter.next()) |entry| {
-                if (saved.get(entry.key_ptr.*)) |state| {
+                if (saved.get(entry.value_ptr)) |state| {
                     if (state == .uninitialized) entry.value_ptr.state = .uninitialized;
                 }
             }
@@ -14441,7 +14471,7 @@ pub const TypeChecker = struct {
                                     const name = entry.key_ptr.*;
                                     if (isInternalSymbol(name)) continue;
                                     const else_state = entry.value_ptr.state;
-                                    const then_state = then_states.get(name) orelse .active;
+                                    const then_state = then_states.get(entry.value_ptr) orelse .active;
 
                                     if (then_state != else_state) {
                                         if (then_state == .uninitialized or else_state == .uninitialized) {
@@ -14511,32 +14541,15 @@ pub const TypeChecker = struct {
                 defer then_pending.deinit();
                 var then_borrows = std.array_list.Managed(FieldBorrow).init(self.allocator);
                 defer then_borrows.deinit();
-                var saved_states = std.StringHashMap(ValueState).init(self.allocator);
+                var saved_states = try self.saveScopeStates(scope);
                 defer saved_states.deinit();
-
-                var curr: ?*Scope = scope;
-                while (curr) |s| {
-                    var iter = s.symbols.iterator();
-                    while (iter.next()) |entry| {
-                        try saved_states.put(entry.key_ptr.*, entry.value_ptr.state);
-                    }
-                    curr = s.parent;
-                }
 
                 // Check then_block
                 _ = try self.checkBlock(ife.then_block, scope, scope.lookup("return_ty_sentinel").?.ty, null, self.current_loop_scope);
 
                 // Collect states after then_block
-                var then_states = std.StringHashMap(ValueState).init(self.allocator);
+                var then_states = try self.saveScopeStates(scope);
                 defer then_states.deinit();
-                curr = scope;
-                while (curr) |s| {
-                    var iter = s.symbols.iterator();
-                    while (iter.next()) |entry| {
-                        try then_states.put(entry.key_ptr.*, entry.value_ptr.state);
-                    }
-                    curr = s.parent;
-                }
 
                 // CB-1: keep the then branch's place entries aside, then
                 // roll the flat lists back so the else check starts clean.
@@ -14546,16 +14559,7 @@ pub const TypeChecker = struct {
                 self.truncateBranchPlaces(pre_places);
 
                 // Restore scope state for else_block check
-                curr = scope;
-                while (curr) |s| {
-                    var iter = s.symbols.iterator();
-                    while (iter.next()) |entry| {
-                        if (saved_states.get(entry.key_ptr.*)) |st| {
-                            entry.value_ptr.state = st;
-                        }
-                    }
-                    curr = s.parent;
-                }
+                self.restoreScopeStates(scope, &saved_states);
 
                 // Check else_block
                 if (ife.else_block) |eb| {
@@ -14575,14 +14579,14 @@ pub const TypeChecker = struct {
                         // Re-align states at merge point (Phi Resolution).
                         // If a variable is active in one branch but consumed in another,
                         // release it in the active branch.
-                        curr = scope;
+                        var curr: ?*Scope = scope;
                         while (curr) |s| {
                             var iter = s.symbols.iterator();
                             while (iter.next()) |entry| {
                                 const name = entry.key_ptr.*;
                                 if (isInternalSymbol(name)) continue;
                                 const else_state = entry.value_ptr.state;
-                                const then_state = then_states.get(name) orelse .active;
+                                const then_state = then_states.get(entry.value_ptr) orelse .active;
 
                                 if (then_state != else_state) {
                                     if (then_state == .uninitialized or else_state == .uninitialized) {
@@ -14637,7 +14641,7 @@ pub const TypeChecker = struct {
 
                 var saved_states = try self.saveScopeStates(scope);
                 defer saved_states.deinit();
-                var live_states = std.array_list.Managed(std.StringHashMap(ValueState)).init(self.allocator);
+                var live_states = std.array_list.Managed(ScopeStates).init(self.allocator);
                 defer {
                     for (live_states.items) |*states| states.deinit();
                     live_states.deinit();
@@ -14736,7 +14740,7 @@ pub const TypeChecker = struct {
                     try self.consumeMatchScrutinee(scope, mat.val, match_owns_payload);
                     var saved_states = try self.saveScopeStates(scope);
                     defer saved_states.deinit();
-                    var live_states = std.array_list.Managed(std.StringHashMap(ValueState)).init(self.allocator);
+                    var live_states = std.array_list.Managed(ScopeStates).init(self.allocator);
                     defer {
                         for (live_states.items) |*states| states.deinit();
                         live_states.deinit();
@@ -14812,7 +14816,7 @@ pub const TypeChecker = struct {
 
                 var saved_states = try self.saveScopeStates(scope);
                 defer saved_states.deinit();
-                var live_states = std.array_list.Managed(std.StringHashMap(ValueState)).init(self.allocator);
+                var live_states = std.array_list.Managed(ScopeStates).init(self.allocator);
                 defer {
                     for (live_states.items) |*states| states.deinit();
                     live_states.deinit();
@@ -16235,4 +16239,68 @@ test "SLA text integer window: one receiver visit per frame, no sharing across s
         try t.expect(tc.expr_types.get(&take).? == collection);
         try t.expect(tc.expr_types.get(&iter).? == collection);
     }
+}
+
+test "SLA text scope states: the two invoice branches both initialize the local amount" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const source =
+        \\fn receipt(include_tax: bool) -> i32 {
+        \\    var amount: i32;
+        \\    var subtotal: i32;
+        \\    {
+        \\        var amount: i32;
+        \\        if include_tax { amount = 12; } else { amount = 9; };
+        \\        subtotal = amount;
+        \\    }
+        \\    amount = 7;
+        \\    return amount + subtotal;
+        \\}
+    ;
+    var parser = @import("parser.zig").Parser.init(arena.allocator(), source);
+    const program = try parser.parseProgram();
+    var tc = TypeChecker.init(arena.allocator());
+    defer tc.deinit();
+    tc.check_text_outputs = true;
+    try tc.checkProgram(program);
+}
+
+test "SLA text scope states: branch and loop boundaries retain separate outer obligations" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var tc = TypeChecker.init(alloc);
+    defer tc.deinit();
+    tc.check_text_outputs = true;
+    const outer = try Scope.init(alloc, null);
+    defer outer.deinit();
+    const inner = try Scope.init(alloc, outer);
+    defer inner.deinit();
+    var ty = ast.Type{ .primitive = .i32 };
+    try outer.defineWithState("amount", &ty, false, .uninitialized);
+    try inner.define("amount", &ty, false);
+    var before = try tc.saveScopeStates(inner);
+    defer before.deinit();
+    const top = outer.lookupLocal("amount").?;
+    const local = inner.lookupLocal("amount").?;
+    top.state = .active;
+    tc.restoreUninitializedFromSaved(inner, &before);
+    try t.expectEqual(ValueState.uninitialized, top.state);
+    try t.expectEqual(ValueState.active, local.state);
+    top.state = .consumed;
+    var first = try tc.saveScopeStates(inner);
+    defer first.deinit();
+    local.state = .uninitialized;
+    var second = try tc.saveScopeStates(inner);
+    defer second.deinit();
+    tc.restoreScopeStates(inner, &first);
+    try t.expectEqual(ValueState.consumed, top.state);
+    try t.expectEqual(ValueState.active, local.state);
+    try tc.mergeMultiBranchScopeStates(inner, &before, &.{ first, second }, &.{ &.{}, &.{} });
+    try t.expectEqual(ValueState.consumed, top.state);
+    try t.expectEqual(ValueState.uninitialized, local.state);
+    var name = ast.Node{ .identifier = "amount" };
+    try t.expectError(TypeError.UseBeforeInit, tc.checkExpr(&name, inner));
+    try t.expectError(TypeError.UseAfterMove, tc.checkExpr(&name, outer));
 }

@@ -1,0 +1,50 @@
+@import "sa_std/globals.sai"
+@import "sa_std/vec.sa"
+
+fn record_rate(code: u64) {
+    let rc = sa_global_u64_set("ratelog", 7, code);
+    if rc != 0 { panic(7291); };
+}
+
+fn rate_log() -> u64 {
+    let code: u64 = 0;
+    let rc = sa_global_u64_get("ratelog", 7, &code);
+    if rc != 0 { panic(7292); };
+    return code;
+}
+
+fn qualifying_rate(price: u64) -> bool {
+    record_rate(rate_log() * 100 + price);
+    return price >= 40;
+}
+
+@test "find inspects precisely the prefix through its first qualifying rate"() {
+    let prices: Vec<u64> = Vec::new();
+    prices.push(16);
+    prices.push(55);
+    prices.push(24);
+    prices.push(11);
+    prices.push(70);
+
+    record_rate(0);
+    let standard = prices.iter().find(|p| qualifying_rate(p));
+    if standard.is_none() { panic(7293); };
+    if standard.unwrap() != 55 { panic(7294); };
+    if rate_log() != 1655 { panic(7295); };
+
+    record_rate(0);
+    let latest = prices.iter().take(4).rev().find(|p| qualifying_rate(p));
+    if latest.is_none() { panic(7296); };
+    if latest.unwrap() != 55 { panic(7297); };
+    if rate_log() != 112455 { panic(7298); };
+
+    record_rate(0);
+    let low = prices.iter().skip(2).take(2).find(|p| qualifying_rate(p));
+    if !low.is_none() { panic(7299); };
+    if rate_log() != 2411 { panic(7300); };
+
+    record_rate(0);
+    let none_left = prices.iter().skip(8).find(|p| qualifying_rate(p));
+    if !none_left.is_none() { panic(7301); };
+    if rate_log() != 0 { panic(7302); };
+}

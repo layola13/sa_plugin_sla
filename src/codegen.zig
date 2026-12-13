@@ -22957,6 +22957,12 @@ pub const Codegen = struct {
                 self.outPrint("    !{s}\n", .{keep_reg}) catch return CodegenError.CodegenError;
                 self.outPrint("    store {s}+0, {s} as {s}\n", .{ acc_slot, item_reg, elem_str }) catch return CodegenError.CodegenError;
                 self.outPrint("    store {s}+0, 1 as u64\n", .{has_slot}) catch return CodegenError.CodegenError;
+                if (kind == .find) {
+                    // An accepted predicate consumes the rest of the search,
+                    // not just the result slot. Exit through the usual loop
+                    // cleanup and header without evaluating another item.
+                    self.outPrint("    store {s}+0, 0 as u64\n", .{count_slot}) catch return CodegenError.CodegenError;
+                }
                 self.outPrint("    jmp {s}\n\n", .{merge_label}) catch return CodegenError.CodegenError;
                 self.outPrint("{s}:\n", .{skip_label}) catch return CodegenError.CodegenError;
                 self.outPrint("    !{s}\n", .{keep_reg}) catch return CodegenError.CodegenError;

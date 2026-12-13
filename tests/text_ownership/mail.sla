@@ -1,0 +1,51 @@
+@import "sa_std/core/option.sa"
+@import "sa_std/core/result.sa"
+
+enum Mail {
+    Stamped { label: String, zone: i32 },
+    Empty,
+}
+
+fn stamp(label: String, zone: i32) -> Mail {
+    return Mail::Stamped { label: label, zone: zone };
+}
+
+fn expected(^item: Mail) -> bool {
+    match item {
+        Mail::Stamped { label, zone } => {
+            return zone == 7 && str_eq(label, "East");
+        },
+        Mail::Empty => { return false; },
+    };
+}
+
+@test "one stamp carries the label and copies the zone"() {
+    let zone: i32 = 7;
+    let route = stamp("East", zone);
+    if !expected(^route) { panic(7361); };
+    if zone != 7 { panic(7362); };
+}
+
+@test "an optional routing note keeps every letter"() {
+    const note: String = "Blue";
+    let item = Some(note);
+    match item {
+        Some(text) => { if !str_eq(text, "Blue") { panic(7363); }; },
+        None => { panic(7364); },
+    };
+}
+
+@test "accepted and deferred labels have independent destinations"() {
+    let green: String = "Elm";
+    let amber: String = "Oak";
+    let ready: Result<String, i32> = Ok(green);
+    let later: Result<i32, String> = Err(amber);
+    match ready {
+        Ok(name) => { if !str_eq(name, "Elm") { panic(7365); }; },
+        Err(_) => { panic(7366); },
+    };
+    match later {
+        Ok(_) => { panic(7367); },
+        Err(name) => { if !str_eq(name, "Oak") { panic(7368); }; },
+    };
+}

@@ -753,6 +753,52 @@ pub const TypeChecker = struct {
         try self.consumeBinding(scope, arg.identifier, sym, operation);
     }
 
+    /// Text variant constructors store an owning payload, not a borrow.
+    /// Reuse the binding/field ledgers used by other aggregate transfers.
+    /// A fresh result has no input place and an explicit whole move was
+    /// already recorded while checking its operand.
+    fn consumeTextVariantPayload(self: *TypeChecker, scope: *Scope, value: *const ast.Node, ty: *const ast.Type, operation: []const u8) TypeError!void {
+        if (!self.check_text_outputs or self.text_probing_overload) return;
+        if (isBorrowLikeType(ty) or self.typeIsCopyValue(ty) or !self.literalFieldOwnsHandles(ty, 0)) return;
+        const src = if (value.* == .move_expr) value.move_expr.expr else value;
+        // A static declaration is shared across functions; it is not an
+        // owned local that the first checked function can take. Identity,
+        // not spelling, preserves an ordinary local with the same name.
+        if (self.global_scope) |globals| {
+            if (placeRootName(src)) |root| {
+                if (globals.lookupLocal(root)) |global| {
+                    if (global.is_const and scope.lookup(root) == global) {
+                        self.setError("BorrowConflict: {s} needs an owned value, not the static constant {s}; supply a fresh local copy", .{ operation, root });
+                        return TypeError.InvalidBorrow;
+                    }
+                }
+            }
+        }
+        if (src.* == .field_expr or src.* == .index_expr) {
+            return self.consumeAggregatePlace(scope, value, ty, operation);
+        }
+        if (src.* != .identifier) return;
+        const sym = scope.lookup(src.identifier) orelse return TypeError.UndefinedVariable;
+        const place = FieldPlace{ .root = src.identifier, .segs = &.{} };
+        // A partially staged outer call owns the corresponding projection
+        // until its argument list closes. It cannot coexist with taking the
+        // entire binding, even if the inner constructor is checked first.
+        if (sym.uid != 0) {
+            for (self.pending_field_moves.items) |pending| {
+                if (pending.root_uid != sym.uid) continue;
+                self.setError("UseAfterMove: {s} cannot take {s}; {s} already transfers {s}", .{ operation, src.identifier, pending.moved_by, self.fieldPlaceDesc(pending.place) });
+                return TypeError.UseAfterMove;
+            }
+        }
+        if (value.* == .move_expr) return;
+        if (self.liveFieldBorrowConflict(scope, place)) |conflict| {
+            self.setError("BorrowConflict: {s} cannot take {s} while {s} borrows {s}", .{ operation, src.identifier, conflict.borrower, self.fieldPlaceDesc(conflict.place) });
+            return TypeError.InvalidBorrow;
+        }
+        try self.consumeConstructorArg(src, ty, scope, operation);
+        sym.consumed_by_call = operation;
+    }
+
     fn consumeExternMoveArg(self: *TypeChecker, scope: *Scope, param: contract_parser.Param, arg: *const ast.Node) TypeError!void {
         if (!param.is_move) return;
         if (arg.* == .move_expr) return;
@@ -11816,6 +11862,7 @@ pub const TypeChecker = struct {
                     const field_ty = expected_ty orelse return TypeError.FieldNotFound;
                     const value_ty = try self.checkExpr(literal_field.value, scope);
                     if (!self.typesEqual(field_ty, value_ty)) return TypeError.TypeMismatch;
+                    try self.consumeTextVariantPayload(scope, literal_field.value, value_ty, lit.variant_name);
                 }
                 if (seen.count() != variant.fields.len) return TypeError.FieldNotFound;
 
@@ -12094,6 +12141,7 @@ pub const TypeChecker = struct {
                 if (lowering_rules.isOptionSomeCall(call)) {
                     if (call.args.len != 1) return TypeError.InvalidArgsCount;
                     const inner_ty = try self.checkExpr(call.args[0], scope);
+                    try self.consumeTextVariantPayload(scope, call.args[0], inner_ty, "Some");
                     return try self.makeOptionType(inner_ty);
                 }
 
@@ -12125,12 +12173,14 @@ pub const TypeChecker = struct {
                 if (lowering_rules.isResultOkCall(call)) {
                     if (call.args.len != 1) return TypeError.InvalidArgsCount;
                     const ok_ty = try self.checkExpr(call.args[0], scope);
+                    try self.consumeTextVariantPayload(scope, call.args[0], ok_ty, "Ok");
                     return try self.makeResultType(ok_ty, try self.makeInferType());
                 }
 
                 if (lowering_rules.isResultErrCall(call)) {
                     if (call.args.len != 1) return TypeError.InvalidArgsCount;
                     const err_ty = try self.checkExpr(call.args[0], scope);
+                    try self.consumeTextVariantPayload(scope, call.args[0], err_ty, "Err");
                     return try self.makeResultType(try self.makeInferType(), err_ty);
                 }
 
@@ -15772,4 +15822,98 @@ test "SLA text returns: an early return or a diverging block does not fall throu
     var leave = ast.Node{ .break_stmt = .{} };
     loop.while_stmt.body = &.{&leave};
     try t.expect(TypeChecker.textCanReachValueEnd(&.{&loop}));
+}
+
+test "SLA text ownership: variant input is assigned to one constructor and shadowing is local" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var tc = TypeChecker.init(alloc);
+    defer tc.deinit();
+    tc.check_text_outputs = true;
+    const scope = try Scope.init(alloc, null);
+    defer scope.deinit();
+    const child = try Scope.init(alloc, scope);
+    defer child.deinit();
+    const label = try tc.makeStringType();
+    var name = ast.Node{ .identifier = "label" };
+    try scope.define("label", label, true);
+    tc.global_scope = scope;
+    defer tc.global_scope = null;
+    try t.expectError(TypeError.InvalidBorrow, tc.consumeTextVariantPayload(scope, &name, label, "Some"));
+    try t.expect(std.mem.indexOf(u8, tc.last_error, "static constant") != null);
+    try t.expectEqual(ValueState.active, scope.lookupLocal("label").?.state);
+    try child.define("label", label, true);
+    var sealed = ast.Node{ .call_expr = .{ .func_name = "Some", .generics = &.{}, .args = &.{&name} } };
+    tc.text_probing_overload = true;
+    _ = try tc.checkExpr(&sealed, child);
+    try t.expectEqual(ValueState.active, child.lookupLocal("label").?.state);
+    tc.text_probing_overload = false;
+    _ = try tc.checkExpr(&sealed, child);
+    try t.expectEqual(ValueState.active, scope.lookupLocal("label").?.state);
+    try t.expectEqual(ValueState.consumed, child.lookupLocal("label").?.state);
+    try t.expectError(TypeError.UseAfterMove, tc.checkExpr(&name, child));
+    try t.expect(std.mem.indexOf(u8, tc.last_error, "Some") != null);
+    try t.expect(std.mem.startsWith(u8, tc.last_error, "UseAfterMove:"));
+    var count = ast.Type{ .primitive = .u64 };
+    var count_expr = ast.Node{ .identifier = "count" };
+    try scope.define("count", &count, true);
+    try tc.consumeTextVariantPayload(scope, &count_expr, &count, "Ok");
+    try t.expectEqual(ValueState.active, scope.lookupLocal("count").?.state);
+}
+
+test "SLA text ownership: borrowed payload stays borrowed and its owner waits for release" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var tc = TypeChecker.init(alloc);
+    defer tc.deinit();
+    tc.check_text_outputs = true;
+    const scope = try Scope.init(alloc, null);
+    defer scope.deinit();
+    const label = try tc.makeStringType();
+    var borrow = ast.Type{ .borrow = label };
+    try scope.define("label", label, false);
+    try scope.define("view", &borrow, false);
+    var origin = ast.Node{ .identifier = "label" };
+    var view = ast.Node{ .identifier = "view" };
+    try tc.registerFieldBorrow(scope, .{ .root = "label", .segs = &.{} }, "view");
+    try tc.consumeTextVariantPayload(scope, &view, &borrow, "Some");
+    try t.expectEqual(ValueState.active, scope.lookupLocal("view").?.state);
+    try t.expectError(TypeError.InvalidBorrow, tc.consumeTextVariantPayload(scope, &origin, label, "Err"));
+    try t.expect(std.mem.startsWith(u8, tc.last_error, "BorrowConflict:"));
+    try t.expectEqual(ValueState.active, scope.lookupLocal("label").?.state);
+    tc.dropFieldBorrowsOf(scope, "view");
+    try tc.consumeTextVariantPayload(scope, &origin, label, "Err");
+    try t.expectEqual(ValueState.consumed, scope.lookupLocal("label").?.state);
+}
+
+test "SLA text ownership: constructor projections use the same held and pending place proofs" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var tc = TypeChecker.init(alloc);
+    defer tc.deinit();
+    tc.check_text_outputs = true;
+    const scope = try Scope.init(alloc, null);
+    defer scope.deinit();
+    const label = try tc.makeStringType();
+    var pair = ast.Type{ .tuple = .{ .elems = &.{ label, label } } };
+    try scope.define("pair", &pair, false);
+    var root = ast.Node{ .identifier = "pair" };
+    var first = ast.Node{ .field_expr = .{ .expr = &root, .field_name = "0" } };
+    const left = TypeChecker.FieldPlace{ .root = "pair", .segs = &.{"0"} };
+    const right = TypeChecker.FieldPlace{ .root = "pair", .segs = &.{"1"} };
+    try tc.registerFieldMove(scope, right, "other");
+    try t.expectError(TypeError.UseAfterMove, tc.consumeTextVariantPayload(scope, &root, &pair, "Route"));
+    try t.expectEqual(ValueState.active, scope.lookupLocal("pair").?.state);
+    try tc.consumeTextVariantPayload(scope, &first, label, "Route");
+    try t.expect(tc.fieldPlaceConsumed(scope, left));
+    try t.expect(!tc.fieldPlaceConsumed(scope, right));
+    try tc.flushFieldMoves(0);
+    try t.expect(tc.fieldPlaceConsumed(scope, right));
+    try t.expectEqual(2, tc.field_moves.items.len);
 }

@@ -8083,7 +8083,7 @@ pub const Codegen = struct {
             // cell; Rc/Arc fields bump the count; array and tuple fields
             // clone element-wise; a map/set field is refused with a
             // named diagnostic instead of being handle-copied.
-            if (try self.genDeepCloneValue(field_reg, field.ty)) |cloned| {
+            if (try self.genStoredCloneValue(field_reg, field.ty)) |cloned| {
                 self.outPrint("    store {s}+{}, ^{s} as {s}\n", .{ target, layout.offset, cloned, layout.ty_str }) catch return CodegenError.CodegenError;
             } else {
                 self.outPrint("    store {s}+{}, {s} as {s}\n", .{ target, layout.offset, field_reg, layout.ty_str }) catch return CodegenError.CodegenError;
@@ -15180,13 +15180,25 @@ pub const Codegen = struct {
         return self.typeIsShallowCopyCallArgValue(ty, 0);
     }
 
+    // A stored address copies the address, not the pointed-to owner. The
+    // method/handle predicates below deliberately unwrap receivers, which
+    // is right for an explicit view.clone() but not for a containing slot.
+    fn cloneSlotIsAddress(ty: *const ast.Type) bool {
+        return ty.* == .borrow or ty.* == .pointer;
+    }
+
+    fn genStoredCloneValue(self: *Codegen, source_reg: []const u8, ty: *const ast.Type) CodegenError!?[]const u8 {
+        if (cloneSlotIsAddress(ty)) return null;
+        return self.genDeepCloneValue(source_reg, ty);
+    }
+
     /// DEF-deep-copy: does cloning a value of this type require more
     /// than copying its word(s) — i.e. does its closure own heap
     /// handles that a plain copy would alias? Mirrors the dispatch in
     /// genDeepCloneValue (enums are excluded: payload handles inside
     /// enum values remain word-copied, as before this batch).
     fn deepCloneNeeded(self: *Codegen, ty: *const ast.Type, depth: usize) bool {
-        if (depth > 8) return false;
+        if (depth > 8 or cloneSlotIsAddress(ty)) return false;
         if (lowering_rules.isStringType(ty)) return true;
         if (vecElementType(ty) != null) return true;
         if (lowering_rules.growVecElementType(ty) != null) return true;
@@ -15508,7 +15520,7 @@ pub const Codegen = struct {
     fn genBoxCloneValue(self: *Codegen, source_reg: []const u8, inner_ty: *const ast.Type) CodegenError![]const u8 {
         const word_reg = try self.newTmp();
         self.outPrint("    {s} = load {s}+0 as u64\n", .{ word_reg, source_reg }) catch return CodegenError.CodegenError;
-        const stored = (try self.genDeepCloneValue(word_reg, inner_ty)) orelse word_reg;
+        const stored = (try self.genStoredCloneValue(word_reg, inner_ty)) orelse word_reg;
         const out = try self.newTmp();
         self.outPrint("    EXPAND BOX_NEW {s}, {s}\n", .{ out, stored }) catch return CodegenError.CodegenError;
         // The stored word's ownership moved into the fresh box cell
@@ -15548,7 +15560,7 @@ pub const Codegen = struct {
         while (i < arr.len) : (i += 1) {
             const elem_reg = try self.newTmp();
             self.outPrint("    {s} = load {s}+{} as {s}\n", .{ elem_reg, source_reg, elem_size * i, elem_ty_str }) catch return CodegenError.CodegenError;
-            if (try self.genDeepCloneValue(elem_reg, arr.elem)) |cloned| {
+            if (try self.genStoredCloneValue(elem_reg, arr.elem)) |cloned| {
                 self.outPrint("    store {s}+{}, ^{s} as {s}\n", .{ out, elem_size * i, cloned, elem_ty_str }) catch return CodegenError.CodegenError;
             } else {
                 self.outPrint("    store {s}+{}, {s} as {s}\n", .{ out, elem_size * i, elem_reg, elem_ty_str }) catch return CodegenError.CodegenError;
@@ -15568,7 +15580,7 @@ pub const Codegen = struct {
             const elem_ty_str = typeString(elem_ty);
             const elem_reg = try self.newTmp();
             self.outPrint("    {s} = load {s}+{} as {s}\n", .{ elem_reg, source_reg, layout.offset, elem_ty_str }) catch return CodegenError.CodegenError;
-            if (try self.genDeepCloneValue(elem_reg, elem_ty)) |cloned| {
+            if (try self.genStoredCloneValue(elem_reg, elem_ty)) |cloned| {
                 self.outPrint("    store {s}+{}, ^{s} as {s}\n", .{ out, layout.offset, cloned, elem_ty_str }) catch return CodegenError.CodegenError;
             } else {
                 self.outPrint("    store {s}+{}, {s} as {s}\n", .{ out, layout.offset, elem_reg, elem_ty_str }) catch return CodegenError.CodegenError;
@@ -15647,7 +15659,7 @@ pub const Codegen = struct {
         self.outPrint("    {s} = ptr_add {s}, {s}\n", .{ slot_reg, src_data_reg, off_reg }) catch return CodegenError.CodegenError;
         const item_reg = try self.newTmp();
         self.outPrint("    {s} = load {s}+0 as {s}\n", .{ item_reg, slot_reg, elem_ty_str }) catch return CodegenError.CodegenError;
-        const cloned = (try self.genDeepCloneValue(item_reg, elem_ty)) orelse item_reg;
+        const cloned = (try self.genStoredCloneValue(item_reg, elem_ty)) orelse item_reg;
         if (is_grow) {
             self.outPrint("    EXPAND GROWVEC_PUSH {s}, {s}, {}\n", .{ dst_reg, cloned, slot_size }) catch return CodegenError.CodegenError;
         } else {
@@ -15692,7 +15704,7 @@ pub const Codegen = struct {
         self.outPrint("    {s} = ptr_add {s}, {s}\n", .{ slot_reg, data_reg, off_reg }) catch return CodegenError.CodegenError;
         const item_reg = try self.newTmp();
         self.outPrint("    {s} = load {s}+0 as {s}\n", .{ item_reg, slot_reg, elem_ty_str }) catch return CodegenError.CodegenError;
-        const cloned = (try self.genDeepCloneValue(item_reg, elem_ty)) orelse item_reg;
+        const cloned = (try self.genStoredCloneValue(item_reg, elem_ty)) orelse item_reg;
         self.outPrint("    store {s}+0, ^{s} as {s}\n", .{ slot_reg, cloned, elem_ty_str }) catch return CodegenError.CodegenError;
         if (!std.mem.eql(u8, cloned, item_reg)) try self.emitRelease(item_reg);
         try self.emitRelease(off_reg);
@@ -18305,7 +18317,7 @@ pub const Codegen = struct {
         // which never reach this call) keeps the verbatim store.
         var stored_reg = value_reg;
         if (value_ty) |vt| {
-            if (try self.genDeepCloneValue(value_reg, vt)) |cloned| {
+            if (try self.genStoredCloneValue(value_reg, vt)) |cloned| {
                 stored_reg = cloned;
             }
         }
@@ -28666,6 +28678,46 @@ test "SLA text ownership: transfer the named label, retain the discarded label o
     try cg.emitRelease("kept");
     try cg.emitRelease("kept");
     try t.expectEqualStrings("    EXPAND STRING_BUF_FREE kept\n", cg.out.items[shell_end..]);
+}
+
+test "SLA text ownership: embedded address slots agree with drop plans and keep explicit receiver clones" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var tc = type_checker.TypeChecker.init(alloc);
+    defer tc.deinit();
+    tc.check_text_outputs = true;
+    var cg = Codegen.init(alloc, &tc);
+    defer cg.deinit();
+
+    var label = ast.Type{ .user_defined = .{ .name = "String", .generics = &.{} } };
+    var labels = ast.Type{ .user_defined = .{ .name = "Vec", .generics = &.{&label} } };
+    var shared = ast.Type{ .user_defined = .{ .name = "Rc", .generics = &.{&label} } };
+    var borrowed = ast.Type{ .borrow = &label };
+    var address = ast.Type{ .pointer = &label };
+    var catalogue = ast.Type{ .borrow = &labels };
+    var link = ast.Type{ .pointer = &shared };
+    for ([_]*ast.Type{ &borrowed, &address, &catalogue, &link }) |slot| {
+        try t.expect((try tc.planValueDrop(slot)).kind() == .none);
+        try t.expect(!cg.deepCloneNeeded(slot, 0));
+        try t.expect(!cg.vecCloneElementNeedsFullCopy(slot));
+        try t.expect((try cg.genStoredCloneValue("source", slot)) == null);
+    }
+    try t.expectEqual(0, cg.out.items.len);
+
+    const record = ast.Type{ .tuple = .{ .elems = &.{ &borrowed, &label, &address, &catalogue, &link } } };
+    try t.expect(cg.deepCloneNeeded(&record, 0));
+    try t.expect(cg.vecCloneElementNeedsFullCopy(&label));
+    _ = try cg.genTupleCloneValue("record", record.tuple);
+    try t.expectEqual(5, std.mem.count(u8, cg.out.items, " = load record+"));
+    try t.expectEqual(5, std.mem.count(u8, cg.out.items, "    store "));
+    try t.expectEqual(1, std.mem.count(u8, cg.out.items, "EXPAND STRING_BUF_CLONE "));
+    try t.expectEqual(0, std.mem.count(u8, cg.out.items, "EXPAND VEC_"));
+    try t.expectEqual(0, std.mem.count(u8, cg.out.items, "EXPAND RC_CLONE "));
+    const before = cg.out.items.len;
+    try t.expect((try cg.genDeepCloneValue("caption", &borrowed)) != null);
+    try t.expectEqual(1, std.mem.count(u8, cg.out.items[before..], "EXPAND STRING_BUF_CLONE "));
 }
 
 test "SLA text ownership: a fresh line result gives its label one lexical cleanup" {

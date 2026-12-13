@@ -4275,6 +4275,15 @@ pub const TypeChecker = struct {
         return true;
     }
 
+    // Imported metadata indexes the declaration. In expression form the
+    // first output is supplied by lowering, not by the user's first input.
+    // Translate the two address masks together, only for the text path.
+    fn importedCallBorrowMask(self: *TypeChecker, macro: ImportedMacro, arg_count: usize) u64 {
+        const declared = macro.borrowed_arg_mask | macro.address_slot_arg_mask;
+        if (!self.check_text_outputs or !lowering_rules.importedMacroUsesExpressionOutput(macro, arg_count)) return declared;
+        return declared >> @intCast(macro.leading_outputs);
+    }
+
     /// Pairwise place-overlap validation for one call's arguments.
     /// Borrowed places come from explicit borrow expressions, from
     /// plain places passed to borrow parameters (auto-borrow), or from
@@ -4308,7 +4317,10 @@ pub const TypeChecker = struct {
                 ap.borrowed = self.placeOfExpr(arg.borrow_expr.expr);
             } else if (self.placeOfExpr(arg)) |p| {
                 place_modelled = true;
-                var is_borrowed = borrowed_mask & (@as(u64, 1) << @as(u6, @intCast(@min(i, 63)))) != 0;
+                // Match ImportedMacroCallPlan: later arguments cannot
+                // inherit the final representable parameter's bit.
+                var is_borrowed = (!self.check_text_outputs or i < 64) and
+                    borrowed_mask & (@as(u64, 1) << @as(u6, @intCast(@min(i, 63)))) != 0;
                 if (params) |ps| {
                     if (i < ps.len and (ps[i].ty.* == .borrow or ps[i].is_borrow)) is_borrowed = true;
                 }
@@ -14202,7 +14214,8 @@ pub const TypeChecker = struct {
                     // are rejected.
                     const move_start = self.pending_field_moves.items.len;
                     errdefer self.pending_field_moves.shrinkRetainingCapacity(move_start);
-                    try self.checkCallArgPlaceOverlaps(null, call.args, scope, call.func_name, null, macro.borrowed_arg_mask | macro.address_slot_arg_mask, null);
+                    const borrowed = self.importedCallBorrowMask(macro, call.args.len);
+                    try self.checkCallArgPlaceOverlaps(null, call.args, scope, call.func_name, null, borrowed, null);
                     var first_arg_ty: ?*ast.Type = null;
                     for (call.args, 0..) |arg, arg_index| {
                         const arg_ty = try self.checkExpr(arg, scope);
@@ -15607,6 +15620,49 @@ test "SLA ownership ledger: local macro output omission preserves the forwarded 
     try t.expectEqual(0, try TypeChecker.userMacroOffset(&nested, 2));
     try t.expectEqual(1, try TypeChecker.userMacroOffset(&nested, 1));
     try t.expectError(TypeError.InvalidArgsCount, TypeChecker.userMacroOffset(&nested, 0));
+}
+
+test "SLA text ownership: imported inputs keep their declaration roles with or without a result argument" {
+    const t = std.testing;
+    for ([_]bool{ false, true }) |implicit| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        var tc = TypeChecker.init(arena.allocator());
+        defer tc.deinit();
+        tc.check_text_outputs = true;
+        const scope = try Scope.init(arena.allocator(), null);
+        defer scope.deinit();
+        var label = ast.Type{ .user_defined = .{ .name = "String", .generics = &.{} } };
+        var labels = ast.Type{ .array = .{ .elem = &label, .len = 3 } };
+        var price = ast.Type{ .primitive = .i64 };
+        try scope.define("items", &labels, false);
+        try scope.define("total", &price, true);
+        var out = ast.Node{ .identifier = "total" };
+        var source = ast.Node{ .identifier = "items" };
+        var indices: [3]ast.Node = undefined;
+        var inputs: [3]ast.Node = undefined;
+        var args: [4]*ast.Node = undefined;
+        args[0] = &out;
+        for (&inputs, 0..) |*slot, i| {
+            indices[i] = .{ .literal = .{ .int_val = @intCast(i) } };
+            slot.* = .{ .index_expr = .{ .target = &source, .index = &indices[i] } };
+            args[i + 1] = slot;
+        }
+        try tc.registerImportedMacro("ISSUE_LINE", 4, 1, null, 0b0010, 0b1000, 0b0001, &.{});
+        var call = ast.Node{ .call_expr = .{ .func_name = "ISSUE_LINE", .generics = &.{}, .args = args[@intFromBool(implicit)..] } };
+        const plan = lowering_rules.planImportedMacroCall(&tc, call.call_expr) orelse return error.TestUnexpectedResult;
+        const mask = tc.importedCallBorrowMask(tc.imported_macros.get("ISSUE_LINE").?, call.call_expr.args.len);
+        for (call.call_expr.args, 0..) |_, i| {
+            try t.expectEqual(plan.callArgNeedsAddressableSlot(i), mask & (@as(u64, 1) << @intCast(i)) != 0);
+        }
+        _ = try tc.checkExpr(&call, scope);
+        try t.expectEqual(0, tc.pending_field_moves.items.len);
+        try t.expectEqual(1, tc.field_moves.items.len);
+        for (&inputs, 0..) |*slot, i| {
+            const place = tc.placeOfExpr(slot) orelse return error.TestUnexpectedResult;
+            try t.expectEqual(i == 1, tc.fieldPlaceConsumed(scope, place));
+        }
+    }
 }
 
 test "SLA ownership ledger: overlapping nested transfers do not commit a second entry" {

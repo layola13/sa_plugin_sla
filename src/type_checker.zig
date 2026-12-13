@@ -6465,6 +6465,17 @@ pub const TypeChecker = struct {
         }
     }
 
+    // The text MPSC macros copy one word. Unlike Chan, they do not
+    // negotiate an owned payload transfer or destroy queued objects.
+    // Check the payload itself, not the borrowed Sender / Receiver.
+    fn checkTextMpscWord(self: *TypeChecker, payload_ty: *ast.Type, operation: []const u8) TypeError!void {
+        if (!self.check_text_outputs) return;
+        if (!goParamIsWordOrPtr(payload_ty) or typeIsVaListValue(payload_ty) or self.typeForbiddenAcrossBoundary(payload_ty, 0)) {
+            self.setError("MpscPayloadUnsupported: {s} requires a transferable single word, got {s}; borrowed and aggregate payloads have no text MPSC transfer contract", .{ operation, typeDesc(payload_ty) });
+            return TypeError.TypeMismatch;
+        }
+    }
+
     /// Channel payload rules C1/C2 (DESIGN section 2): the payload
     /// must fit the runtime's fixed 16-byte slot under the ABI
     /// storage model, and must not carry borrows, closures, or
@@ -12475,6 +12486,18 @@ pub const TypeChecker = struct {
                     }
                     if (lowering_rules.isMpscChannelCall(call)) {
                         if (call.args.len != 0) return TypeError.InvalidArgsCount;
+                        if (self.check_text_outputs and call.generics.len != 0) {
+                            if (call.generics.len != 1) {
+                                self.setError("MpscChannelTypeUnsupported: mpsc::channel takes at most one explicit element type", .{});
+                                return TypeError.InvalidArgsCount;
+                            }
+                            const specified = call.generics[0];
+                            try self.checkTextMpscWord(specified, "mpsc::channel");
+                            if (specified.* != .primitive or specified.primitive != .i32) {
+                                self.setError("MpscChannelTypeUnsupported: mpsc::channel constructs i32 endpoints, not {s}", .{typeDesc(specified)});
+                                return TypeError.TypeMismatch;
+                            }
+                        }
                         const elem_ty = try self.makeI32Type();
                         const sender_ty = try self.makeSenderType(elem_ty);
                         const receiver_ty = try self.makeReceiverType(elem_ty);
@@ -13268,7 +13291,9 @@ pub const TypeChecker = struct {
                         }
                         if (lowering_rules.isSendCall(call)) {
                             if (call.args.len != 2) return TypeError.InvalidArgsCount;
+                            try self.checkTextMpscWord(inner_ty, "Sender.send");
                             const value_ty = try self.checkExpr(call.args[1], scope);
+                            try self.checkTextMpscWord(value_ty, "Sender.send");
                             if (!self.typesEqual(inner_ty, value_ty)) return TypeError.TypeMismatch;
                             const void_ty = try self.allocator.create(ast.Type);
                             void_ty.* = .{ .primitive = .void_type };
@@ -13279,6 +13304,7 @@ pub const TypeChecker = struct {
                     if (receiverInnerType(recv_ty)) |inner_ty| {
                         if (lowering_rules.isRecvCall(call)) {
                             if (call.args.len != 1) return TypeError.InvalidArgsCount;
+                            try self.checkTextMpscWord(inner_ty, "Receiver.recv");
                             return try self.makeResultType(inner_ty, try self.makeI32Type());
                         }
                     }
@@ -16038,4 +16064,54 @@ test "SLA text ownership: builtin wrappers preserve the owned arm without adopti
     try t.expectEqual(ValueState.consumed, scope.lookupLocal("delivery").?.state);
     try t.expectError(TypeError.UseAfterMove, tc.checkExpr(&source, scope));
     try t.expect(std.mem.indexOf(u8, tc.last_error, "Some") != null);
+}
+
+test "SLA text ownership: MPSC checks the cargo word separately from the endpoint borrow" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var tc = TypeChecker.init(alloc);
+    defer tc.deinit();
+    tc.check_text_outputs = true;
+    const scope = try Scope.init(alloc, null);
+    defer scope.deinit();
+
+    var scalar = ast.Type{ .primitive = .i32 };
+    var wide = ast.Type{ .primitive = .u64 };
+    try tc.checkTextMpscWord(&scalar, "Sender.send");
+    try tc.checkTextMpscWord(&wide, "Receiver.recv");
+    const label = try tc.makeStringType();
+    var view = ast.Type{ .borrow = &scalar };
+    try t.expectError(TypeError.TypeMismatch, tc.checkTextMpscWord(label, "Sender.send"));
+    try t.expect(std.mem.startsWith(u8, tc.last_error, "MpscPayloadUnsupported: Sender.send"));
+    try t.expectError(TypeError.TypeMismatch, tc.checkTextMpscWord(&view, "Receiver.recv"));
+    try t.expect(std.mem.startsWith(u8, tc.last_error, "MpscPayloadUnsupported: Receiver.recv"));
+
+    var factory = ast.Node{ .call_expr = .{ .func_name = "channel", .associated_target = "mpsc", .generics = &.{&scalar}, .args = &.{} } };
+    const pair = try tc.checkExpr(&factory, scope);
+    try t.expect(pair.* == .tuple and pair.tuple.elems.len == 2);
+    const sender = pair.tuple.elems[0];
+    const receiver = pair.tuple.elems[1];
+    try t.expect(TypeChecker.senderInnerType(sender).?.primitive == .i32);
+    try t.expect(TypeChecker.receiverInnerType(receiver).?.primitive == .i32);
+    try scope.define("outbox", sender, true);
+    try scope.define("inbox", receiver, true);
+    try scope.define("units", &scalar, true);
+    var tx = ast.Node{ .identifier = "outbox" };
+    var rx = ast.Node{ .identifier = "inbox" };
+    var item = ast.Node{ .identifier = "units" };
+    var put = ast.Node{ .call_expr = .{ .func_name = "send", .generics = &.{}, .args = &.{ &tx, &item } } };
+    var get = ast.Node{ .call_expr = .{ .func_name = "recv", .generics = &.{}, .args = &.{&rx} } };
+    _ = try tc.checkExpr(&put, scope);
+    const received = try tc.checkExpr(&get, scope);
+    try t.expect(TypeChecker.resultOkType(received).?.primitive == .i32);
+    for ([_][]const u8{ "outbox", "inbox", "units" }) |name| {
+        try t.expectEqual(ValueState.active, scope.lookupLocal(name).?.state);
+    }
+
+    // A different declared width cannot be silently instantiated as i32.
+    var other = ast.Node{ .call_expr = .{ .func_name = "channel", .associated_target = "mpsc", .generics = &.{&wide}, .args = &.{} } };
+    try t.expectError(TypeError.TypeMismatch, tc.checkExpr(&other, scope));
+    try t.expect(std.mem.startsWith(u8, tc.last_error, "MpscChannelTypeUnsupported:"));
 }

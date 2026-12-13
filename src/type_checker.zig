@@ -289,6 +289,8 @@ pub const TypeChecker = struct {
     macro_call_try_cleanups: std.AutoHashMap(*const ast.CallExpr, std.array_list.Managed([]const u8)),
     // Opt in at the text check/build entrances only.
     check_text_outputs: bool = false,
+    // Count visits in the small checker regression only; no release storage.
+    test_expr_visits: if (@import("builtin").is_test) usize else void = if (@import("builtin").is_test) 0 else {},
     // Innermost per-element callback. An at-most-once callback nested
     // inside it must preserve the surrounding repeat boundary.
     text_repeated_scope: ?*Scope = null,
@@ -11265,8 +11267,17 @@ pub const TypeChecker = struct {
         }
     }
 
-    fn checkExpr(self: *TypeChecker, expr: *ast.Node, scope: *Scope) TypeError!*ast.Type {
-        const ty = self.checkExprImpl(expr, scope) catch |err| {
+    inline fn checkExpr(self: *TypeChecker, expr: *ast.Node, scope: *Scope) TypeError!*ast.Type {
+        return self.checkExprForReceiver(expr, scope, null);
+    }
+
+    // The result belongs only to the direct caller's current resolution
+    // frame. Never look it up in expr_types: the same AST can be checked
+    // in a new scope or after another argument has changed binding state.
+    fn checkExprForReceiver(self: *TypeChecker, expr: *ast.Node, scope: *Scope, plain_window: ?*bool) TypeError!*ast.Type {
+        if (@import("builtin").is_test) self.test_expr_visits += 1;
+        if (plain_window) |out| out.* = false;
+        const ty = self.checkExprImpl(expr, scope, plain_window) catch |err| {
             if (self.last_error.len == 0) {
                 if (expr.* == .call_expr) {
                     const call = expr.call_expr;
@@ -11513,7 +11524,19 @@ pub const TypeChecker = struct {
         return l_ty;
     }
 
-    fn checkExprImpl(self: *TypeChecker, expr: *ast.Node, scope: *Scope) TypeError!*ast.Type {
+    fn canStartTextWindow(self: *TypeChecker, call: ast.CallExpr, receiver: *ast.Type) bool {
+        if (!self.check_text_outputs or self.text_probing_overload or self.checking_place_base != 0 or
+            self.view_origin_of.count() != 0 or self.text_capture != null) return false;
+        if (!lowering_rules.isIterCall(call) or call.args.len != 1 or call.args[0].* != .identifier) return false;
+        const elem = switch (receiver.*) {
+            .array => |arr| arr.elem,
+            .user_defined => vecElementType(receiver) orelse return false,
+            else => return false,
+        };
+        return isAnyIntegerType(elem);
+    }
+
+    fn checkExprImpl(self: *TypeChecker, expr: *ast.Node, scope: *Scope, plain_window: ?*bool) TypeError!*ast.Type {
         switch (expr.*) {
             .literal => |lit| {
                 const ty = try self.allocator.create(ast.Type);
@@ -13047,6 +13070,7 @@ pub const TypeChecker = struct {
                         if (recv_place.segs.len > 0) self.clearFieldMovesForPlace(scope, recv_place);
                     }
                 }
+                var checked_window: ?*ast.Type = null;
                 if (call.args.len > 0) {
                     // 50156 A2: a push on a partially moved owner is a
                     // mutating write, not a by-value whole use: check
@@ -13055,11 +13079,16 @@ pub const TypeChecker = struct {
                     // while the consumed index places stay consumed
                     // for plain reads (c04 read-back still rejects).
                     if (push_ident_recv) self.checking_place_base += 1;
-                    const recv_ty = self.checkExpr(call.args[0], scope) catch |err| {
+                    var from_window: bool = false;
+                    const recv_ty = self.checkExprForReceiver(call.args[0], scope, &from_window) catch |err| {
                         if (push_ident_recv) self.checking_place_base -= 1;
                         return err;
                     };
                     if (push_ident_recv) self.checking_place_base -= 1;
+                    // Only a named integer collection or an actual checked
+                    // builtin window can carry this fact. Lookup order and
+                    // checks against resolved function signatures stay intact.
+                    if (from_window or self.canStartTextWindow(call, recv_ty)) checked_window = recv_ty;
                     if (optionInnerType(recv_ty)) |inner_ty| {
                         if (lowering_rules.isOptionQueryCall(call)) {
                             if (call.args.len != 1) return TypeError.InvalidArgsCount;
@@ -13828,7 +13857,7 @@ pub const TypeChecker = struct {
                 // 1. Check Sla internal function calls
                 const method_match = blk: {
                     if (call.args.len == 0) break :blk null;
-                    const recv_ty = try self.checkExpr(call.args[0], scope);
+                    const recv_ty = checked_window orelse try self.checkExpr(call.args[0], scope);
                     const curr = lowering_rules.peelBorrowPointerType(recv_ty);
                     if (curr.* != .user_defined) break :blk null;
                     var method_buf: [256]u8 = undefined;
@@ -13855,7 +13884,7 @@ pub const TypeChecker = struct {
                 }
 
                 if (call.args.len > 0) {
-                    const recv_ty = try self.checkExpr(call.args[0], scope);
+                    const recv_ty = checked_window orelse try self.checkExpr(call.args[0], scope);
                     if (concreteTypeName(recv_ty)) |type_name| {
                         if (try self.resolveTraitMethodSymbolForType(type_name, null, call.func_name, call.args.len)) |symbol| {
                             if (try self.checkStaticCallBySymbol(expr, symbol, call.args, scope, call.func_name, true)) |ret_ty| return ret_ty;
@@ -13878,7 +13907,7 @@ pub const TypeChecker = struct {
                     const has_using = using_mods.items.len > 0;
                     using_mods.deinit();
                     if (has_using) {
-                        const recv_ty = try self.checkExpr(call.args[0], scope);
+                        const recv_ty = checked_window orelse try self.checkExpr(call.args[0], scope);
                         if (try self.resolveUsingMethodSymbolForType(scope, recv_ty, call.func_name, call.args.len)) |symbol| {
                             if (try self.checkUsingExtensionCall(expr, symbol, call, scope)) |ret_ty| return ret_ty;
                             return TypeError.UndefinedVariable;
@@ -13888,8 +13917,10 @@ pub const TypeChecker = struct {
 
                 if (lowering_rules.isIterOrIntoIterCall(call)) {
                     if (call.args.len != 1) return TypeError.InvalidArgsCount;
-                    const target_ty = try self.checkExpr(call.args[0], scope);
+                    const target_ty = checked_window orelse try self.checkExpr(call.args[0], scope);
                     if (arrayType(target_ty) == null and vecElementType(target_ty) == null and lowering_rules.growVecElementType(target_ty) == null and sliceElementType(target_ty) == null) return TypeError.TypeMismatch;
+                    if (plain_window) |out| out.* = checked_window != null and call.associated_target == null and
+                        call.generics.len == 0 and lowering_rules.isIterCall(call);
                     return target_ty;
                 }
 
@@ -13900,23 +13931,27 @@ pub const TypeChecker = struct {
                 // and held forms compose with sum/fold and with each other.
                 if (std.mem.eql(u8, call.func_name, "rev")) {
                     if (call.args.len != 1) return TypeError.InvalidArgsCount;
-                    const target_ty = try self.checkExpr(call.args[0], scope);
+                    const target_ty = checked_window orelse try self.checkExpr(call.args[0], scope);
                     if (arrayType(target_ty) == null and vecElementType(target_ty) == null and lowering_rules.growVecElementType(target_ty) == null and sliceElementType(target_ty) == null) return TypeError.TypeMismatch;
+                    if (plain_window) |out| out.* = checked_window != null and call.associated_target == null and
+                        call.generics.len == 0;
                     return target_ty;
                 }
 
                 if (std.mem.eql(u8, call.func_name, "skip") or std.mem.eql(u8, call.func_name, "take")) {
                     if (call.args.len != 2) return TypeError.InvalidArgsCount;
-                    const target_ty = try self.checkExpr(call.args[0], scope);
+                    const target_ty = checked_window orelse try self.checkExpr(call.args[0], scope);
                     if (arrayType(target_ty) == null and vecElementType(target_ty) == null and lowering_rules.growVecElementType(target_ty) == null and sliceElementType(target_ty) == null) return TypeError.TypeMismatch;
                     const count_ty = try self.checkExpr(call.args[1], scope);
                     if (!isAnyIntegerType(count_ty)) return TypeError.TypeMismatch;
+                    if (plain_window) |out| out.* = checked_window != null and call.associated_target == null and
+                        call.generics.len == 0 and call.args[1].* == .literal and call.args[1].literal == .int_val;
                     return target_ty;
                 }
 
                 if (std.mem.eql(u8, call.func_name, "count")) {
                     if (call.args.len != 1) return TypeError.InvalidArgsCount;
-                    const target_ty = try self.checkExpr(call.args[0], scope);
+                    const target_ty = checked_window orelse try self.checkExpr(call.args[0], scope);
                     if (iterableElementType(target_ty) == null) return TypeError.TypeMismatch;
                     const ty = try self.allocator.create(ast.Type);
                     ty.* = .{ .primitive = .u64 };
@@ -13925,7 +13960,7 @@ pub const TypeChecker = struct {
 
                 if (std.mem.eql(u8, call.func_name, "find")) {
                     if (call.args.len != 2) return TypeError.InvalidArgsCount;
-                    const target_ty = try self.checkExpr(call.args[0], scope);
+                    const target_ty = checked_window orelse try self.checkExpr(call.args[0], scope);
                     const elem_ty = iterableElementType(target_ty) orelse return TypeError.TypeMismatch;
                     const closure_ty = if (call.args[1].* == .closure_literal)
                         try self.checkClosureLiteralWithContext(call.args[1], scope, &.{elem_ty}, .per_element)
@@ -13941,7 +13976,7 @@ pub const TypeChecker = struct {
 
                 if (std.mem.eql(u8, call.func_name, "max")) {
                     if (call.args.len != 1) return TypeError.InvalidArgsCount;
-                    const target_ty = try self.checkExpr(call.args[0], scope);
+                    const target_ty = checked_window orelse try self.checkExpr(call.args[0], scope);
                     const elem_ty = iterableElementType(target_ty) orelse return TypeError.TypeMismatch;
                     if (!isNumericType(elem_ty)) {
                         self.setError("iter max: element type must be numeric (float max is loudly unsupported), got {s}", .{typeDesc(elem_ty)});
@@ -13952,7 +13987,7 @@ pub const TypeChecker = struct {
 
                 if (lowering_rules.isCopiedCall(call)) {
                     if (call.args.len != 1) return TypeError.InvalidArgsCount;
-                    const target_ty = try self.checkExpr(call.args[0], scope);
+                    const target_ty = checked_window orelse try self.checkExpr(call.args[0], scope);
                     if (arrayType(target_ty) == null and vecElementType(target_ty) == null and lowering_rules.growVecElementType(target_ty) == null and sliceElementType(target_ty) == null) return TypeError.TypeMismatch;
                     return target_ty;
                 }
@@ -13963,14 +13998,14 @@ pub const TypeChecker = struct {
                     // iterator's element type; the String target keeps its
                     // historical u8-only form below.
                     if (call.generics[0].* == .user_defined and std.mem.eql(u8, call.generics[0].user_defined.name, "Vec")) {
-                        const target_ty = try self.checkExpr(call.args[0], scope);
+                        const target_ty = checked_window orelse try self.checkExpr(call.args[0], scope);
                         const elem_ty = iterableElementType(target_ty) orelse return TypeError.TypeMismatch;
                         if (call.generics[0].user_defined.generics.len != 1) return TypeError.TypeMismatch;
                         if (!self.typesEqual(call.generics[0].user_defined.generics[0], elem_ty)) return TypeError.TypeMismatch;
                         return call.generics[0];
                     }
                     if (!isStringType(call.generics[0])) return TypeError.TypeMismatch;
-                    const target_ty = try self.checkExpr(call.args[0], scope);
+                    const target_ty = checked_window orelse try self.checkExpr(call.args[0], scope);
                     const elem_ty = iterableElementType(target_ty) orelse return TypeError.TypeMismatch;
                     if (!isPrimitiveType(elem_ty, .u8)) return TypeError.TypeMismatch;
                     return try self.makeStringType();
@@ -13978,7 +14013,7 @@ pub const TypeChecker = struct {
 
                 if (lowering_rules.isJoinCall(call)) {
                     if (call.args.len != 2) return TypeError.InvalidArgsCount;
-                    const target_ty = try self.checkExpr(call.args[0], scope);
+                    const target_ty = checked_window orelse try self.checkExpr(call.args[0], scope);
                     const elem_ty = iterableElementType(target_ty) orelse return TypeError.TypeMismatch;
                     if (!isStringLikeType(elem_ty) and !isStringType(elem_ty)) return TypeError.TypeMismatch;
                     const sep_ty = try self.checkExpr(call.args[1], scope);
@@ -13988,7 +14023,7 @@ pub const TypeChecker = struct {
 
                 if (lowering_rules.isMapCall(call)) {
                     if (call.args.len != 2) return TypeError.InvalidArgsCount;
-                    const source_ty = try self.checkExpr(call.args[0], scope);
+                    const source_ty = checked_window orelse try self.checkExpr(call.args[0], scope);
                     const elem_ty = if (arrayType(source_ty)) |arr| arr.elem else lowering_rules.vecLikeElementType(source_ty) orelse return TypeError.TypeMismatch;
                     const closure_ty = if (call.args[1].* == .closure_literal)
                         try self.checkClosureLiteralWithContext(call.args[1], scope, &.{elem_ty}, .per_element)
@@ -14012,7 +14047,7 @@ pub const TypeChecker = struct {
 
                 if (std.mem.eql(u8, call.func_name, "filter")) {
                     if (call.args.len != 2) return TypeError.InvalidArgsCount;
-                    const source_ty = try self.checkExpr(call.args[0], scope);
+                    const source_ty = checked_window orelse try self.checkExpr(call.args[0], scope);
                     const elem_ty = if (arrayType(source_ty)) |arr| arr.elem else lowering_rules.vecLikeElementType(source_ty) orelse return TypeError.TypeMismatch;
                     const closure_ty = if (call.args[1].* == .closure_literal)
                         try self.checkClosureLiteralWithContext(call.args[1], scope, &.{elem_ty}, .per_element)
@@ -14028,7 +14063,7 @@ pub const TypeChecker = struct {
 
                 if (std.mem.eql(u8, call.func_name, "fold")) {
                     if (call.args.len != 3) return TypeError.InvalidArgsCount;
-                    const source_ty = try self.checkExpr(call.args[0], scope);
+                    const source_ty = checked_window orelse try self.checkExpr(call.args[0], scope);
                     const elem_ty = if (arrayType(source_ty)) |arr| arr.elem else lowering_rules.vecLikeElementType(source_ty) orelse return TypeError.TypeMismatch;
                     const init_ty = try self.checkExpr(call.args[1], scope);
                     const closure_ty = if (call.args[2].* == .closure_literal)
@@ -14047,7 +14082,7 @@ pub const TypeChecker = struct {
 
                 if (std.mem.eql(u8, call.func_name, "sum")) {
                     if (call.args.len != 1) return TypeError.InvalidArgsCount;
-                    const target_ty = try self.checkExpr(call.args[0], scope);
+                    const target_ty = checked_window orelse try self.checkExpr(call.args[0], scope);
                     if (arrayType(target_ty)) |arr| {
                         const ret = try self.allocator.create(ast.Type);
                         ret.* = arr.elem.*;
@@ -16170,4 +16205,34 @@ test "SLA text ownership: MPSC checks the cargo word separately from the endpoin
     var other = ast.Node{ .call_expr = .{ .func_name = "channel", .associated_target = "mpsc", .generics = &.{&wide}, .args = &.{} } };
     try t.expectError(TypeError.TypeMismatch, tc.checkExpr(&other, scope));
     try t.expect(std.mem.startsWith(u8, tc.last_error, "MpscChannelTypeUnsupported:"));
+}
+
+test "SLA text integer window: one receiver visit per frame, no sharing across scopes" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var tc = TypeChecker.init(alloc);
+    defer tc.deinit();
+    tc.check_text_outputs = true;
+    var prices = ast.Node{ .identifier = "prices" };
+    var iter = ast.Node{ .call_expr = .{ .func_name = "iter", .generics = &.{}, .args = &.{&prices} } };
+    var n = ast.Node{ .literal = .{ .int_val = 2 } };
+    var take = ast.Node{ .call_expr = .{ .func_name = "take", .generics = &.{}, .args = &.{ &iter, &n } } };
+    var sum = ast.Node{ .call_expr = .{ .func_name = "sum", .generics = &.{}, .args = &.{&take} } };
+    var narrow = ast.Type{ .primitive = .i32 };
+    var wide = ast.Type{ .primitive = .u64 };
+    var a = ast.Type{ .array = .{ .elem = &narrow, .len = 3 } };
+    const v = try tc.makeVecType(&wide);
+    for ([_]*ast.Type{ &a, v }, [_]*ast.Type{ &narrow, &wide }) |collection, elem| {
+        const scope = try Scope.init(alloc, null);
+        defer scope.deinit();
+        try scope.define("prices", collection, false);
+        tc.test_expr_visits = 0;
+        const result = try tc.checkExpr(&sum, scope);
+        try t.expectEqual(elem.primitive, result.primitive);
+        try t.expectEqual(5, tc.test_expr_visits);
+        try t.expect(tc.expr_types.get(&take).? == collection);
+        try t.expect(tc.expr_types.get(&iter).? == collection);
+    }
 }

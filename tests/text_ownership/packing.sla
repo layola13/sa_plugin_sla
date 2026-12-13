@@ -1,0 +1,27 @@
+struct Packing {
+    address: String,
+    zone: i32,
+}
+
+fn tag() -> Packing {
+    const label: String = "Pine";
+    return Packing { address: label, zone: 18 };
+}
+
+fn line() -> (String, i32) {
+    const name: String = "Reed";
+    const count: i32 = 27;
+    return (name, count);
+}
+
+@test "local constant label reaches the correct packing field"() {
+    let parcel = tag();
+    if parcel.zone != 18 { panic(7371); };
+    if !str_eq(parcel.address, "Pine") { panic(7372); };
+}
+
+@test "local constant label reaches the correct line number"() {
+    let (sku, units) = line();
+    if units != 27 { panic(7373); };
+    if !str_eq(sku, "Reed") { panic(7374); };
+}

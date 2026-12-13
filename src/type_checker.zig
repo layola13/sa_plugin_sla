@@ -753,11 +753,11 @@ pub const TypeChecker = struct {
         try self.consumeBinding(scope, arg.identifier, sym, operation);
     }
 
-    /// Text variant constructors store an owning payload, not a borrow.
+    /// A text aggregate can take an owning payload, not a borrow.
     /// Reuse the binding/field ledgers used by other aggregate transfers.
     /// A fresh result has no input place and an explicit whole move was
     /// already recorded while checking its operand.
-    fn consumeTextVariantPayload(self: *TypeChecker, scope: *Scope, value: *const ast.Node, ty: *const ast.Type, operation: []const u8) TypeError!void {
+    fn consumeTextAggregateSource(self: *TypeChecker, scope: *Scope, value: *const ast.Node, ty: *const ast.Type, operation: []const u8) TypeError!void {
         if (!self.check_text_outputs or self.text_probing_overload) return;
         if (isBorrowLikeType(ty) or self.typeIsCopyValue(ty) or !self.literalFieldOwnsHandles(ty, 0)) return;
         const src = if (value.* == .move_expr) value.move_expr.expr else value;
@@ -11811,6 +11811,15 @@ pub const TypeChecker = struct {
                                 try self.consumeBinding(scope, literal_field.value.identifier, sym, "struct literal field fill");
                                 sym.consumed_by_literal = literal_ctx;
                                 self.literal_consumed_values.put(literal_field.value, {}) catch return TypeError.OutOfMemory;
+                            } else if (self.check_text_outputs and sym.is_const and sym.state == .active and sym.borrow_source == null) {
+                                // A local const can own a handle. Only attach
+                                // the field-store proof for an actual move.
+                                try self.consumeTextAggregateSource(scope, literal_field.value, value_ty, "struct literal field fill");
+                                if (sym.state == .consumed) {
+                                    sym.consumed_by_call = null;
+                                    sym.consumed_by_literal = std.fmt.allocPrint(self.allocator, "struct literal field `{s}.{s}` of type `{s}`", .{ ud.name, literal_field.name, typeDesc(field_ty) }) catch return TypeError.OutOfMemory;
+                                    self.literal_consumed_values.put(literal_field.value, {}) catch return TypeError.OutOfMemory;
+                                }
                             }
                         }
                     }
@@ -11862,7 +11871,7 @@ pub const TypeChecker = struct {
                     const field_ty = expected_ty orelse return TypeError.FieldNotFound;
                     const value_ty = try self.checkExpr(literal_field.value, scope);
                     if (!self.typesEqual(field_ty, value_ty)) return TypeError.TypeMismatch;
-                    try self.consumeTextVariantPayload(scope, literal_field.value, value_ty, lit.variant_name);
+                    try self.consumeTextAggregateSource(scope, literal_field.value, value_ty, lit.variant_name);
                 }
                 if (seen.count() != variant.fields.len) return TypeError.FieldNotFound;
 
@@ -11879,9 +11888,14 @@ pub const TypeChecker = struct {
                 var elems = std.array_list.Managed(*ast.Type).init(self.allocator);
                 for (lit.elements) |elem| {
                     const elem_ty = try self.checkExpr(elem, scope);
-                    // SEG1 (cxxxvii): tuple literal elements take ownership
-                    // of owned sub-positions (m33, m35, m47, m49).
-                    try self.consumeAggregatePlace(scope, elem, elem_ty, "tuple literal element");
+                    // An owning bare source transfers at the tuple store,
+                    // too. Keep the existing projected-place rule and avoid
+                    // charging an explicitly moved binding a second time.
+                    if (self.check_text_outputs and elem.* == .identifier) {
+                        try self.consumeTextAggregateSource(scope, elem, elem_ty, "tuple constructor");
+                    } else {
+                        try self.consumeAggregatePlace(scope, elem, elem_ty, "tuple literal element");
+                    }
                     try elems.append(elem_ty);
                 }
 
@@ -12141,7 +12155,7 @@ pub const TypeChecker = struct {
                 if (lowering_rules.isOptionSomeCall(call)) {
                     if (call.args.len != 1) return TypeError.InvalidArgsCount;
                     const inner_ty = try self.checkExpr(call.args[0], scope);
-                    try self.consumeTextVariantPayload(scope, call.args[0], inner_ty, "Some");
+                    try self.consumeTextAggregateSource(scope, call.args[0], inner_ty, "Some");
                     return try self.makeOptionType(inner_ty);
                 }
 
@@ -12173,14 +12187,14 @@ pub const TypeChecker = struct {
                 if (lowering_rules.isResultOkCall(call)) {
                     if (call.args.len != 1) return TypeError.InvalidArgsCount;
                     const ok_ty = try self.checkExpr(call.args[0], scope);
-                    try self.consumeTextVariantPayload(scope, call.args[0], ok_ty, "Ok");
+                    try self.consumeTextAggregateSource(scope, call.args[0], ok_ty, "Ok");
                     return try self.makeResultType(ok_ty, try self.makeInferType());
                 }
 
                 if (lowering_rules.isResultErrCall(call)) {
                     if (call.args.len != 1) return TypeError.InvalidArgsCount;
                     const err_ty = try self.checkExpr(call.args[0], scope);
-                    try self.consumeTextVariantPayload(scope, call.args[0], err_ty, "Err");
+                    try self.consumeTextAggregateSource(scope, call.args[0], err_ty, "Err");
                     return try self.makeResultType(try self.makeInferType(), err_ty);
                 }
 
@@ -15841,7 +15855,7 @@ test "SLA text ownership: variant input is assigned to one constructor and shado
     try scope.define("label", label, true);
     tc.global_scope = scope;
     defer tc.global_scope = null;
-    try t.expectError(TypeError.InvalidBorrow, tc.consumeTextVariantPayload(scope, &name, label, "Some"));
+    try t.expectError(TypeError.InvalidBorrow, tc.consumeTextAggregateSource(scope, &name, label, "Some"));
     try t.expect(std.mem.indexOf(u8, tc.last_error, "static constant") != null);
     try t.expectEqual(ValueState.active, scope.lookupLocal("label").?.state);
     try child.define("label", label, true);
@@ -15859,7 +15873,7 @@ test "SLA text ownership: variant input is assigned to one constructor and shado
     var count = ast.Type{ .primitive = .u64 };
     var count_expr = ast.Node{ .identifier = "count" };
     try scope.define("count", &count, true);
-    try tc.consumeTextVariantPayload(scope, &count_expr, &count, "Ok");
+    try tc.consumeTextAggregateSource(scope, &count_expr, &count, "Ok");
     try t.expectEqual(ValueState.active, scope.lookupLocal("count").?.state);
 }
 
@@ -15880,13 +15894,13 @@ test "SLA text ownership: borrowed payload stays borrowed and its owner waits fo
     var origin = ast.Node{ .identifier = "label" };
     var view = ast.Node{ .identifier = "view" };
     try tc.registerFieldBorrow(scope, .{ .root = "label", .segs = &.{} }, "view");
-    try tc.consumeTextVariantPayload(scope, &view, &borrow, "Some");
+    try tc.consumeTextAggregateSource(scope, &view, &borrow, "Some");
     try t.expectEqual(ValueState.active, scope.lookupLocal("view").?.state);
-    try t.expectError(TypeError.InvalidBorrow, tc.consumeTextVariantPayload(scope, &origin, label, "Err"));
+    try t.expectError(TypeError.InvalidBorrow, tc.consumeTextAggregateSource(scope, &origin, label, "Err"));
     try t.expect(std.mem.startsWith(u8, tc.last_error, "BorrowConflict:"));
     try t.expectEqual(ValueState.active, scope.lookupLocal("label").?.state);
     tc.dropFieldBorrowsOf(scope, "view");
-    try tc.consumeTextVariantPayload(scope, &origin, label, "Err");
+    try tc.consumeTextAggregateSource(scope, &origin, label, "Err");
     try t.expectEqual(ValueState.consumed, scope.lookupLocal("label").?.state);
 }
 
@@ -15908,12 +15922,60 @@ test "SLA text ownership: constructor projections use the same held and pending 
     const left = TypeChecker.FieldPlace{ .root = "pair", .segs = &.{"0"} };
     const right = TypeChecker.FieldPlace{ .root = "pair", .segs = &.{"1"} };
     try tc.registerFieldMove(scope, right, "other");
-    try t.expectError(TypeError.UseAfterMove, tc.consumeTextVariantPayload(scope, &root, &pair, "Route"));
+    try t.expectError(TypeError.UseAfterMove, tc.consumeTextAggregateSource(scope, &root, &pair, "Route"));
     try t.expectEqual(ValueState.active, scope.lookupLocal("pair").?.state);
-    try tc.consumeTextVariantPayload(scope, &first, label, "Route");
+    try tc.consumeTextAggregateSource(scope, &first, label, "Route");
     try t.expect(tc.fieldPlaceConsumed(scope, left));
     try t.expect(!tc.fieldPlaceConsumed(scope, right));
     try tc.flushFieldMoves(0);
     try t.expect(tc.fieldPlaceConsumed(scope, right));
     try t.expectEqual(2, tc.field_moves.items.len);
+}
+
+test "SLA text ownership: owning tuple entries leave the source scope but scalar entries do not" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var tc = TypeChecker.init(alloc);
+    defer tc.deinit();
+    tc.check_text_outputs = true;
+    const scope = try Scope.init(alloc, null);
+    defer scope.deinit();
+    const text = try tc.makeStringType();
+    var price = ast.Type{ .primitive = .i32 };
+    var name = ast.Node{ .identifier = "name" };
+    var units = ast.Node{ .identifier = "units" };
+    try scope.define("name", text, true);
+    try scope.define("units", &price, true);
+    var line = ast.Node{ .tuple_literal = .{ .elements = &.{ &name, &units } } };
+    _ = try tc.checkExpr(&line, scope);
+    try t.expectEqual(ValueState.consumed, scope.lookupLocal("name").?.state);
+    try t.expectEqual(ValueState.active, scope.lookupLocal("units").?.state);
+    try t.expectError(TypeError.UseAfterMove, tc.checkExpr(&name, scope));
+    try t.expect(std.mem.indexOf(u8, tc.last_error, "tuple constructor") != null);
+}
+
+test "SLA text ownership: a local const record fill carries the actual store proof" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var tc = TypeChecker.init(alloc);
+    defer tc.deinit();
+    tc.check_text_outputs = true;
+    const scope = try Scope.init(alloc, null);
+    defer scope.deinit();
+    const text = try tc.makeStringType();
+    var label = ast.Node{ .identifier = "label" };
+    try scope.define("label", text, true);
+    var ty = ast.Type{ .user_defined = .{ .name = "Packing", .generics = &.{} } };
+    var decl = ast.StructDecl{ .name = "Packing", .generics = &.{}, .fields = &.{.{ .name = "address", .ty = text }} };
+    try tc.structs.put("Packing", &decl);
+    var fill = ast.Node{ .struct_literal = .{ .ty = &ty, .fields = &.{.{ .name = "address", .value = &label }} } };
+    _ = try tc.checkExpr(&fill, scope);
+    try t.expect(tc.literal_consumed_values.contains(&label));
+    try t.expectEqual(ValueState.consumed, scope.lookupLocal("label").?.state);
+    try t.expectError(TypeError.UseAfterMove, tc.checkExpr(&label, scope));
+    try t.expect(std.mem.indexOf(u8, tc.last_error, "Packing.address") != null);
 }

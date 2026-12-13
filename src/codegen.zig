@@ -1516,10 +1516,35 @@ pub const Codegen = struct {
     }
 
     fn emitRelease(self: *Codegen, name: []const u8) CodegenError!void {
-        return self.emitResolvedRelease(name, self.resolveBindingName(name));
+        return self.emitResolvedRelease(name, self.resolveBindingName(name), null);
     }
 
-    fn emitResolvedRelease(self: *Codegen, name: []const u8, resolved_name: []const u8) CodegenError!void {
+    // Only a named destination takes the release obligation. The
+    // temporary list applies to this shell alone, never a nested drop.
+    fn takesTupleString(name: []const u8, elem_ty: *const ast.Type) bool {
+        return !isDiscardName(name) and isOwnedStringType(elem_ty);
+    }
+
+    fn retireUnpackedLocal(self: *Codegen, reg: []const u8, names: []const []const u8) CodegenError!void {
+        const resolved = self.resolveBindingName(reg);
+        const binding = self.local_binding_types.get(resolved) orelse return self.emitRelease(reg);
+        if (binding.* != .tuple or self.borrowedPayload(resolved) or self.stack_alloc_bindings.contains(resolved) or
+            self.slot_aliased_bindings.contains(resolved) or self.global_const_bindings.contains(resolved) or
+            self.sret_result_regs.contains(resolved)) return self.emitRelease(reg);
+        if (names.len != binding.tuple.elems.len) return CodegenError.CodegenError;
+        for (names, binding.tuple.elems) |name, elem_ty| {
+            if (!takesTupleString(name, elem_ty)) continue;
+            // String lives directly in a value register, even when its
+            // address is taken. Never attach ownership to another alias.
+            if (!std.mem.eql(u8, self.resolveBindingName(name), name) or
+                std.mem.eql(u8, name, resolved)) return CodegenError.CodegenError;
+            try self.rememberLoadClassBinding(name, elem_ty);
+            self.string_buf_bindings.put(name, {}) catch return CodegenError.OutOfMemory;
+        }
+        try self.emitResolvedRelease(reg, resolved, names);
+    }
+
+    fn emitResolvedRelease(self: *Codegen, name: []const u8, resolved_name: []const u8, unpacked: ?[]const []const u8) CodegenError!void {
         // SEG-100 (xcix)(A): a let-bound void call has no register to
         // retire, whichever cleanup path reaches it.
         if (self.void_call_bindings.contains(name) or self.void_call_bindings.contains(resolved_name)) return;
@@ -1709,7 +1734,7 @@ pub const Codegen = struct {
                                     .deep_struct => |fields| try self.emitStructFieldDropsText(cell_reg, binding_ty, fields, resolved_name, self.current_drop_node),
                                     .none => {
                                         if (binding_ty.* == .tuple) {
-                                            try self.emitTupleElementDropsText(cell_reg, binding_ty, resolved_name, self.current_drop_node);
+                                            try self.emitTupleElementDropsText(cell_reg, binding_ty, resolved_name, self.current_drop_node, null);
                                         }
                                     },
                                     else => {},
@@ -1866,7 +1891,7 @@ pub const Codegen = struct {
                     if (self.tc.planValueDrop(binding_ty)) |plan| {
                         if (plan.kind() == .deep_struct or plan.kind() == .none) {
                             if (binding_ty.* == .tuple) {
-                                try self.emitTupleElementDropsText(resolved_name, binding_ty, resolved_name, self.current_drop_node);
+                                try self.emitTupleElementDropsText(resolved_name, binding_ty, resolved_name, self.current_drop_node, unpacked);
                             }
                             // (xlviii) DEF-TEXT-SELECT-TUPLE-CASE-MOVEOUT-FREE:
                             // a slot-aliased binding owns no heap cell;
@@ -1913,7 +1938,7 @@ pub const Codegen = struct {
                         try self.emitRelease(value_reg);
                         return;
                     }
-                    try self.emitTupleElementDropsText(value_reg, ty, key, taint_node);
+                    try self.emitTupleElementDropsText(value_reg, ty, key, taint_node, null);
                 }
                 try self.emitRelease(value_reg);
             },
@@ -2279,12 +2304,15 @@ pub const Codegen = struct {
     /// place convention (`t.0`, `t.1`, ...), so a moved-out element
     /// stays suppressed exactly like a struct field. Scalar elements
     /// (plan .none) are skipped, mirroring emitStructFieldDropsText.
-    fn emitTupleElementDropsText(self: *Codegen, tuple_reg: []const u8, tuple_ty: *const ast.Type, key: []const u8, taint_node: ?*const ast.Node) CodegenError!void {
+    fn emitTupleElementDropsText(self: *Codegen, tuple_reg: []const u8, tuple_ty: *const ast.Type, key: []const u8, taint_node: ?*const ast.Node, unpacked: ?[]const []const u8) CodegenError!void {
         if (tuple_ty.* != .tuple) return;
         const tuple = tuple_ty.tuple;
         var index: usize = 0;
         while (index < tuple.elems.len) : (index += 1) {
             const elem_ty = tuple.elems[index];
+            if (unpacked) |names| {
+                if (takesTupleString(names[index], elem_ty)) continue;
+            }
             const elem_plan = self.tc.planValueDrop(elem_ty) catch continue;
             // DEF-BOXDROP (ii): array elements plan .none but own a
             // heap buffer; free it via the array helper (see
@@ -3140,7 +3168,7 @@ pub const Codegen = struct {
                 return;
             }
         }
-        try self.emitResolvedRelease(name, resolved_name);
+        try self.emitResolvedRelease(name, resolved_name, null);
     }
 
     fn activeLoopBodyLocalContainsName(self: *Codegen, name: []const u8) bool {
@@ -3868,7 +3896,7 @@ pub const Codegen = struct {
     /// restored for the enclosing block's own bookkeeping.
     fn emitReleaseForCleanup(self: *Codegen, name: []const u8, target_reg: []const u8, target_is_bottom: bool) CodegenError!void {
         if (!target_is_bottom) {
-            try self.emitResolvedRelease(target_reg, target_reg);
+            try self.emitResolvedRelease(target_reg, target_reg, null);
             return;
         }
         var saved = std.array_list.Managed([]const u8).init(self.allocator);
@@ -19235,6 +19263,8 @@ pub const Codegen = struct {
                     } else if (self.heap_tuple_call_results.remove(value_reg)) {
                         try self.emitAggregateCellFree(value_reg);
                         self.outPrint("    !{s}\n", .{value_reg}) catch return CodegenError.CodegenError;
+                    } else if (!copy_root and let.value.* == .identifier) {
+                        try self.retireUnpackedLocal(value_reg, let.names);
                     } else if (!copy_root) try self.emitRelease(value_reg);
                 } else if (callArgNeedsRelease(let.value)) {
                     try self.emitRelease(value_reg);
@@ -28584,4 +28614,35 @@ test "SLA text layout: Some takes the declared array width only from its own slo
     }
     try t.expectEqual(1, std.mem.count(u8, sa[c..], " = alloc 24\n"));
     try t.expectEqual(3, std.mem.count(u8, sa[c..], " as i64\n"));
+}
+
+test "SLA text ownership: transfer the named label, retain the discarded label on its shell" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var tc = type_checker.TypeChecker.init(alloc);
+    defer tc.deinit();
+    tc.check_text_outputs = true;
+    var cg = Codegen.init(alloc, &tc);
+    defer cg.deinit();
+
+    var label = ast.Type{ .user_defined = .{ .name = "String", .generics = &.{} } };
+    const view = ast.Type{ .borrow = &label };
+    try t.expect(!Codegen.takesTupleString("caption", &view));
+    const pair = ast.Type{ .tuple = .{ .elems = &.{ &label, &label } } };
+    try cg.rememberLocalBindingType("batch", &pair);
+    try cg.retireUnpackedLocal("batch", &.{ "kept", "_" });
+    try t.expect(cg.isLoadClassBinding("kept"));
+    try t.expect(cg.string_buf_bindings.contains("kept"));
+    try t.expect(!cg.string_buf_bindings.contains("_"));
+    try t.expectEqual(1, std.mem.count(u8, cg.out.items, "EXPAND STRING_BUF_FREE "));
+    try t.expectEqual(1, std.mem.count(u8, cg.out.items, "call @sa_mem_free("));
+    try t.expect(std.mem.indexOf(u8, cg.out.items, "load batch+0 ") == null);
+    try t.expect(std.mem.indexOf(u8, cg.out.items, "load batch+8 ") != null);
+    const shell_end = cg.out.items.len;
+    try cg.emitRelease("batch");
+    try cg.emitRelease("kept");
+    try cg.emitRelease("kept");
+    try t.expectEqualStrings("    EXPAND STRING_BUF_FREE kept\n", cg.out.items[shell_end..]);
 }

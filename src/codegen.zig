@@ -22783,10 +22783,17 @@ pub const Codegen = struct {
         try self.emitRelease(next);
     }
 
-    const IterWindowKind = enum { sum, count, find, max, collect };
+    const IterWindowTerminal = union(enum) {
+        sum,
+        count,
+        find: *const ast.ClosureLiteral,
+        max,
+        collect,
+        fold: struct { initial: *ast.Node, acc_ty: *const ast.Type, folder: *const ast.ClosureLiteral },
+    };
 
     /// P1: emit one iterator-window terminal (sum / count / find /
-    /// max / collect) over a Vec or Array source. The window's
+    /// max / collect / integer fold) over a Vec or Array source. The window's
     /// (start, count) pair is computed branch-free into stack slots
     /// (saturating skip, clamped take), then a single indexed loop
     /// walks logical positions; rev reads the window backwards.
@@ -22794,10 +22801,10 @@ pub const Codegen = struct {
     fn genIterWindowTerminal(
         self: *Codegen,
         plan: IterChainPlan,
-        kind: IterWindowKind,
-        closure: ?*const ast.ClosureLiteral,
+        terminal: IterWindowTerminal,
         hoisted_allocs: *const std.array_list.Managed([]const u8),
     ) CodegenError![]const u8 {
+        const kind = std.meta.activeTag(terminal);
         const source = plan.source;
         const source_ty = self.tc.expr_types.get(source) orelse return CodegenError.CodegenError;
         var elem_ty: *const ast.Type = undefined;
@@ -22857,10 +22864,19 @@ pub const Codegen = struct {
             return result_reg;
         }
 
-        // Terminal state slots.
+        // The initial expression is evaluated once even if the window is
+        // empty. Its width, not the collection element width, governs fold.
+        const acc_str = if (kind == .fold) typeString(terminal.fold.acc_ty) else elem_str;
         const acc_slot = try self.newTmp();
         self.outPrint("    {s} = stack_alloc {}\n", .{ acc_slot, @max(stride, 8) }) catch return CodegenError.CodegenError;
-        self.outPrint("    store {s}+0, 0 as {s}\n", .{ acc_slot, elem_str }) catch return CodegenError.CodegenError;
+        if (kind == .fold) {
+            const initial = terminal.fold.initial;
+            const seed = try self.genExpr(initial, hoisted_allocs);
+            self.outPrint("    store {s}+0, {s} as {s}\n", .{ acc_slot, seed, acc_str }) catch return CodegenError.CodegenError;
+            if (callArgNeedsRelease(initial)) try self.emitRelease(seed);
+        } else {
+            self.outPrint("    store {s}+0, 0 as {s}\n", .{ acc_slot, elem_str }) catch return CodegenError.CodegenError;
+        }
         const has_slot = try self.newTmp();
         self.outPrint("    {s} = stack_alloc 8\n", .{has_slot}) catch return CodegenError.CodegenError;
         self.outPrint("    store {s}+0, 0 as u64\n", .{has_slot}) catch return CodegenError.CodegenError;
@@ -22911,15 +22927,23 @@ pub const Codegen = struct {
         self.outPrint("    {s} = load {s}+0 as {s}\n", .{ item_reg, slot_reg, elem_str }) catch return CodegenError.CodegenError;
         try self.emitRelease(slot_reg);
         switch (kind) {
-            .sum => {
+            .sum, .fold => {
                 const acc_reg = try self.newTmp();
-                self.outPrint("    {s} = load {s}+0 as {s}\n", .{ acc_reg, acc_slot, elem_str }) catch return CodegenError.CodegenError;
-                const next_acc = try self.newTmp();
-                self.outPrint("    {s} = add {s}, {s}\n", .{ next_acc, acc_reg, item_reg }) catch return CodegenError.CodegenError;
-                self.outPrint("    store {s}+0, {s} as {s}\n", .{ acc_slot, next_acc, elem_str }) catch return CodegenError.CodegenError;
+                self.outPrint("    {s} = load {s}+0 as {s}\n", .{ acc_reg, acc_slot, acc_str }) catch return CodegenError.CodegenError;
+                const next_acc = if (kind == .fold)
+                    try self.genInlineClosureBinary(terminal.fold.folder, acc_reg, item_reg, hoisted_allocs)
+                else blk: {
+                    const value = try self.newTmp();
+                    self.outPrint("    {s} = add {s}, {s}\n", .{ value, acc_reg, item_reg }) catch return CodegenError.CodegenError;
+                    break :blk value;
+                };
+                self.outPrint("    store {s}+0, {s} as {s}\n", .{ acc_slot, next_acc, acc_str }) catch return CodegenError.CodegenError;
                 try self.emitRelease(acc_reg);
-                try self.emitRelease(next_acc);
                 try self.emitRelease(item_reg);
+                // An identity folder can hand back either parameter, and a
+                // captured scalar belongs to the surrounding lexical scope.
+                if (!std.mem.eql(u8, next_acc, acc_reg) and !std.mem.eql(u8, next_acc, item_reg) and
+                    (kind != .fold or callArgNeedsRelease(terminal.fold.folder.body))) try self.emitRelease(next_acc);
             },
             .collect => {
                 try self.emitVecPushFastPathSized(out_reg.?, item_reg, stride, if (stride < 8) elem_str else "u64");
@@ -22930,7 +22954,7 @@ pub const Codegen = struct {
                 self.outPrint("    {s} = load {s}+0 as u64\n", .{ has_reg, has_slot }) catch return CodegenError.CodegenError;
                 const keep_reg = try self.newTmp();
                 if (kind == .find) {
-                    const pred_reg = try self.genInlineClosureUnary(closure.?, item_reg, hoisted_allocs);
+                    const pred_reg = try self.genInlineClosureUnary(terminal.find, item_reg, hoisted_allocs);
                     const not_has = try self.newTmp();
                     self.outPrint("    {s} = eq {s}, 0\n", .{ not_has, has_reg }) catch return CodegenError.CodegenError;
                     self.outPrint("    {s} = and {s}, {s}\n", .{ keep_reg, not_has, pred_reg }) catch return CodegenError.CodegenError;
@@ -22995,9 +23019,9 @@ pub const Codegen = struct {
             if (!std.mem.eql(u8, extra, data_reg)) try self.emitRelease(extra);
         }
         switch (kind) {
-            .sum => {
+            .sum, .fold => {
                 const result_reg = try self.newTmp();
-                self.outPrint("    {s} = load {s}+0 as {s}\n", .{ result_reg, acc_slot, elem_str }) catch return CodegenError.CodegenError;
+                self.outPrint("    {s} = load {s}+0 as {s}\n", .{ result_reg, acc_slot, acc_str }) catch return CodegenError.CodegenError;
                 return result_reg;
             },
             .collect => return out_reg.?,
@@ -25367,25 +25391,35 @@ pub const Codegen = struct {
                             break :blk vecElementType(sty) != null;
                         };
                         if (plan.hasStages() or call.args[0].* == .identifier or claim_plain_vec_sum or std.mem.eql(u8, call.func_name, "count") or std.mem.eql(u8, call.func_name, "max")) {
-                            const kind: IterWindowKind = if (std.mem.eql(u8, call.func_name, "sum")) .sum else if (std.mem.eql(u8, call.func_name, "count")) .count else .max;
-                            return try self.genIterWindowTerminal(plan, kind, null, hoisted_allocs);
+                            const terminal: IterWindowTerminal = if (std.mem.eql(u8, call.func_name, "sum")) .sum else if (std.mem.eql(u8, call.func_name, "count")) .count else .max;
+                            return try self.genIterWindowTerminal(plan, terminal, hoisted_allocs);
                         }
                     }
                 }
                 if (std.mem.eql(u8, call.func_name, "find") and call.args.len == 2 and call.args[1].* == .closure_literal) {
                     if (try self.iterChainPlan(call.args[0])) |plan| {
-                        return try self.genIterWindowTerminal(plan, .find, &call.args[1].closure_literal, hoisted_allocs);
+                        return try self.genIterWindowTerminal(plan, .{ .find = &call.args[1].closure_literal }, hoisted_allocs);
                     }
                 }
-                if (std.mem.eql(u8, call.func_name, "fold") and call.args.len == 3 and call.args[0].* == .call_expr and call.args[2].* == .closure_literal) {
-                    const iter_call = &call.args[0].call_expr;
-                    if ((lowering_rules.isIterOrIntoIterCall(iter_call.*)) and iter_call.args.len == 1) {
-                        const source_ty = self.tc.expr_types.get(iter_call.args[0]) orelse return CodegenError.CodegenError;
-                        if (arrayType(source_ty) != null) {
-                            return try self.genArrayIterFold(iter_call.args[0], call.args[1], &call.args[2].closure_literal, hoisted_allocs);
-                        }
-                        if (vecElementType(source_ty) != null) {
-                            return try self.genVecIterFold(iter_call.args[0], call.args[1], &call.args[2].closure_literal, hoisted_allocs);
+                if (std.mem.eql(u8, call.func_name, "fold") and call.args.len == 3 and call.args[2].* == .closure_literal) {
+                    if (try self.iterChainPlan(call.args[0])) |plan| {
+                        const source_ty = self.tc.expr_types.get(plan.source) orelse return CodegenError.CodegenError;
+                        const folder = &call.args[2].closure_literal;
+                        if (!plan.hasStages() and call.args[0].* == .call_expr) {
+                            if (arrayType(source_ty) != null) return try self.genArrayIterFold(plan.source, call.args[1], folder, hoisted_allocs);
+                            if (vecElementType(source_ty) != null) return try self.genVecIterFold(plan.source, call.args[1], folder, hoisted_allocs);
+                        } else {
+                            // Restrict staged reductions to checked integer
+                            // values. Never infer move/drop rules for handles.
+                            const item = if (arrayType(source_ty)) |arr| arr.elem else vecElementType(source_ty);
+                            if (item) |ty| {
+                                // The AST parameter may still be .infer. The
+                                // checker has unified it with the seed type.
+                                const acc_ty = self.tc.expr_types.get(call.args[1]) orelse return CodegenError.CodegenError;
+                                if (folder.params.len == 2 and lowering_rules.isAnyIntegerType(ty) and lowering_rules.isAnyIntegerType(acc_ty)) {
+                                    return try self.genIterWindowTerminal(plan, .{ .fold = .{ .initial = call.args[1], .acc_ty = acc_ty, .folder = folder } }, hoisted_allocs);
+                                }
+                            }
                         }
                     }
                 }
@@ -25456,7 +25490,7 @@ pub const Codegen = struct {
                     // (staged or held included) builds a fresh Vec.
                     if (call.generics[0].* == .user_defined and std.mem.eql(u8, call.generics[0].user_defined.name, "Vec")) {
                         if (try self.iterChainPlan(call.args[0])) |plan| {
-                            return try self.genIterWindowTerminal(plan, .collect, null, hoisted_allocs);
+                            return try self.genIterWindowTerminal(plan, .collect, hoisted_allocs);
                         }
                     }
                 }

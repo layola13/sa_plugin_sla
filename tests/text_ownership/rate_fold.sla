@@ -1,0 +1,36 @@
+@import "sa_std/vec.sa"
+
+@test "held order window folds prices in business order"() {
+    let fees: Vec<u64> = Vec::new();
+    fees.push(15);
+    fees.push(25);
+    fees.push(40);
+    fees.push(60);
+    let page = fees.iter().take(3).skip(1).rev();
+    let receipt = page.fold(6 as u64, |acc, price| acc * 100 + price);
+    if receipt != 64025 { panic(7321); };
+    let end = page.fold(9 as u64, |acc, price| price);
+    if end != 25 { panic(7322); };
+    if page.sum() != 65 { panic(7323); };
+}
+
+@test "a narrower item does not narrow the fold accumulator"() {
+    let fees: [u8; 4] = [15, 25, 40, 60];
+    let opening: u64 = 8000;
+    let amount = fees.iter().skip(1).take(2).fold(opening, |acc, price| acc + (price as u64));
+    if amount != 8065 { panic(7324); };
+    if opening != 8000 { panic(7325); };
+    let seed = fees.iter().take(1).skip(2).fold(opening, |acc, price| acc + (price as u64));
+    if seed != 8000 { panic(7326); };
+}
+
+@test "identity and captured scalar folds preserve their caller values"() {
+    let fees: [u64; 3] = [3, 9, 10];
+    let opening: u64 = 120;
+    let fixed: u64 = 19;
+    let none = fees.iter().skip(1).fold(opening, |acc, price| acc);
+    if none != 120 { panic(7327); };
+    let selected = fees.iter().take(2).fold(opening, |acc, price| fixed);
+    if selected != 19 { panic(7328); };
+    if fixed + opening != 139 { panic(7329); };
+}

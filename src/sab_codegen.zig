@@ -16429,6 +16429,27 @@ pub const Codegen = struct {
         return Error.UnsupportedSabDirectFeature;
     }
 
+    fn genVecExtendFromSliceCall(self: *Codegen, call: ast.CallExpr) anyerror!?u32 {
+        if (!lowering_rules.isBareExtendFromSliceBinaryCall(call)) return null;
+        const receiver_ty = self.tc.expr_types.get(call.args[0]) orelse return null;
+        if (lowering_rules.vecElementType(receiver_ty) == null) return null;
+        // Vec.extend_from_slice (muse 53036): same SAB std-body
+        // encoding gap as Vec.reserve above -- the SA-text backend
+        // lowers it to @sa_vec_extend_from_slice; direct SAB fails
+        // loudly per the sealed-SAB contract instead of emitting a
+        // host-rejected artifact.
+        return Error.UnsupportedSabDirectFeature;
+    }
+
+    fn genVecSetLenCall(self: *Codegen, call: ast.CallExpr) anyerror!?u32 {
+        if (!lowering_rules.isBareSetLenBinaryCall(call)) return null;
+        const receiver_ty = self.tc.expr_types.get(call.args[0]) orelse return null;
+        if (lowering_rules.vecElementType(receiver_ty) == null) return null;
+        // Vec.set_len (muse 53036): text-backend surface for now;
+        // direct SAB fails loudly per the sealed-SAB contract.
+        return Error.UnsupportedSabDirectFeature;
+    }
+
     fn genGrowVecNewCall(self: *Codegen, expr: *const ast.Node, call: ast.CallExpr) anyerror!?u32 {
         const target_name = call.associated_target orelse return null;
         if (!std.mem.eql(u8, target_name, "GrowVec")) return null;
@@ -20835,6 +20856,8 @@ pub const Codegen = struct {
         if (try self.genVecPopCall(call)) |reg| return reg;
         if (try self.genVecPushCall(call)) |reg| return reg;
         if (try self.genVecReserveCall(call)) |reg| return reg;
+        if (try self.genVecExtendFromSliceCall(call)) |reg| return reg;
+        if (try self.genVecSetLenCall(call)) |reg| return reg;
         if (try self.genGrowVecPushCall(call)) |reg| return reg;
         if (try self.genVecRemoveCall(call)) |reg| return reg;
         if (try self.genMapInsertCall(expr, call)) |reg| return reg;

@@ -21913,12 +21913,152 @@ pub const Codegen = struct {
         return reg;
     }
 
+    /// muse 53036: mutable Vec receiver for reserve /
+    /// extend_from_slice / set_len. An identifier receiver rebinds
+    /// in place (the historical reserve shape). A deref receiver
+    /// `(*db)` over a Box<Vec<T>> / raw pointer loads the live
+    /// header out of the cell, mutates through it, and writes the
+    /// returned header back into the cell, so the cell stays
+    /// authoritative even if the runtime ever returns a different
+    /// header. A borrow/Rc/Arc deref aliases the header directly.
+    /// Any other receiver shape fails loudly instead of mutating a
+    /// materialized clone.
+    const VecMutReceiver = struct {
+        reg: []const u8,
+        cell_reg: ?[]const u8 = null,
+        cell_inner_is_identifier: bool = false,
+        release_reg: bool = false,
+    };
+
+    fn genVecMutReceiver(self: *Codegen, recv_expr: *ast.Node, hoisted_allocs: *const std.array_list.Managed([]const u8)) CodegenError!VecMutReceiver {
+        if (recv_expr.* == .identifier) {
+            return .{ .reg = try self.genExpr(recv_expr, hoisted_allocs) };
+        }
+        if (recv_expr.* == .deref_expr) {
+            const deref = recv_expr.deref_expr;
+            const inner_ty = self.resolvedTypeForExpr(deref.expr) orelse return CodegenError.CodegenError;
+            if (boxInnerType(inner_ty) != null or inner_ty.* == .pointer or (inner_ty.* == .primitive and inner_ty.primitive == .raw_ptr)) {
+                const cell_reg = try self.genExpr(deref.expr, hoisted_allocs);
+                const reg = try self.newTmp();
+                self.outPrint("    {s} = load {s}+0 as ptr\n", .{ reg, cell_reg }) catch return CodegenError.CodegenError;
+                return .{ .reg = reg, .cell_reg = cell_reg, .cell_inner_is_identifier = deref.expr.* == .identifier };
+            }
+            if (inner_ty.* == .borrow or rcInnerType(inner_ty) != null or arcInnerType(inner_ty) != null) {
+                const reg = try self.genExpr(recv_expr, hoisted_allocs);
+                return .{ .reg = reg, .release_reg = exprResultNeedsRelease(recv_expr) };
+            }
+        }
+        return CodegenError.CodegenError;
+    }
+
+    fn finishVecMutReceiver(self: *Codegen, recv: VecMutReceiver) CodegenError!void {
+        if (recv.cell_reg) |cell_reg| {
+            self.outPrint("    store {s}+0, {s} as ptr\n", .{ cell_reg, recv.reg }) catch return CodegenError.CodegenError;
+            try self.emitForgetMovedValue(recv.reg);
+            const lifecycle = lowering_rules.planDerefAssignmentTargetLifecycle(!recv.cell_inner_is_identifier, self.refcell_borrow_handles.contains(cell_reg));
+            if (lifecycle.shouldRelease()) try self.emitRelease(cell_reg);
+            return;
+        }
+        if (recv.release_reg) try self.emitRelease(recv.reg);
+    }
+
+    /// muse 53036: materialize an extend_from_slice source as a
+    /// Slice record register. A Slice<T> value (dynamic Vec slice,
+    /// string literal) is used directly; a whole Vec<T> is viewed
+    /// in place through a fresh stack Slice record. Anything else
+    /// fails loudly (the checker rejects it first).
+    fn genExtendSliceArg(self: *Codegen, arg: *ast.Node, hoisted_allocs: *const std.array_list.Managed([]const u8)) CodegenError![]const u8 {
+        var place = arg;
+        if (place.* == .borrow_expr) place = place.borrow_expr.expr;
+        const arg_ty = self.tc.expr_types.get(place) orelse return CodegenError.CodegenError;
+        if (sliceElementType(arg_ty) != null) {
+            return try self.genExpr(place, hoisted_allocs);
+        }
+        if (vecElementType(arg_ty) != null) {
+            const vec_reg = try self.genExpr(place, hoisted_allocs);
+            const base_ptr = try self.newTmp();
+            self.outPrint("    {s} = load {s}+Vec_ptr as ptr\n", .{ base_ptr, vec_reg }) catch return CodegenError.CodegenError;
+            const len_reg = try self.newTmp();
+            self.outPrint("    {s} = load {s}+Vec_len as u64\n", .{ len_reg, vec_reg }) catch return CodegenError.CodegenError;
+            const slice_reg = try self.newTmp();
+            self.stack_alloc_bindings.put(slice_reg, {}) catch return CodegenError.OutOfMemory;
+            self.outPrint("    {s} = stack_alloc Slice_SIZE\n", .{slice_reg}) catch return CodegenError.CodegenError;
+            self.outPrint("    EXPAND SLICE_NEW {s}, {s}, {s}\n", .{ slice_reg, base_ptr, len_reg }) catch return CodegenError.CodegenError;
+            try self.emitForgetMovedValue(base_ptr);
+            try self.emitRelease(len_reg);
+            if (exprResultNeedsRelease(place)) try self.emitRelease(vec_reg);
+            return slice_reg;
+        }
+        return CodegenError.CodegenError;
+    }
+
     fn genSliceExpr(
         self: *Codegen,
         slc: *const ast.SliceExpr,
         hoisted_allocs: *const std.array_list.Managed([]const u8),
     ) CodegenError![]const u8 {
         const target_ty = self.tc.expr_types.get(slc.target) orelse return CodegenError.CodegenError;
+        // muse 53036: dynamic Vec/Slice slice -> Slice<T> view with
+        // a runtime bounds check (0 <= start <= end <= len, signed;
+        // violation panics 87 like other Vec bounds failures).
+        if (vecElementType(target_ty) orelse sliceElementType(target_ty)) |elem_ty| {
+            const is_vec = vecElementType(target_ty) != null;
+            const target_reg = try self.genExpr(slc.target, hoisted_allocs);
+            const base_ptr = try self.newTmp();
+            if (is_vec) {
+                self.outPrint("    {s} = load {s}+Vec_ptr as ptr\n", .{ base_ptr, target_reg }) catch return CodegenError.CodegenError;
+            } else {
+                self.outPrint("    {s} = load {s}+Slice_ptr as ptr\n", .{ base_ptr, target_reg }) catch return CodegenError.CodegenError;
+            }
+            const len_reg = try self.newTmp();
+            if (is_vec) {
+                self.outPrint("    {s} = load {s}+Vec_len as u64\n", .{ len_reg, target_reg }) catch return CodegenError.CodegenError;
+            } else {
+                self.outPrint("    {s} = load {s}+Slice_len as u64\n", .{ len_reg, target_reg }) catch return CodegenError.CodegenError;
+            }
+            const start_reg = try self.genExpr(slc.start, hoisted_allocs);
+            const end_reg = try self.genExpr(slc.end, hoisted_allocs);
+            const bad_start = try self.newTmp();
+            self.outPrint("    {s} = slt {s}, 0\n", .{ bad_start, start_reg }) catch return CodegenError.CodegenError;
+            const bad_order = try self.newTmp();
+            self.outPrint("    {s} = slt {s}, {s}\n", .{ bad_order, end_reg, start_reg }) catch return CodegenError.CodegenError;
+            const bad_end = try self.newTmp();
+            self.outPrint("    {s} = slt {s}, {s}\n", .{ bad_end, len_reg, end_reg }) catch return CodegenError.CodegenError;
+            const miss_label = try self.newLabel("L_VEC_SLICE_OOB");
+            const ok1_label = try self.newLabel("L_VEC_SLICE_OK1");
+            const ok2_label = try self.newLabel("L_VEC_SLICE_OK2");
+            const hit_label = try self.newLabel("L_VEC_SLICE_OK");
+            self.outPrint("    br {s} -> {s}, {s}\n\n", .{ bad_start, miss_label, ok1_label }) catch return CodegenError.CodegenError;
+            self.outPrint("{s}:\n", .{ok1_label}) catch return CodegenError.CodegenError;
+            self.outPrint("    br {s} -> {s}, {s}\n\n", .{ bad_order, miss_label, ok2_label }) catch return CodegenError.CodegenError;
+            self.outPrint("{s}:\n", .{ok2_label}) catch return CodegenError.CodegenError;
+            self.outPrint("    br {s} -> {s}, {s}\n\n", .{ bad_end, miss_label, hit_label }) catch return CodegenError.CodegenError;
+            self.outPrint("{s}:\n", .{miss_label}) catch return CodegenError.CodegenError;
+            self.outPrint("    panic(87)\n\n", .{}) catch return CodegenError.CodegenError;
+            self.outPrint("{s}:\n", .{hit_label}) catch return CodegenError.CodegenError;
+            try self.emitRelease(bad_start);
+            try self.emitRelease(bad_order);
+            try self.emitRelease(bad_end);
+            const offset_reg = try self.newTmp();
+            self.outPrint("    {s} = mul {s}, {}\n", .{ offset_reg, start_reg, self.vecElementSlotSize(elem_ty) }) catch return CodegenError.CodegenError;
+            const ptr_reg = try self.newTmp();
+            self.outPrint("    {s} = ptr_add {s}, {s}\n", .{ ptr_reg, base_ptr, offset_reg }) catch return CodegenError.CodegenError;
+            const count_reg = try self.newTmp();
+            self.outPrint("    {s} = sub {s}, {s}\n", .{ count_reg, end_reg, start_reg }) catch return CodegenError.CodegenError;
+            const slice_reg = try self.newTmp();
+            self.stack_alloc_bindings.put(slice_reg, {}) catch return CodegenError.OutOfMemory;
+            self.outPrint("    {s} = stack_alloc Slice_SIZE\n", .{slice_reg}) catch return CodegenError.CodegenError;
+            self.outPrint("    EXPAND SLICE_NEW {s}, {s}, {s}\n", .{ slice_reg, ptr_reg, count_reg }) catch return CodegenError.CodegenError;
+            try self.emitForgetMovedValue(ptr_reg);
+            try self.emitRelease(count_reg);
+            try self.emitRelease(offset_reg);
+            try self.emitRelease(base_ptr);
+            try self.emitRelease(len_reg);
+            if (callArgNeedsRelease(slc.start)) try self.emitRelease(start_reg);
+            if (callArgNeedsRelease(slc.end)) try self.emitRelease(end_reg);
+            if (exprResultNeedsRelease(slc.target)) try self.emitRelease(target_reg);
+            return slice_reg;
+        }
         const arr = arrayType(target_ty) orelse return CodegenError.CodegenError;
         if (slc.start.* != .literal or slc.start.literal != .int_val) return CodegenError.CodegenError;
         const start = slc.start.literal.int_val;
@@ -25196,18 +25336,56 @@ pub const Codegen = struct {
                 // Vec.reserve(additional): exact one-shot sizing via
                 // @sa_vec_reserve, which mutates the header in place
                 // and returns it (same rebind shape as VEC_PUSH).
-                // Only an identifier receiver is supported: its
-                // register is rebound to the returned header. Any
-                // other receiver shape fails loudly instead of
-                // silently reserving on a materialized clone.
+                // muse 53036: the receiver may be an identifier
+                // (rebound) or a deref place `(*db)` (live header
+                // loaded from the Box cell and written back); any
+                // other shape fails loudly instead of silently
+                // reserving on a materialized clone.
                 if (lowering_rules.isReserveCall(call) and call.args.len == 2 and self.tc.expr_types.get(call.args[0]) != null and vecElementType(self.tc.expr_types.get(call.args[0]).?) != null) {
-                    if (call.args[0].* != .identifier) return CodegenError.CodegenError;
                     const recv_ty = self.tc.expr_types.get(call.args[0]).?;
                     const elem_ty = vecElementType(recv_ty).?;
-                    const recv_reg = try self.genExpr(call.args[0], hoisted_allocs);
+                    const recv = try self.genVecMutReceiver(call.args[0], hoisted_allocs);
                     const additional_reg = try self.genExpr(call.args[1], hoisted_allocs);
-                    self.outPrint("    {s} = call @sa_vec_reserve(^{s}, {s}, {})\n", .{ recv_reg, recv_reg, additional_reg, self.vecElementSlotSize(elem_ty) }) catch return CodegenError.CodegenError;
+                    self.outPrint("    {s} = call @sa_vec_reserve(^{s}, {s}, {})\n", .{ recv.reg, recv.reg, additional_reg, self.vecElementSlotSize(elem_ty) }) catch return CodegenError.CodegenError;
                     if (callArgNeedsRelease(call.args[1])) try self.emitRelease(additional_reg);
+                    try self.finishVecMutReceiver(recv);
+                    return "return_ty_sentinel";
+                }
+                // Vec.extend_from_slice(slice) (muse 53036): one bulk
+                // @sa_vec_extend_from_slice copy (reserve + mem_copy
+                // in the runtime). The source is a Slice<T> view or a
+                // whole Vec<T>; same-root aliasing is rejected by
+                // the checker.
+                if (lowering_rules.isExtendFromSliceCall(call) and call.args.len == 2 and self.tc.expr_types.get(call.args[0]) != null and vecElementType(self.tc.expr_types.get(call.args[0]).?) != null) {
+                    const recv_ty = self.tc.expr_types.get(call.args[0]).?;
+                    const elem_ty = vecElementType(recv_ty).?;
+                    const recv = try self.genVecMutReceiver(call.args[0], hoisted_allocs);
+                    const slice_reg = try self.genExtendSliceArg(call.args[1], hoisted_allocs);
+                    self.outPrint("    {s} = call @sa_vec_extend_from_slice(^{s}, &{s}, {})\n", .{ recv.reg, recv.reg, slice_reg, self.vecElementSlotSize(elem_ty) }) catch return CodegenError.CodegenError;
+                    try self.finishVecMutReceiver(recv);
+                    return "return_ty_sentinel";
+                }
+                // Vec.set_len(new_len) (muse 53036): checked length
+                // store -- new_len > cap panics 86 loudly instead of
+                // exposing spare capacity as initialized elements.
+                if (lowering_rules.isSetLenCall(call) and call.args.len == 2 and self.tc.expr_types.get(call.args[0]) != null and vecElementType(self.tc.expr_types.get(call.args[0]).?) != null) {
+                    const recv = try self.genVecMutReceiver(call.args[0], hoisted_allocs);
+                    const new_len_reg = try self.genExpr(call.args[1], hoisted_allocs);
+                    const cap_reg = try self.newTmp();
+                    self.outPrint("    {s} = load {s}+Vec_cap as u64\n", .{ cap_reg, recv.reg }) catch return CodegenError.CodegenError;
+                    const ok_reg = try self.newTmp();
+                    self.outPrint("    {s} = ule {s}, {s}\n", .{ ok_reg, new_len_reg, cap_reg }) catch return CodegenError.CodegenError;
+                    const hit_label = try self.newLabel("L_VEC_SET_LEN_OK");
+                    const miss_label = try self.newLabel("L_VEC_SET_LEN_OOB");
+                    self.outPrint("    br {s} -> {s}, {s}\n\n", .{ ok_reg, hit_label, miss_label }) catch return CodegenError.CodegenError;
+                    self.outPrint("{s}:\n", .{miss_label}) catch return CodegenError.CodegenError;
+                    self.outPrint("    panic(86)\n\n", .{}) catch return CodegenError.CodegenError;
+                    self.outPrint("{s}:\n", .{hit_label}) catch return CodegenError.CodegenError;
+                    try self.emitRelease(ok_reg);
+                    self.outPrint("    store {s}+Vec_len, {s} as u64\n", .{ recv.reg, new_len_reg }) catch return CodegenError.CodegenError;
+                    try self.emitRelease(cap_reg);
+                    if (callArgNeedsRelease(call.args[1])) try self.emitRelease(new_len_reg);
+                    try self.finishVecMutReceiver(recv);
                     return "return_ty_sentinel";
                 }
                 // Vec.remove only: a non-Vec receiver (HashMap /

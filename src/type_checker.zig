@@ -11708,6 +11708,14 @@ pub const TypeChecker = struct {
                 const end_ty = try self.checkExpr(slc.end, scope);
                 if (!isNumericType(start_ty) or !isNumericType(end_ty)) return TypeError.TypeMismatch;
 
+                // muse 53036: a dynamic slice of a Vec/Slice yields a
+                // Slice<T> borrow view; the text backend runtime-checks
+                // 0 <= start <= end <= len and panics on violation.
+                if (vecElementType(target_ty) orelse sliceElementType(target_ty)) |elem_ty| {
+                    if (elem_ty.* == .infer) return TypeError.TypeMismatch;
+                    return try self.makeSliceType(elem_ty);
+                }
+
                 const arr = arrayType(target_ty) orelse return TypeError.TypeMismatch;
                 if (slc.start.* != .literal or slc.start.literal != .int_val or slc.end.* != .literal or slc.end.literal != .int_val) {
                     self.setError("slice ranges currently require integer literal bounds", .{});
@@ -13425,6 +13433,57 @@ pub const TypeChecker = struct {
                     }
                     // Non-Vec receiver: fall through so a user-defined
                     // `reserve` method still resolves below.
+                }
+
+                // muse 53036: Vec.extend_from_slice(slice) bulk copy.
+                // The source must be a Slice<T> view or a whole Vec<T>
+                // with the receiver's element type. A same-root source
+                // aliases the receiver buffer and the runtime copy may
+                // read a freed buffer after reallocation, so reject it
+                // loudly (reserve + push stays the self-append path).
+                if (std.mem.eql(u8, call.func_name, "extend_from_slice") and call.args.len >= 1) {
+                    const recv_ty = try self.checkExpr(call.args[0], scope);
+                    if (vecElementType(recv_ty)) |elem_ty| {
+                        if (call.args.len != 2) return TypeError.InvalidArgsCount;
+                        if (elem_ty.* == .infer) return TypeError.TypeMismatch;
+                        const arg_ty = try self.checkExpr(call.args[1], scope);
+                        const arg_elem = sliceElementType(arg_ty) orelse vecElementType(arg_ty) orelse return TypeError.TypeMismatch;
+                        if (!self.typesEqual(arg_elem, elem_ty)) return TypeError.TypeMismatch;
+                        var arg_place = call.args[1];
+                        if (arg_place.* == .borrow_expr) arg_place = arg_place.borrow_expr.expr;
+                        const arg_root = if (arg_place.* == .slice_expr) placeRootName(arg_place.slice_expr.target) else placeRootName(arg_place);
+                        if (placeRootName(call.args[0])) |recv_root| {
+                            if (arg_root) |root| {
+                                if (std.mem.eql(u8, recv_root, root)) {
+                                    self.setError("extend_from_slice source aliases the receiver `{s}`; use reserve + push for self-append", .{recv_root});
+                                    return TypeError.TypeMismatch;
+                                }
+                            }
+                        }
+                        const ret = try self.allocator.create(ast.Type);
+                        ret.* = .{ .primitive = .void_type };
+                        return ret;
+                    }
+                    // Non-Vec receiver: fall through so a user-defined
+                    // `extend_from_slice` method still resolves below.
+                }
+
+                // muse 53036: Vec.set_len(new_len). The text backend
+                // runtime-checks new_len <= cap and panics loudly on
+                // violation, so the surface never exposes spare
+                // capacity as initialized elements unchecked.
+                if (std.mem.eql(u8, call.func_name, "set_len") and call.args.len >= 1) {
+                    const recv_ty = try self.checkExpr(call.args[0], scope);
+                    if (vecElementType(recv_ty) != null) {
+                        if (call.args.len != 2) return TypeError.InvalidArgsCount;
+                        const new_len_ty = try self.checkExpr(call.args[1], scope);
+                        if (!isNumericType(new_len_ty)) return TypeError.TypeMismatch;
+                        const ret = try self.allocator.create(ast.Type);
+                        ret.* = .{ .primitive = .void_type };
+                        return ret;
+                    }
+                    // Non-Vec receiver: fall through so a user-defined
+                    // `set_len` method still resolves below.
                 }
 
                 if (lowering_rules.isRemoveCall(call)) {

@@ -4458,6 +4458,26 @@ pub fn isBareReserveBinaryCall(call: ast.CallExpr) bool {
     return call.associated_target == null and isReserveCall(call) and call.args.len == 2;
 }
 
+/// Shared pure `extend_from_slice` call-name fact (muse 53036).
+pub fn isExtendFromSliceCall(call: ast.CallExpr) bool {
+    return std.mem.eql(u8, call.func_name, "extend_from_slice");
+}
+
+/// Shared pure bare binary `extend_from_slice(vec, slice)` call recognition.
+pub fn isBareExtendFromSliceBinaryCall(call: ast.CallExpr) bool {
+    return call.associated_target == null and isExtendFromSliceCall(call) and call.args.len == 2;
+}
+
+/// Shared pure `set_len` call-name fact (muse 53036).
+pub fn isSetLenCall(call: ast.CallExpr) bool {
+    return std.mem.eql(u8, call.func_name, "set_len");
+}
+
+/// Shared pure bare binary `set_len(vec, new_len)` call recognition.
+pub fn isBareSetLenBinaryCall(call: ast.CallExpr) bool {
+    return call.associated_target == null and isSetLenCall(call) and call.args.len == 2;
+}
+
 /// Shared pure `join` call-name fact.
 pub fn isJoinCall(call: ast.CallExpr) bool {
     return std.mem.eql(u8, call.func_name, "join");

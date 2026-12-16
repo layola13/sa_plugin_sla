@@ -110,6 +110,7 @@ fn int_lit(v: i64) -> Node {
 
 fn call(func_name: &str, args: Vec<Node>) -> Node {
     Node::CallExpr(CallExpr {
+        line: 0,
         func_name: func_name.to_string(),
         associated_target: None,
         generics: Vec::new(),
@@ -128,6 +129,7 @@ fn let_stmt(name: &str, value: Node) -> Node {
 
 fn ret(value: Node) -> Node {
     Node::ReturnStmt(ReturnStmt {
+        line: 0,
         value: Some(Box::new(value)),
     })
 }

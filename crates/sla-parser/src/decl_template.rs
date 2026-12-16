@@ -110,6 +110,7 @@ impl<'a> Parser<'a> {
         call_args.push(fmt_node);
         call_args.extend(args);
         Ok(Node::CallExpr(CallExpr {
+            line: 0, // synthetic format desugar (S4a)
             func_name: "format".to_string(),
             associated_target: None,
             generics: Vec::new(),

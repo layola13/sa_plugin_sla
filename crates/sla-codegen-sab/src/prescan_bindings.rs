@@ -485,6 +485,7 @@ mod tests {
             assign(field_target, int(2)),
             assign(index_target, int(3)),
             Node::ReturnStmt(ReturnStmt {
+                line: 0,
                 value: Some(Box::new(ident("d"))),
             }),
         ];

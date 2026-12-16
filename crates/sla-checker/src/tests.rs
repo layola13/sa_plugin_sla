@@ -135,6 +135,7 @@ fn recursive_factorial_passes() {
             BinaryOp::Mul,
             ident("n"),
             Node::CallExpr(CallExpr {
+                line: 0,
                 func_name: "fact".to_string(),
                 associated_target: None,
                 generics: Vec::new(),
@@ -308,6 +309,7 @@ fn shadowing_snapshot_is_per_binding() {
 
 fn plain_call(name: &str, args: Vec<Node>) -> Node {
     Node::CallExpr(CallExpr {
+        line: 0,
         func_name: name.to_string(),
         associated_target: None,
         generics: Vec::new(),
@@ -394,6 +396,7 @@ fn plain_call_consumes_return_use() {
             vec![
                 expr_stmt(plain_call("h", vec![ident("s")])),
                 Node::ReturnStmt(ReturnStmt {
+                    line: 0,
                     value: Some(Box::new(ident("s"))),
                 }),
             ],
@@ -535,6 +538,7 @@ fn macro_conditional_consume_rejected() {
         }))],
     });
     let call = expr_stmt(Node::CallExpr(CallExpr {
+        line: 0,
         func_name: "m".to_string(),
         associated_target: None,
         generics: Vec::new(),
@@ -576,6 +580,7 @@ fn extern_bypass_ignores_arg_types() {
             vec![param("s", string_ty())],
             i32_ty(),
             vec![expr_stmt(Node::CallExpr(CallExpr {
+                line: 0,
                 func_name: "c_write".to_string(),
                 associated_target: None,
                 generics: Vec::new(),
@@ -608,6 +613,7 @@ fn extern_move_contract_consumes() {
             void_ty(),
             vec![
                 expr_stmt(Node::CallExpr(CallExpr {
+                    line: 0,
                     func_name: "c_consume".to_string(),
                     associated_target: None,
                     generics: Vec::new(),
@@ -656,6 +662,7 @@ fn imported_println_in_test_block() {
             is_ignored: false,
             should_panic: false,
             body: vec![expr_stmt(Node::CallExpr(CallExpr {
+                line: 0,
                 func_name: "println".to_string(),
                 associated_target: None,
                 generics: Vec::new(),

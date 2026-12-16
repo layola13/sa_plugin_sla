@@ -131,7 +131,7 @@ pub fn run_build(args: &[Vec<u8>], stdout: &mut impl Write, stderr: &mut impl Wr
     let Some(sa_code) = compile_to_sa_string(
         &file,
         FrontendKind::Compile,
-        &CompileOptions::defaults(),
+        &CompileOptions::defaults().with_error_json(options.error_json),
         &final_out,
         stderr,
     ) else {
@@ -164,7 +164,7 @@ pub fn run_check(args: &[Vec<u8>], stdout: &mut impl Write, stderr: &mut impl Wr
         Ok(None) => return 1,
         Err(()) => return 1,
     };
-    if run_frontend(&file, FrontendKind::Check, None, stderr).is_none() {
+    if run_frontend(&file, FrontendKind::Check, None, options.error_json, stderr).is_none() {
         return 1;
     }
     let _ = writeln!(
@@ -318,7 +318,8 @@ fn run_delegated_build(
         CompileOptions::build_wasm()
     } else {
         CompileOptions::build_exe()
-    };
+    }
+    .with_error_json(options.error_json);
     if backend == BuildBackend::Sa {
         return run_delegated_build_sa(cmd, &file, &options, &compile_options, &extra, host, stderr);
     }
@@ -379,7 +380,7 @@ pub fn run_build_workspace(
             "build-exe",
             &file,
             &options,
-            &CompileOptions::build_exe(),
+            &CompileOptions::build_exe().with_error_json(options.error_json),
             &extra,
             host,
             stderr,
@@ -396,7 +397,7 @@ pub fn run_build_workspace(
     let Some(sab_bytes) = compile_to_sab(
         &file,
         FrontendKind::Compile,
-        &CompileOptions::build_exe(),
+        &CompileOptions::build_exe().with_error_json(options.error_json),
         stderr,
     ) else {
         return 1;
@@ -446,7 +447,7 @@ pub fn run_test(args: &[Vec<u8>], stdout: &mut impl Write, stderr: &mut impl Wri
         let _ = write!(stdout, "----\ntest result: ok. 0 passed; 0 failed; 0 skipped\n");
         return 0;
     }
-    let compile_options = CompileOptions::test_codegen(test_filter.clone());
+    let compile_options = CompileOptions::test_codegen(test_filter.clone()).with_error_json(options.error_json);
     let (test_path, delete_after) = match backend {
         TestBackend::Auto | TestBackend::Sab => {
             let sab_out = managed_sab_test_path(&file, &extra);
@@ -600,7 +601,7 @@ fn run_sab_build(
     let Some(sab_bytes) = compile_to_sab(
         &file,
         FrontendKind::Compile,
-        &CompileOptions::defaults(),
+        &CompileOptions::defaults().with_error_json(options.error_json),
         stderr,
     ) else {
         return 1;
@@ -654,7 +655,7 @@ fn run_sab_workspace(
     let Some(sab_bytes) = compile_to_sab(
         &file,
         FrontendKind::Compile,
-        &CompileOptions::build_exe(),
+        &CompileOptions::build_exe().with_error_json(options.error_json),
         stderr,
     ) else {
         return 1;

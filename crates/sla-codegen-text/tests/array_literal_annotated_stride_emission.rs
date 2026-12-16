@@ -61,7 +61,7 @@ fn annotated_array_let_of_bare_ints_lays_out_at_u8_stride() {
                         ],
                     })),
                 }),
-                Node::ReturnStmt(ReturnStmt { value: None }),
+                Node::ReturnStmt(ReturnStmt { line: 0, value: None }),
             ],
             is_inline: false,
             is_async: false,

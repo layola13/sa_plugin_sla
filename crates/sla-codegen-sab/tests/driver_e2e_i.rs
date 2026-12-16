@@ -61,6 +61,7 @@ fn func(name: &str, body: Vec<Node>) -> Node {
 
 fn ret(v: Node) -> Node {
     Node::ReturnStmt(ReturnStmt {
+        line: 0,
         value: Some(Box::new(v)),
     })
 }
@@ -553,6 +554,7 @@ fn i_let_bound_closure_call_inlines() {
             vec![
                 let_stmt("f", closure_add_one()),
                 tail(Node::CallExpr(CallExpr {
+                    line: 0,
                     func_name: "f".to_string(),
                     associated_target: None,
                     generics: Vec::new(),
@@ -575,6 +577,7 @@ fn i_closure_alias_call_inlines() {
                 let_stmt("f", closure_add_one()),
                 let_stmt("g", ident("f")),
                 tail(Node::CallExpr(CallExpr {
+                    line: 0,
                     func_name: "g".to_string(),
                     associated_target: None,
                     generics: Vec::new(),
@@ -594,6 +597,7 @@ fn i_immediately_invoked_closure_inlines() {
         decls: vec![func(
             "main",
             vec![tail(Node::CallExpr(CallExpr {
+                line: 0,
                 func_name: String::new(),
                 associated_target: None,
                 generics: Vec::new(),

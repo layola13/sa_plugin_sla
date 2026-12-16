@@ -45,6 +45,9 @@ pub struct CliOptions {
     pub test_backend: TestBackend,
     pub build_backend: BuildBackend,
     pub host: HostKind,
+    /// contract-attr 55859 (S4b): `--error-format=json`
+    /// prints checker diagnostics as machine-readable JSON.
+    pub error_json: bool,
 }
 
 pub fn is_help_arg(arg: &[u8]) -> bool {
@@ -109,12 +112,27 @@ pub fn parse_cli_options_from(
         test_backend: TestBackend::Auto,
         build_backend: BuildBackend::Sa,
         host: host_from_env(),
+        error_json: false,
     };
     let mut idx = start_idx;
     while idx < args.len() {
         let arg = &args[idx];
         if is_help_arg(arg) {
             options.help_requested = true;
+            idx += 1;
+            continue;
+        }
+        if let Some(value) = arg.strip_prefix(b"--error-format=".as_slice()) {
+            options.error_json = value == b"json";
+            idx += 1;
+            continue;
+        }
+        if arg == b"--error-format" {
+            idx += 1;
+            if idx >= args.len() {
+                return Err(());
+            }
+            options.error_json = args[idx] == b"json";
             idx += 1;
             continue;
         }

@@ -319,6 +319,7 @@ impl Monomorphizer {
             }
             Node::ExprStmt(expr) => Node::ExprStmt(Box::new(self.specialize_node(*expr)?)),
             Node::ReturnStmt(r) => Node::ReturnStmt(ReturnStmt {
+                line: r.line,
                 value: self.specialize_opt_node(r.value)?,
             }),
             Node::ForStmt(f) => Node::ForStmt(ForStmt {
@@ -537,6 +538,7 @@ impl Monomorphizer {
             generics,
             args,
             callee,
+            line,
         } = call;
 
         if !generics.is_empty() && !self.func_templates.contains_key(&func_name) {
@@ -545,6 +547,7 @@ impl Monomorphizer {
                 spec_generics.push(self.specialize_type(g)?);
             }
             return Ok(Node::CallExpr(CallExpr {
+                line,
                 func_name,
                 associated_target,
                 generics: spec_generics,
@@ -567,6 +570,7 @@ impl Monomorphizer {
                 self.instantiate_function(&mangled, &template, &generics)?;
             }
             return Ok(Node::CallExpr(CallExpr {
+                line,
                 func_name: mangled,
                 associated_target,
                 generics: Vec::new(),
@@ -582,6 +586,7 @@ impl Monomorphizer {
                     self.instantiate_function(&mangled, &template, &inferred)?;
                 }
                 return Ok(Node::CallExpr(CallExpr {
+                    line,
                     func_name: mangled,
                     associated_target,
                     generics: Vec::new(),
@@ -592,6 +597,7 @@ impl Monomorphizer {
         }
 
         Ok(Node::CallExpr(CallExpr {
+            line,
             func_name,
             associated_target,
             generics: Vec::new(),

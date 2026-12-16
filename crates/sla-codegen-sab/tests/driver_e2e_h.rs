@@ -63,6 +63,7 @@ fn bin(op: BinaryOp, l: Node, r: Node) -> Node {
 
 fn ret(v: Node) -> Node {
     Node::ReturnStmt(ReturnStmt {
+        line: 0,
         value: Some(Box::new(v)),
     })
 }

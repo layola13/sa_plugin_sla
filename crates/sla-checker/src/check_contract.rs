@@ -131,6 +131,7 @@ impl<'a> ContractCheck<'a> {
                 hint
             ),
         )
+        .with_point("contract", attr.line)
     }
 
     fn placement(&self, attr: &ContractAttr, msg: String, hint: &str) -> Diagnostic {
@@ -145,6 +146,7 @@ impl<'a> ContractCheck<'a> {
                 hint
             ),
         )
+        .with_point("contract", attr.line)
     }
 
     fn note_width(&mut self, attr: &ContractAttr, p: Primitive) -> CheckResult<()> {

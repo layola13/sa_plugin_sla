@@ -181,6 +181,18 @@ impl ErrorKind {
 /// One checker diagnostic. Zig keeps exactly one of these at a time
 /// (first error aborts the whole check); this port keeps that contract:
 /// checking stops at the first `Err`.
+/// contract-attr 55859 (S4b): one labelled source point of a
+/// diagnostic. Contract diagnostics carry two: the contract
+/// declaration line (role `"contract"`) plus the failing
+/// call site (role `"call-site"`) or exit point (role
+/// `"exit"`). Line 0 (synthetic/test nodes) is never emitted
+/// as a point.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiagPoint {
+    pub role: &'static str,
+    pub line: u32,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Diagnostic {
     pub kind: ErrorKind,
@@ -191,6 +203,9 @@ pub struct Diagnostic {
     /// (e.g. `"LoopConditionalConsume"`, `"MacroConditionalConsume"`),
     /// or `"OutOfSlice"` for node forms this slice does not implement.
     pub marker: Option<&'static str>,
+    /// contract-attr 55859 (S4b): labelled source points;
+    /// empty for diagnostics without structured points.
+    pub points: Vec<DiagPoint>,
 }
 
 impl Diagnostic {
@@ -199,6 +214,7 @@ impl Diagnostic {
             kind,
             message: message.into(),
             marker: None,
+            points: Vec::new(),
         }
     }
 
@@ -211,7 +227,56 @@ impl Diagnostic {
             kind,
             message: message.into(),
             marker: Some(marker),
+            points: Vec::new(),
         }
+    }
+
+    /// contract-attr 55859 (S4b): attach one labelled point.
+    /// Line 0 (synthetic/test nodes) attaches nothing.
+    pub fn with_point(mut self, role: &'static str, line: u32) -> Diagnostic {
+        if line > 0 {
+            self.points.push(DiagPoint { role, line });
+        }
+        self
+    }
+
+    /// contract-attr 55859 (S4b): the `; fix: ...` tail of the
+    /// message as a standalone hint, when present.
+    pub fn hint(&self) -> Option<&str> {
+        self.message.split_once("; fix: ").map(|(_, h)| h)
+    }
+
+    /// contract-attr 55859 (S4b): machine-readable form for
+    /// `--error-format=json`, field-aligned with the psa
+    /// diagnostic口径: stable `code` (the SLA-CONTRACT-*
+    /// marker when present, else the kind name), `kind`,
+    /// one-line `message`, executable `hint`, and the
+    /// labelled `points`.
+    pub fn to_json(&self) -> String {
+        let code = self.marker.unwrap_or_else(|| self.kind.name());
+        let mut out = String::new();
+        out.push_str("{\"code\":");
+        push_json_str(&mut out, code);
+        out.push_str(",\"kind\":");
+        push_json_str(&mut out, self.kind.name());
+        out.push_str(",\"message\":");
+        push_json_str(&mut out, &self.message);
+        out.push_str(",\"hint\":");
+        match self.hint() {
+            Some(h) => push_json_str(&mut out, h),
+            None => out.push_str("null"),
+        }
+        out.push_str(",\"points\":[");
+        for (i, pt) in self.points.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str("{\"role\":");
+            push_json_str(&mut out, pt.role);
+            out.push_str(&format!(",\"line\":{}}}", pt.line));
+        }
+        out.push_str("]}");
+        out
     }
 
     /// Node form outside this checker's slice (see the crate's
@@ -227,3 +292,23 @@ impl Diagnostic {
 }
 
 pub type CheckResult<T> = Result<T, Diagnostic>;
+
+/// contract-attr 55859 (S4b): minimal JSON string writer
+/// (no serde dependency in this crate).
+fn push_json_str(out: &mut String, s: &str) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}

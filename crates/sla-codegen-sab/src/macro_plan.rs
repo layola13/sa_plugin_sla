@@ -609,6 +609,7 @@ mod tests {
         assert!(imported_macro_borrow_uses_raw_pointer_value(&Type::Borrow(Box::new(i32_ty()))));
         assert!(!imported_macro_borrow_uses_raw_pointer_value(&i32_ty()));
         let call = Node::CallExpr(CallExpr {
+            line: 0,
             func_name: "FOO_AS_PTR".to_string(),
             associated_target: None,
             generics: vec![],

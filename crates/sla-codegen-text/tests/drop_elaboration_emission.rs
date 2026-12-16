@@ -50,6 +50,7 @@ fn param(name: &str, ty: Type) -> Param {
 /// through the statement node inside the built program.
 fn release_param_program(ty: Type, extra_decls: Vec<Node>) -> (Node, MapCheckInfo) {
     let ret = Node::ReturnStmt(ReturnStmt {
+        line: 0,
         value: Some(Box::new(Node::Literal(Literal::IntVal(0)))),
     });
     let mut decls = extra_decls;

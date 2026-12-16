@@ -28,7 +28,7 @@ impl<'a> Prover<'a> {
                 let line = f.contracts.iter()
                     .find(|a| a.kind == ContractKind::Ensures)
                     .map(|a| a.line).unwrap_or(0);
-                Some(self.err002(f, line, why))
+                Some(self.err002(f, line, 0, why))
             }
             Mode::Caller => {
                 if calls_any(node, &self.contracted) {
@@ -39,7 +39,11 @@ impl<'a> Prover<'a> {
                         let line = g.contracts.iter()
                             .find(|a| a.kind == ContractKind::Requires)
                             .map(|a| a.line).unwrap_or(0);
-                        self.err001(&f.name, g, line, why)
+                        let call_line = match node {
+                            Node::CallExpr(c) => c.line,
+                            _ => 0,
+                        };
+                        self.err001(&f.name, g, line, call_line, why)
                     })
                 } else {
                     None
@@ -75,7 +79,7 @@ impl<'a> Prover<'a> {
                                 if mode == Mode::Ensures {
                                     let w = self.contract_width(f);
                                     if !self.prove_overflow(&s2, &aovf, w) {
-                                        return Err(self.err002(f, self.ensures_line(f),
+                                        return Err(self.err002(f, self.ensures_line(f), 0,
                                             "an argument operation is not proved inside the contract width"));
                                     }
                                 }
@@ -103,13 +107,13 @@ impl<'a> Prover<'a> {
                                     if attr.kind == ContractKind::Requires {
                                         let mut rovf = Vec::new();
                                         let goal = self.eval_prop(&mut s, g, &attr.predicate, &subst, &mut rovf)
-                                            .map_err(|u| self.err001(&f.name, g, attr.line, &u.0))?;
+                                            .map_err(|u| self.err001(&f.name, g, attr.line, c.line, &u.0))?;
                                         if !prove(&s.ctx, &goal, &s.widths) {
-                                            return Err(self.err001(&f.name, g, attr.line,
+                                            return Err(self.err001(&f.name, g, attr.line, c.line,
                                                 "the caller context does not imply it"));
                                         }
                                         if !self.prove_overflow(&s, &rovf, self.contract_width(g)) {
-                                            return Err(self.err001(&f.name, g, attr.line,
+                                            return Err(self.err001(&f.name, g, attr.line, c.line,
                                                 "a @requires subterm is not proved inside the contract width at this call"));
                                         }
                                     }
@@ -169,13 +173,14 @@ impl<'a> Prover<'a> {
 
     pub(crate) fn state_cap_err(&self, mode: Mode, f: &FuncDecl) -> Diagnostic {
         match mode {
-            Mode::Ensures => self.err002(f, self.ensures_line(f),
+            Mode::Ensures => self.err002(f, self.ensures_line(f), 0,
                 "the proof state space exceeds the 1A bound"),
             Mode::Caller => Diagnostic::marked(
                 ErrorKind::ContractRequiresUnproven,
                 "SLA-CONTRACT-001",
                 format!("SLA-CONTRACT-001: proof state space in fn `{}` exceeds the 1A bound; fix: simplify the branching around the contracted call", f.name),
-            ),
+            )
+            .with_point("contract", f.contracts.iter().find(|a| a.kind == ContractKind::Requires).map(|a| a.line).unwrap_or(0)),
         }
     }
 
@@ -220,7 +225,7 @@ impl<'a> Prover<'a> {
                 }
             };
             if mode == Mode::Ensures && !self.prove_overflow(&st, &ovf, self.contract_width(f)) {
-                return Err(self.err002(f, self.ensures_line(f),
+                return Err(self.err002(f, self.ensures_line(f), 0,
                     "a condition operation is not proved inside the contract width"));
             }
             let mut then_st = st.clone();
@@ -411,7 +416,7 @@ impl<'a> Prover<'a> {
                     // Tail value also exits in Ensures mode.
                     if mode == Mode::Ensures {
                         for (st, v) in &exits {
-                            self.prove_exit(st, f, Some(v.clone()), place_key(e))?;
+                            self.prove_exit(st, f, Some(v.clone()), place_key(e), 0)?;
                         }
                         return Ok((Vec::new(), exits));
                     }
@@ -448,7 +453,7 @@ impl<'a> Prover<'a> {
                         for (st, val) in vals {
                             self.check_ovf(&st, &ovf, f, mode)?;
                             if mode == Mode::Ensures {
-                                self.prove_exit(&st, f, Some(val.clone()), place_key(v))?;
+                                self.prove_exit(&st, f, Some(val.clone()), place_key(v), r.line)?;
                             }
                             exits.push((st, val));
                         }
@@ -456,7 +461,7 @@ impl<'a> Prover<'a> {
                     None => {
                         for st in states {
                             if mode == Mode::Ensures {
-                                self.prove_exit(&st, f, None, None)?;
+                                self.prove_exit(&st, f, None, None, r.line)?;
                             }
                             exits.push((st, Lin::konst(0)));
                         }
@@ -466,7 +471,7 @@ impl<'a> Prover<'a> {
             }
             Node::WhileStmt(w) => {
                 if mode == Mode::Ensures {
-                    return Err(self.err002(f, self.ensures_line(f),
+                    return Err(self.err002(f, self.ensures_line(f), 0,
                         "the body contains a loop; 1A does not prove @ensures over loop bodies"));
                 }
                 if loop_depth >= MAX_LOOP_DEPTH {
@@ -512,7 +517,7 @@ impl<'a> Prover<'a> {
             }
             Node::ForStmt(fr) => {
                 if mode == Mode::Ensures {
-                    return Err(self.err002(f, self.ensures_line(f),
+                    return Err(self.err002(f, self.ensures_line(f), 0,
                         "the body contains a loop; 1A does not prove @ensures over loop bodies"));
                 }
                 if loop_depth >= MAX_LOOP_DEPTH {
@@ -559,7 +564,7 @@ impl<'a> Prover<'a> {
 
     pub(crate) fn check_ovf(&self, st: &State, ovf: &[Lin], f: &FuncDecl, mode: Mode) -> Result<(), Diagnostic> {
         if mode == Mode::Ensures && !self.prove_overflow(st, ovf, self.contract_width(f)) {
-            return Err(self.err002(f, self.ensures_line(f),
+            return Err(self.err002(f, self.ensures_line(f), 0,
                 "a body operation is not proved inside the contract width (wraparound is never assumed)"));
         }
         Ok(())
@@ -571,6 +576,7 @@ impl<'a> Prover<'a> {
         f: &FuncDecl,
         result: Option<Lin>,
         result_place: Option<String>,
+        exit_line: u32,
     ) -> Result<(), Diagnostic> {
         let subst = Subst::Exit { result, result_place };
         for attr in &f.contracts {
@@ -580,13 +586,13 @@ impl<'a> Prover<'a> {
             let mut st2 = st.clone();
             let mut ovf = Vec::new();
             let goal = self.eval_prop(&mut st2, f, &attr.predicate, &subst, &mut ovf)
-                .map_err(|u| self.err002(f, attr.line, &u.0))?;
+                .map_err(|u| self.err002(f, attr.line, exit_line, &u.0))?;
             if !prove(&st2.ctx, &goal, &st2.widths) {
-                return Err(self.err002(f, attr.line,
+                return Err(self.err002(f, attr.line, exit_line,
                     "the exit context (requires + path conditions) does not imply it"));
             }
             if !self.prove_overflow(&st2, &ovf, self.contract_width(f)) {
-                return Err(self.err002(f, attr.line,
+                return Err(self.err002(f, attr.line, exit_line,
                     "an @ensures subterm is not proved inside the contract width at this exit"));
             }
         }

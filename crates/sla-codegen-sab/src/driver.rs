@@ -721,6 +721,7 @@ mod tests {
 
     fn ptr_byte_add_call() -> CallExpr {
         CallExpr {
+            line: 0,
             func_name: "PTR_BYTE_ADD".to_string(),
             associated_target: None,
             generics: Vec::new(),

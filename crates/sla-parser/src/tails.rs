@@ -152,9 +152,11 @@ impl<'a> Parser<'a> {
 
     /// `name<T, ...>(args)` with `<` already consumed.
     pub fn parse_generic_call_tail(&mut self, func_name: String) -> Result<Node, ParseError> {
+        let line = self.cur_line();
         let generics = self.parse_generic_type_args()?;
         let args = self.parse_call_args()?;
         Ok(Node::CallExpr(CallExpr {
+            line,
             func_name,
             associated_target: None,
             generics,
@@ -302,10 +304,12 @@ impl<'a> Parser<'a> {
 
     /// `Target::method(args)`; the current token is the `::`.
     pub fn parse_associated_call(&mut self, target: String) -> Result<Node, ParseError> {
+        let line = self.cur_line();
         self.expect(Tag::DoubleColon)?;
         let func_name = self.expect_identifier()?;
         let args = self.parse_call_args()?;
         Ok(Node::CallExpr(CallExpr {
+            line,
             func_name,
             associated_target: Some(target),
             generics: Vec::new(),
@@ -317,6 +321,7 @@ impl<'a> Parser<'a> {
     /// `a::b::name(args)` / `a::name::<T>(args)`; the current token is the
     /// first `::`. Path parts join with `__` into the call's func_name.
     pub fn parse_module_call(&mut self, first: String) -> Result<Node, ParseError> {
+        let line = self.cur_line();
         let mut parts = vec![first];
         let mut generics = Vec::new();
         loop {
@@ -331,6 +336,7 @@ impl<'a> Parser<'a> {
         }
         let args = self.parse_call_args()?;
         Ok(Node::CallExpr(CallExpr {
+            line,
             func_name: parts.join("__"),
             associated_target: None,
             generics,

@@ -33,6 +33,7 @@ fn int_lit(v: i64) -> Node {
 
 fn ret_stmt(e: Node) -> Node {
     Node::ReturnStmt(ReturnStmt {
+        line: 0,
         value: Some(Box::new(e)),
     })
 }
@@ -97,6 +98,7 @@ fn dot_call(recv: Node, name: &str, extra: Vec<Node>) -> Node {
     let mut args = vec![recv];
     args.extend(extra);
     Node::CallExpr(CallExpr {
+        line: 0,
         func_name: name.to_string(),
         associated_target: None,
         generics: vec![],
@@ -107,6 +109,7 @@ fn dot_call(recv: Node, name: &str, extra: Vec<Node>) -> Node {
 
 fn assoc_call(target: &str, name: &str, args: Vec<Node>) -> Node {
     Node::CallExpr(CallExpr {
+        line: 0,
         func_name: name.to_string(),
         associated_target: Some(target.to_string()),
         generics: vec![],

@@ -29,6 +29,7 @@ fn future_i64_ty() -> Type {
 
 fn call(target: Option<&str>, func: &str, args: Vec<Node>) -> Node {
     Node::CallExpr(CallExpr {
+        line: 0,
         func_name: func.to_string(),
         associated_target: target.map(str::to_string),
         generics: Vec::new(),
@@ -80,6 +81,7 @@ fn async_fn_return_wraps_ready_future() {
         true,
         i64_ty(),
         vec![Node::ReturnStmt(ReturnStmt {
+            line: 0,
             value: Some(Box::new(int(7))),
         })],
     )]);
@@ -118,6 +120,7 @@ fn future_ready_runtime_call_emits_helpers() {
                 value: Box::new(ready_call),
             }),
             Node::ReturnStmt(ReturnStmt {
+                line: 0,
                 value: Some(Box::new(ident("r"))),
             }),
         ],
@@ -199,7 +202,7 @@ fn task_new_future_new_state_operand_uses_forget_form() {
                 ty: None,
                 value: Box::new(task_call),
             }),
-            Node::ReturnStmt(ReturnStmt { value: None }),
+            Node::ReturnStmt(ReturnStmt { line: 0, value: None }),
         ],
     )]);
     let mut check = MapCheckInfo::new();

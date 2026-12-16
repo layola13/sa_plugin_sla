@@ -43,7 +43,9 @@ pub(crate) struct Prover<'a> {
 }
 
 impl<'a> Prover<'a> {
-    pub(crate) fn err001(&self, caller: &str, callee: &FuncDecl, line: u32, why: &str) -> Diagnostic {
+    pub(crate) fn err001(&self, caller: &str, callee: &FuncDecl, line: u32, call_line: u32, why: &str) -> Diagnostic {
+        // S4b two points: the @requires declaration line plus
+        // the failing call site (CallExpr.line, S4a).
         Diagnostic::marked(
             ErrorKind::ContractRequiresUnproven,
             "SLA-CONTRACT-001",
@@ -52,8 +54,13 @@ impl<'a> Prover<'a> {
                 callee.name
             ),
         )
+        .with_point("contract", line)
+        .with_point("call-site", call_line)
     }
-    pub(crate) fn err002(&self, func: &FuncDecl, line: u32, why: &str) -> Diagnostic {
+    pub(crate) fn err002(&self, func: &FuncDecl, line: u32, exit_line: u32, why: &str) -> Diagnostic {
+        // S4b two points: the @ensures declaration line plus
+        // the failing exit point (ReturnStmt.line, S4a) when
+        // the exit is a concrete return.
         Diagnostic::marked(
             ErrorKind::ContractEnsuresUnproven,
             "SLA-CONTRACT-002",
@@ -62,6 +69,8 @@ impl<'a> Prover<'a> {
                 func.name
             ),
         )
+        .with_point("contract", line)
+        .with_point("exit", exit_line)
     }
 
     pub(crate) fn contract_width(&self, f: &FuncDecl) -> (i128, i128) {
@@ -517,7 +526,8 @@ impl Checker {
                     format!(
                         "SLA-CONTRACT-005: fn `{name}` is recursive and carries contracts at line {line}; 1A issues no recursive contract certificate; fix: remove the contracts or restructure the recursion"
                     ),
-                ));
+                )
+                .with_point("contract", line));
             }
         }
 
@@ -530,23 +540,23 @@ impl Checker {
                 // Still walk the body: its calls carry 001
                 // obligations under this function's requires.
                 let st = prover.entry_state(f)
-                    .map_err(|u| prover.err002(f, prover.ensures_line(f), &u.0))?;
+                    .map_err(|u| prover.err002(f, prover.ensures_line(f), 0, &u.0))?;
                 let _ = prover.exec_block(vec![st], f, &f.body, true, Mode::Caller, 0)?;
                 continue;
             }
             if f.body.iter().any(contains_loop) {
-                return Err(prover.err002(f, prover.ensures_line(f),
+                return Err(prover.err002(f, prover.ensures_line(f), 0,
                     "the body contains a loop; 1A does not prove @ensures over loop bodies"));
             }
             let st = prover.entry_state(f)
-                .map_err(|u| prover.err002(f, prover.ensures_line(f), &u.0))?;
+                .map_err(|u| prover.err002(f, prover.ensures_line(f), 0, &u.0))?;
             let (alive, _exits) = prover.exec_block(vec![st], f, &f.body, true, Mode::Ensures, 0)?;
             let void_ret = matches!(&*f.ret_ty, Type::Primitive(Primitive::VoidType));
             for st in &alive {
                 if void_ret {
-                    prover.prove_exit(st, f, None, None)?;
+                    prover.prove_exit(st, f, None, None, 0)?;
                 } else {
-                    return Err(prover.err002(f, prover.ensures_line(f),
+                    return Err(prover.err002(f, prover.ensures_line(f), 0,
                         "a path reaches the end of the body without a return value"));
                 }
             }

@@ -349,6 +349,7 @@ mod tests {
 
     fn call(name: &str, target: Option<&str>, args: Vec<Node>) -> Node {
         Node::CallExpr(CallExpr {
+            line: 0,
             func_name: name.to_string(),
             associated_target: target.map(|t| t.to_string()),
             generics: vec![],

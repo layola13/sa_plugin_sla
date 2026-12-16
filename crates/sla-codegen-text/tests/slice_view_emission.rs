@@ -73,6 +73,7 @@ fn ident(name: &str) -> Node {
 
 fn call(func_name: &str, args: Vec<Node>) -> Node {
     Node::CallExpr(CallExpr {
+        line: 0,
         func_name: func_name.to_string(),
         associated_target: None,
         generics: Vec::new(),
@@ -83,6 +84,7 @@ fn call(func_name: &str, args: Vec<Node>) -> Node {
 
 fn ret(value: Node) -> Node {
     Node::ReturnStmt(ReturnStmt {
+        line: 0,
         value: Some(Box::new(value)),
     })
 }

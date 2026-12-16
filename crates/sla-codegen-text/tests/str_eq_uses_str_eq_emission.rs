@@ -39,6 +39,7 @@ fn bool_ty() -> Type {
 fn str_eq_uses_bytewise_str_eq_macro() {
     // fn f(s: String) -> bool { return str_eq(&s, "x"); }
     let call = Node::CallExpr(CallExpr {
+        line: 0,
         func_name: "str_eq".to_string(),
         associated_target: None,
         generics: Vec::new(),
@@ -69,6 +70,7 @@ fn str_eq_uses_bytewise_str_eq_macro() {
             }],
             ret_ty: Box::new(bool_ty()),
             body: vec![Node::ReturnStmt(ReturnStmt {
+                line: 0,
                 value: Some(Box::new(call)),
             })],
             is_inline: false,

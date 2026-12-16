@@ -62,6 +62,7 @@ fn string_literal_arg_to_string_param_moves_owned_handle() {
     // fn take(s: String) {}
     // fn f() { take("hi"); return; }
     let call = Node::CallExpr(CallExpr {
+        line: 0,
         func_name: "take".to_string(),
         associated_target: None,
         generics: Vec::new(),
@@ -87,7 +88,7 @@ fn string_literal_arg_to_string_param_moves_owned_handle() {
                 vec![],
                 vec![
                     Node::ExprStmt(Box::new(call)),
-                    Node::ReturnStmt(ReturnStmt { value: None }),
+                    Node::ReturnStmt(ReturnStmt { line: 0, value: None }),
                 ],
             ),
         ],

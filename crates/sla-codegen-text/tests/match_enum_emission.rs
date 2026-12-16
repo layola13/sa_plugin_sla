@@ -102,6 +102,7 @@ fn match_over_user_enum_emits_tag_dispatch() {
                 }],
                 ret_ty: Box::new(i32t()),
                 body: vec![Node::ReturnStmt(ReturnStmt {
+                    line: 0,
                     value: Some(Box::new(match_expr)),
                 })],
                 is_inline: false,
@@ -233,6 +234,7 @@ fn build_string_payload_program() -> Node {
                 }],
                 ret_ty: Box::new(i32t()),
                 body: vec![Node::ReturnStmt(ReturnStmt {
+                    line: 0,
                     value: Some(Box::new(match_expr)),
                 })],
                 is_inline: false,

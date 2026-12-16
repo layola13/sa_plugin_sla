@@ -58,6 +58,10 @@ pub struct CompileOptions {
     pub load_reachable_imported_bodies_from_registry: bool,
     pub goroutine_coop: bool,
     pub prune_for_entry_function: Option<String>,
+    /// contract-attr 55859 (S4b): print checker diagnostics
+    /// as JSON. Output-format only; never part of the
+    /// freshness digest.
+    pub error_json: bool,
 }
 
 impl CompileOptions {
@@ -88,7 +92,13 @@ impl CompileOptions {
             load_reachable_imported_bodies_from_registry: true,
             goroutine_coop: false,
             prune_for_entry_function: None,
+            error_json: false,
         }
+    }
+
+    pub fn with_error_json(mut self, error_json: bool) -> CompileOptions {
+        self.error_json = error_json;
+        self
     }
 }
 

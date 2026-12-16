@@ -108,7 +108,7 @@ fn repeat_literal_annotated_let_u8_fill() {
                         len: 4,
                     })),
                 }),
-                Node::ReturnStmt(ReturnStmt { value: None }),
+                Node::ReturnStmt(ReturnStmt { line: 0, value: None }),
             ],
         )],
     });
@@ -137,6 +137,7 @@ fn array_literal_return_uses_return_type_stride() {
             Vec::new(),
             arr_ty(prim(Primitive::U8), 3),
             vec![Node::ReturnStmt(ReturnStmt {
+                line: 0,
                 value: Some(Box::new(Node::ArrayLiteral(ArrayLiteral {
                     elements: vec![int_lit(10), int_lit(20), int_lit(30)],
                 }))),
@@ -174,6 +175,7 @@ fn repeat_literal_return_uses_return_type_stride() {
             Vec::new(),
             arr_ty(prim(Primitive::I32), 3),
             vec![Node::ReturnStmt(ReturnStmt {
+                line: 0,
                 value: Some(Box::new(Node::RepeatArrayLiteral(RepeatArrayLiteral {
                     value: Box::new(int_lit(5)),
                     len: 3,
@@ -226,7 +228,7 @@ fn nested_array_literal_annotated_let() {
                         elements: vec![inner(1, 2), inner(3, 4)],
                     })),
                 }),
-                Node::ReturnStmt(ReturnStmt { value: None }),
+                Node::ReturnStmt(ReturnStmt { line: 0, value: None }),
             ],
         )],
     });
@@ -283,7 +285,7 @@ fn repeat_literal_struct_field_uses_field_type() {
                     ty: None,
                     value: Box::new(lit),
                 }),
-                Node::ReturnStmt(ReturnStmt { value: None }),
+                Node::ReturnStmt(ReturnStmt { line: 0, value: None }),
             ],
         )],
     });
@@ -332,6 +334,7 @@ fn array_literal_call_arg_uses_param_stride() {
     // [i64; 3] (the pre-fix checker recording). Pre-fix the
     // argument was materialised at i64 stride (alloc 24).
     let call = Node::CallExpr(CallExpr {
+        line: 0,
         func_name: "g".to_string(),
         associated_target: None,
         generics: Vec::new(),
@@ -346,7 +349,7 @@ fn array_literal_call_arg_uses_param_stride() {
                 "g",
                 vec![param("v", arr_ty(prim(Primitive::U8), 3))],
                 void_ty(),
-                vec![Node::ReturnStmt(ReturnStmt { value: None })],
+                vec![Node::ReturnStmt(ReturnStmt { line: 0, value: None })],
             ),
             func(
                 "f",
@@ -354,7 +357,7 @@ fn array_literal_call_arg_uses_param_stride() {
                 void_ty(),
                 vec![
                     Node::ExprStmt(Box::new(call)),
-                    Node::ReturnStmt(ReturnStmt { value: None }),
+                    Node::ReturnStmt(ReturnStmt { line: 0, value: None }),
                 ],
             ),
         ],

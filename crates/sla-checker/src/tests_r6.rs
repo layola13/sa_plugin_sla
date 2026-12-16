@@ -47,7 +47,7 @@ fn let_stmt(name: &str, ty: Option<Type>, value: Node) -> Node {
 }
 
 fn ret_stmt(value: Node) -> Node {
-    Node::ReturnStmt(ReturnStmt { value: Some(Box::new(value)) })
+    Node::ReturnStmt(ReturnStmt { line: 0, value: Some(Box::new(value)) })
 }
 
 fn param(name: &str, ty: Type) -> Param {
@@ -86,6 +86,7 @@ fn func(name: &str, params: Vec<Param>, ret: Type, body: Vec<Node>) -> Node {
 
 fn call(name: &str, args: Vec<Node>) -> Node {
     Node::CallExpr(CallExpr {
+        line: 0,
         func_name: name.to_string(),
         associated_target: None,
         generics: Vec::new(),

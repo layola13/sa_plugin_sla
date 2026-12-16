@@ -46,6 +46,7 @@ fn assigned_output_aggregate_uses_temp_and_writeback() {
     //     return;
     // }
     let call = Node::CallExpr(CallExpr {
+        line: 0,
         func_name: "SLICE_GET".to_string(),
         associated_target: None,
         generics: Vec::new(),
@@ -94,7 +95,7 @@ fn assigned_output_aggregate_uses_temp_and_writeback() {
             ret_ty: Box::new(void_ty()),
             body: vec![
                 Node::ExprStmt(Box::new(call)),
-                Node::ReturnStmt(ReturnStmt { value: None }),
+                Node::ReturnStmt(ReturnStmt { line: 0, value: None }),
             ],
             is_inline: false,
             is_async: false,

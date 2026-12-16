@@ -138,11 +138,12 @@ fn bin(op: BinaryOp, l: Node, r: Node) -> Node {
 }
 
 fn ret(v: Node) -> Node {
-    Node::ReturnStmt(ReturnStmt { value: Some(Box::new(v)) })
+    Node::ReturnStmt(ReturnStmt { line: 0, value: Some(Box::new(v)) })
 }
 
 fn call(name: &str, args: Vec<Node>) -> Node {
     Node::CallExpr(CallExpr {
+        line: 0,
         func_name: name.to_string(),
         associated_target: None,
         generics: Vec::new(),

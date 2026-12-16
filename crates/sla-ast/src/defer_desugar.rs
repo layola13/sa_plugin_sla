@@ -108,7 +108,7 @@ impl Desugarer {
                         }
                     }
                     self.emit_defers(&mut out, outer, &defers)?;
-                    out.push(Node::ReturnStmt(ReturnStmt { value: ret_value }));
+                    out.push(Node::ReturnStmt(ReturnStmt { line: ret.line, value: ret_value }));
                 } else {
                     out.push(stmt);
                 }

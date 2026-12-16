@@ -988,6 +988,7 @@ impl<'c> Codegen<'c> {
                 .map(|(_, d)| d.clone());
             if let Some(decl) = decl {
                 let call = sla_ast::CallExpr {
+                    line: 0,
                     func_name: mangled.clone(),
                     associated_target: None,
                     generics: Vec::new(),

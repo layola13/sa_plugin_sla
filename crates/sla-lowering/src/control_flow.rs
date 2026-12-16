@@ -250,7 +250,7 @@ mod tests {
     #[test]
     fn termination_facts() {
         assert!(!block_terminates(&[]));
-        let ret = Node::ReturnStmt(ReturnStmt { value: None });
+        let ret = Node::ReturnStmt(ReturnStmt { line: 0, value: None });
         assert!(block_terminates(&[ret]));
         let bin = Node::BinaryExpr(BinaryExpr {
             op: BinaryOp::Add,

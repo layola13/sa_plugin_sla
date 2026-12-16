@@ -244,3 +244,63 @@ fn diagnostic_names_attribute_line() {
     assert!(err.message.contains("line 2"), "{err:?}");
     assert!(err.message.contains("@requires"), "{err:?}");
 }
+
+// -- S4b: two-point structured diagnostics + JSON --------------------------
+
+#[test]
+fn s4b_requires_unproven_carries_contract_and_call_site_points() {
+    let err = check_source(
+        "@requires(x > 0)\nfn g(x: i64) -> i64 { return x; }\nfn f(y: i64) -> i64 { return g(y); }\n",
+    )
+    .expect_err("unproven @requires must fail");
+    assert_eq!(err.marker, Some("SLA-CONTRACT-001"), "{err:?}");
+    assert_eq!(
+        err.points
+            .iter()
+            .map(|p| (p.role, p.line))
+            .collect::<Vec<_>>(),
+        vec![("contract", 1), ("call-site", 3)],
+        "{err:?}"
+    );
+    let json = err.to_json();
+    assert!(json.contains("\"code\":\"SLA-CONTRACT-001\""), "{json}");
+    assert!(json.contains("\"role\":\"call-site\",\"line\":3"), "{json}");
+    assert!(json.contains("\"hint\":\"guard the call"), "{json}");
+}
+
+#[test]
+fn s4b_ensures_unproven_carries_contract_and_exit_points() {
+    let err = check_source("@ensures(result > 0)\nfn f(x: i64) -> i64 { return x; }\n")
+        .expect_err("unproven @ensures must fail");
+    assert_eq!(err.marker, Some("SLA-CONTRACT-002"), "{err:?}");
+    assert_eq!(
+        err.points
+            .iter()
+            .map(|p| (p.role, p.line))
+            .collect::<Vec<_>>(),
+        vec![("contract", 1), ("exit", 2)],
+        "{err:?}"
+    );
+    let json = err.to_json();
+    assert!(json.contains("\"code\":\"SLA-CONTRACT-002\""), "{json}");
+    assert!(json.contains("\"role\":\"exit\",\"line\":2"), "{json}");
+}
+
+#[test]
+fn s4b_predicate_illegal_carries_contract_point_and_hint() {
+    let err = expect_illegal(
+        "@requires(i < n || i == 0)\nfn f(i: u64, n: u64) -> u64 { return i; }\n",
+    );
+    assert_eq!(
+        err.points
+            .iter()
+            .map(|p| (p.role, p.line))
+            .collect::<Vec<_>>(),
+        vec![("contract", 1)],
+        "{err:?}"
+    );
+    assert!(err.hint().is_some(), "{err:?}");
+    let json = err.to_json();
+    assert!(json.contains("\"code\":\"SLA-CONTRACT-003\""), "{json}");
+    assert!(json.contains("\"points\":[{\"role\":\"contract\",\"line\":1}]"), "{json}");
+}

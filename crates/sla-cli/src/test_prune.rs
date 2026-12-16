@@ -204,7 +204,7 @@ pub fn root_decl_flags(root_decls: &[Node], expanded_decls: &[Node]) -> Vec<bool
             continue;
         }
         while j < expanded_decls.len() {
-            let hit = &expanded_decls[j] == decl;
+            let hit = decl_matches_ignoring_source_lines(&expanded_decls[j], decl);
             flags[j] = hit;
             j += 1;
             if hit {
@@ -213,6 +213,55 @@ pub fn root_decl_flags(root_decls: &[Node], expanded_decls: &[Node]) -> Vec<bool
         }
     }
     flags
+}
+
+/// Splice identity for `root_decl_flags`: the same source decl
+/// recovered at a shifted position in the expanded program.
+/// Source-line metadata (contract-attr S4a put `line` on
+/// CallExpr/ReturnStmt) is position, not identity, so it must
+/// not take part: a root decl whose body lines shifted across
+/// a splice is still the root decl. Compared as Debug text
+/// with `line: N` normalized to `line: 0`, gated on the same
+/// decl kind and name so a same-shaped different decl cannot
+/// match on normalized text alone.
+fn decl_matches_ignoring_source_lines(a: &Node, b: &Node) -> bool {
+    fn kind_and_name(n: &Node) -> (u8, &str) {
+        match n {
+            Node::FuncDecl(fd) => (1, fd.name.as_str()),
+            Node::StructDecl(sd) => (2, sd.name.as_str()),
+            Node::EnumDecl(ed) => (3, ed.name.as_str()),
+            Node::TraitDecl(td) => (4, td.name.as_str()),
+            Node::TypeAliasDecl(ta) => (5, ta.name.as_str()),
+            Node::MacroDecl(md) => (6, md.name.as_str()),
+            Node::ConstStmt(cs) => (7, cs.name.as_str()),
+            Node::TestDecl(td) => (8, td.name.as_str()),
+            _ => (0, ""),
+        }
+    }
+    if kind_and_name(a) != kind_and_name(b) {
+        return false;
+    }
+    fn normalize_lines(debug: &str) -> String {
+        let mut out = String::with_capacity(debug.len());
+        let bytes = debug.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if debug[i..].starts_with("line: ") {
+                out.push_str("line: 0");
+                i += "line: ".len();
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+            } else {
+                // Debug text is valid UTF-8; copy one char.
+                let ch_len = debug[i..].chars().next().map_or(1, |c| c.len_utf8());
+                out.push_str(&debug[i..i + ch_len]);
+                i += ch_len;
+            }
+        }
+        out
+    }
+    normalize_lines(&format!("{a:?}")) == normalize_lines(&format!("{b:?}"))
 }
 
 /// Compile-kind roots (A1 line, 2026-11-14): the same closure
@@ -600,6 +649,27 @@ fn main() -> i32 {
         };
         let flags = root_decl_flags(&root_program.decls, &expanded_program.decls);
         assert_eq!(flags, vec![false, true, false, true]);
+    }
+
+    #[test]
+    fn root_decl_flags_ignore_source_line_shifts_across_splices() {
+        // S4a put source lines on CallExpr/ReturnStmt; a root
+        // decl spliced two lines later must still be recovered
+        // as a root (position is not identity).
+        let root = parse(
+            "@import \"x.sla\"\nfn main() -> i32 { return helper(); }\nfn helper() -> i32 { return 1; }",
+        );
+        let expanded = parse(
+            "fn imported_a() -> i32 { return 9; }\nfn imported_b() -> i32 { return 8; }\nfn main() -> i32 { return helper(); }\nfn helper() -> i32 { return 1; }",
+        );
+        let AstNode::Program(root_program) = &root else {
+            panic!("program root");
+        };
+        let AstNode::Program(expanded_program) = &expanded else {
+            panic!("program root");
+        };
+        let flags = root_decl_flags(&root_program.decls, &expanded_program.decls);
+        assert_eq!(flags, vec![false, false, true, true]);
     }
 
     #[test]

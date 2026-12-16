@@ -104,6 +104,7 @@ fn deref_ident_program(handle_ty: Type) -> Node {
             vec![param("a", handle_ty)],
             i64_ty(),
             vec![Node::ReturnStmt(ReturnStmt {
+                line: 0,
                 value: Some(Box::new(deref(ident("a")))),
             })],
         )],
@@ -198,6 +199,7 @@ fn deref_of_rc_field_temp_emits_rc_get_and_releases_temp() {
                 vec![param("h", holder_ty.clone())],
                 i64_ty(),
                 vec![Node::ReturnStmt(ReturnStmt {
+                    line: 0,
                     value: Some(Box::new(deref(Node::FieldExpr(FieldExpr {
                         expr: Box::new(ident("h")),
                         field_name: "rc".to_string(),

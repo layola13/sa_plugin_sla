@@ -138,6 +138,10 @@ pub struct BinaryExpr {
 /// Mirrors Zig `CallExpr`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CallExpr {
+    /// contract-attr 55859 (S4a): 1-based source line of the call
+    /// site, filled by the parser; 0 for synthetic/test nodes.
+    /// Contract diagnostics (S4b) use it as the call-site point.
+    pub line: u32,
     pub func_name: String,
     /// Zig default: null.
     pub associated_target: Option<String>,

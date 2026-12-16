@@ -80,6 +80,7 @@ fn int_lit(v: i64) -> Node {
 
 fn ret(value: Node) -> Node {
     Node::ReturnStmt(ReturnStmt {
+        line: 0,
         value: Some(Box::new(value)),
     })
 }
@@ -97,6 +98,7 @@ fn gref(name: &str, generics: Vec<Type>) -> Node {
 
 fn call(name: &str, generics: Vec<Type>, args: Vec<Node>) -> Node {
     Node::CallExpr(CallExpr {
+        line: 0,
         func_name: name.to_string(),
         associated_target: None,
         generics,

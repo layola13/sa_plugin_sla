@@ -38,6 +38,7 @@ fn let_stmt(name: &str, value: Node) -> Node {
 
 fn ret(value: Node) -> Node {
     Node::ReturnStmt(ReturnStmt {
+        line: 0,
         value: Some(Box::new(value)),
     })
 }

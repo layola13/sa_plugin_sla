@@ -77,6 +77,7 @@ fn func(name: &str, body: Vec<Node>) -> Node {
 
 fn ret(v: Node) -> Node {
     Node::ReturnStmt(ReturnStmt {
+        line: 0,
         value: Some(Box::new(v)),
     })
 }
@@ -87,6 +88,7 @@ fn int(v: i64) -> Node {
 
 fn call(name: &str, target: Option<&str>, args: Vec<Node>) -> Node {
     Node::CallExpr(CallExpr {
+        line: 0,
         func_name: name.to_string(),
         associated_target: target.map(|t| t.to_string()),
         generics: Vec::new(),

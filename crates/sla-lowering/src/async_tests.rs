@@ -32,6 +32,7 @@ fn future_i64_ty() -> Type {
 
 fn call(target: Option<&str>, func: &str, args: Vec<Node>) -> Node {
     Node::CallExpr(CallExpr {
+        line: 0,
         func_name: func.to_string(),
         associated_target: target.map(str::to_string),
         generics: Vec::new(),

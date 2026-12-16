@@ -264,6 +264,7 @@ pub fn run_frontend(
     file: &str,
     kind: FrontendKind,
     test_filter: Option<&str>,
+    error_json: bool,
     stderr: &mut impl Write,
 ) -> Option<Frontend> {
     let profile = profile_enabled();
@@ -397,6 +398,7 @@ pub fn run_frontend(
             index_ref,
             index_path,
             scan_enabled,
+            error_json,
             profile,
             stderr,
         ) {
@@ -443,6 +445,7 @@ fn run_frontend_stage(
     index: Option<&crate::automatch::AutomatchIndex>,
     index_path: Option<&str>,
     scan_enabled: bool,
+    error_json: bool,
     profile: bool,
     stderr: &mut impl Write,
 ) -> StageOutcome {
@@ -813,6 +816,12 @@ fn run_frontend_stage(
         // kinds carry the same identifiers (the message text already
         // matches byte-for-byte, e.g. the tail is error.TypeMismatch
         // for a return-type mismatch).
+        if error_json {
+            // contract-attr 55859 (S4b): machine-readable
+            // diagnostic (--error-format=json).
+            let _ = writeln!(stderr, "{}", diag.to_json());
+            return StageOutcome::Failed;
+        }
         let zig_err = diag.kind.name();
         let _ = writeln!(
             stderr,
@@ -874,7 +883,7 @@ pub fn compile_to_sa_string(
     // CLI-D5 misalignment itself — is gone. (The SAB tail's
     // post-check reachability prunes are separate stages; see
     // the CLI-D5 scope note in docs/divergences/cli-commands.md.)
-    let frontend = run_frontend(file, kind, options.test_filter.as_deref(), stderr)?;
+    let frontend = run_frontend(file, kind, options.test_filter.as_deref(), options.error_json, stderr)?;
     let info = CheckerInfo::new(&frontend.checker);
     let start = Instant::now();
     let text = match sla_codegen_text::generate(&frontend.root, &info) {
@@ -924,7 +933,7 @@ pub fn compile_to_sab(
         }
         return Some(cached);
     }
-    let frontend = run_frontend(file, kind, options.test_filter.as_deref(), stderr)?;
+    let frontend = run_frontend(file, kind, options.test_filter.as_deref(), options.error_json, stderr)?;
     let info = CheckerInfo::new(&frontend.checker);
     let start = Instant::now();
     // CLI-D4: the SAB tail runs through the F-group entry with a
@@ -1074,7 +1083,7 @@ mod prescan_import_failure_tests {
             std::env::remove_var(name);
         }
         let mut err_buf: Vec<u8> = Vec::new();
-        let no_root = run_frontend(&file_str, FrontendKind::Check, None, &mut err_buf);
+        let no_root = run_frontend(&file_str, FrontendKind::Check, None, false, &mut err_buf);
 
         let sla_std = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("..")
@@ -1082,7 +1091,7 @@ mod prescan_import_failure_tests {
             .join("sla_std");
         std::env::set_var("SLA_STD_DIR", &sla_std);
         let mut ok_buf: Vec<u8> = Vec::new();
-        let with_root = run_frontend(&file_str, FrontendKind::Check, None, &mut ok_buf);
+        let with_root = run_frontend(&file_str, FrontendKind::Check, None, false, &mut ok_buf);
 
         for (name, value) in &saved {
             match value {

@@ -135,6 +135,7 @@ impl<'a> Parser<'a> {
                     return Err(self.err_here(crate::error::ParseErrorKind::UnexpectedToken));
                 }
                 let field_name = self.text(field_tok).to_string();
+                let line = self.cur_line();
                 self.advance();
                 let tmp = self.synth_temp("__qc");
                 let pattern = EnumPattern {
@@ -151,6 +152,7 @@ impl<'a> Parser<'a> {
                     let mut args = vec![tmp_node];
                     args.extend(self.parse_call_args()?);
                     Node::CallExpr(CallExpr {
+                        line,
                         func_name: field_name,
                         associated_target: None,
                         generics: Vec::new(),

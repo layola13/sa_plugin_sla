@@ -65,6 +65,11 @@ pub struct BlockStmt {
 /// Mirrors Zig `ReturnStmt`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ReturnStmt {
+    /// contract-attr 55859 (S4a): 1-based source line of the
+    /// `return` keyword, filled by the parser; 0 for
+    /// synthetic/test nodes. Contract diagnostics (S4b) use it
+    /// as the exit point.
+    pub line: u32,
     pub value: Option<Box<Node>>,
 }
 

@@ -453,6 +453,7 @@ impl<'a> Parser<'a> {
 
     pub fn make_call(func_name: &str, args: Vec<Node>) -> Node {
         Node::CallExpr(CallExpr {
+            line: 0, // synthetic constructor (S4a)
             func_name: func_name.to_string(),
             associated_target: None,
             generics: Vec::new(),

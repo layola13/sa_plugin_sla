@@ -616,6 +616,7 @@ mod tests {
 
     fn strptr_call() -> Node {
         Node::CallExpr(sla_ast::CallExpr {
+            line: 0,
             func_name: "STR_PTR".to_string(), associated_target: None,
             generics: vec![], args: vec![], callee: None,
         })

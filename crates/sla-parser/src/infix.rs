@@ -36,8 +36,10 @@ impl<'a> Parser<'a> {
             }
             Tag::LParen => match left {
                 Node::Identifier(name) => {
+                    let line = self.cur_line();
                     let args = self.parse_call_args_after_open()?;
                     Ok(Node::CallExpr(CallExpr {
+                        line,
                         func_name: name,
                         associated_target: None,
                         generics: Vec::new(),
@@ -46,8 +48,10 @@ impl<'a> Parser<'a> {
                     }))
                 }
                 Node::ClosureLiteral(closure) => {
+                    let line = self.cur_line();
                     let args = self.parse_call_args_after_open()?;
                     Ok(Node::CallExpr(CallExpr {
+                        line,
                         func_name: String::new(),
                         associated_target: None,
                         generics: Vec::new(),
@@ -149,6 +153,7 @@ impl<'a> Parser<'a> {
             }));
         }
         let field_tok = self.tok();
+        let line = self.cur_line();
         if field_tok.tag != Tag::Identifier && field_tok.tag != Tag::IntLiteral {
             return Err(self.err_here(ParseErrorKind::UnexpectedToken));
         }
@@ -158,6 +163,7 @@ impl<'a> Parser<'a> {
             let mut args = vec![left];
             args.extend(self.parse_call_args()?);
             return Ok(Node::CallExpr(CallExpr {
+                line,
                 func_name: field_name,
                 associated_target: None,
                 generics: Vec::new(),
@@ -178,6 +184,7 @@ impl<'a> Parser<'a> {
             let mut args = vec![left];
             args.extend(self.parse_call_args()?);
             return Ok(Node::CallExpr(CallExpr {
+                line,
                 func_name: field_name,
                 associated_target: None,
                 generics,

@@ -72,6 +72,7 @@ pub fn neg(expr: Node) -> Node {
 
 pub fn call(name: &str, args: Vec<Node>) -> Node {
     Node::CallExpr(CallExpr {
+        line: 0,
         func_name: name.to_string(),
         associated_target: None,
         generics: Vec::new(),
@@ -102,6 +103,7 @@ pub fn let_typed(name: &str, value: Node) -> Node {
 
 pub fn ret(value: Node) -> Node {
     Node::ReturnStmt(ReturnStmt {
+        line: 0,
         value: Some(Box::new(value)),
     })
 }

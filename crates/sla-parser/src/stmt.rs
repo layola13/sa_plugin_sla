@@ -266,13 +266,14 @@ impl<'a> Parser<'a> {
 
     /// Zig `parseReturnStmt`.
     pub fn parse_return_stmt(&mut self) -> Result<Node, ParseError> {
+        let line = self.cur_line();
         self.expect(Tag::KeywordReturn)?;
         if self.eat(Tag::Semicolon) {
-            return Ok(Node::ReturnStmt(ReturnStmt { value: None }));
+            return Ok(Node::ReturnStmt(ReturnStmt { line, value: None }));
         }
         let value = self.parse_expr(0)?;
         self.expect(Tag::Semicolon)?;
-        Ok(Node::ReturnStmt(ReturnStmt { value: Some(Box::new(value)) }))
+        Ok(Node::ReturnStmt(ReturnStmt { line, value: Some(Box::new(value)) }))
     }
 
     /// Zig `parseForStmt`: `for name in expr (.. expr)? block`.

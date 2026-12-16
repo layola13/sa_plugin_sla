@@ -164,6 +164,7 @@ fn println_program() -> Node {
             "main",
             vec![
                 Node::ExprStmt(Box::new(Node::CallExpr(CallExpr {
+                    line: 0,
                     func_name: "println".to_string(),
                     associated_target: None,
                     generics: Vec::new(),
@@ -171,6 +172,7 @@ fn println_program() -> Node {
                     callee: None,
                 }))),
                 Node::ReturnStmt(ReturnStmt {
+                    line: 0,
                     value: Some(Box::new(Node::Literal(Literal::IntVal(0)))),
                 }),
             ],

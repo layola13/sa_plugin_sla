@@ -51,6 +51,7 @@
             &main,
             FrontendKind::TestCodegen,
             None,
+            false,
             &mut sink,
         );
         assert!(
@@ -59,7 +60,7 @@
             String::from_utf8_lossy(&sink)
         );
         let mut sink2: Vec<u8> = Vec::new();
-        let checked = run_frontend(&main, FrontendKind::Check, None, &mut sink2);
+        let checked = run_frontend(&main, FrontendKind::Check, None, false, &mut sink2);
         assert!(checked.is_some());
     }
 
@@ -114,7 +115,7 @@
             "@import \"lib.sla\"\nfn use_it() -> i32 { return lib_add(1, 2); }\n",
         );
         let mut sink: Vec<u8> = Vec::new();
-        let checked = run_frontend(&main, FrontendKind::Check, None, &mut sink);
+        let checked = run_frontend(&main, FrontendKind::Check, None, false, &mut sink);
         assert!(
             checked.is_some(),
             "Check front-end must accept a bare call into an imported module; output: {}",
@@ -138,7 +139,7 @@
             "@import \"lib.sla\"\nfn use_it() -> i32 { return lib__lib_add(1, 2); }\n",
         );
         let mut sink: Vec<u8> = Vec::new();
-        let checked = run_frontend(&main, FrontendKind::Check, None, &mut sink);
+        let checked = run_frontend(&main, FrontendKind::Check, None, false, &mut sink);
         assert!(
             checked.is_some(),
             "Check front-end must resolve the namespace__name alias call; output: {}",
@@ -161,7 +162,7 @@
             "@import \"lib.sla\"\nfn use_it() -> i32 { return Thing::twice(21); }\n",
         );
         let mut sink: Vec<u8> = Vec::new();
-        let checked = run_frontend(&main, FrontendKind::Check, None, &mut sink);
+        let checked = run_frontend(&main, FrontendKind::Check, None, false, &mut sink);
         assert!(
             checked.is_some(),
             "Check front-end must accept an associated call into an imported impl; output: {}",
@@ -194,7 +195,7 @@
             "@import \"lib.sla\"\nfn use_it() -> i32 { return lib_add(1, 2); }\nfn use_now() -> u64 { let c = Clock::now(); return c.raw_ns(); }\n",
         );
         let mut sink: Vec<u8> = Vec::new();
-        let frontend = run_frontend(&main, FrontendKind::Compile, None, &mut sink);
+        let frontend = run_frontend(&main, FrontendKind::Compile, None, false, &mut sink);
         assert!(
             frontend.is_some(),
             "Compile front-end must accept calls into imported module bodies; output: {}",
@@ -237,7 +238,7 @@
             "fn main() -> i32 { return mini_answer(); }\n",
         );
         let mut sink: Vec<u8> = Vec::new();
-        let frontend = run_frontend(&main, FrontendKind::Check, None, &mut sink);
+        let frontend = run_frontend(&main, FrontendKind::Check, None, false, &mut sink);
         let frontend = frontend.unwrap_or_else(|| {
             panic!(
                 "auto-matched check must succeed; output: {}",
@@ -274,7 +275,7 @@
             "fn main() -> i32 { return mini_answer(); }\n",
         );
         let mut sink2: Vec<u8> = Vec::new();
-        let frontend2 = run_frontend(&main2, FrontendKind::Check, None, &mut sink2);
+        let frontend2 = run_frontend(&main2, FrontendKind::Check, None, false, &mut sink2);
         assert!(
             frontend2.is_none(),
             "without the index the call must stay undefined"
@@ -295,7 +296,7 @@
             "@test \"t\"() {\n    if mini_answer() != 42 { panic(1); };\n}\n",
         );
         let mut sink: Vec<u8> = Vec::new();
-        let frontend = run_frontend(&main, FrontendKind::TestCodegen, None, &mut sink);
+        let frontend = run_frontend(&main, FrontendKind::TestCodegen, None, false, &mut sink);
         assert!(
             frontend.is_some(),
             "auto-match must fire on the test-codegen path too; output: {}",
@@ -352,7 +353,7 @@
             "fn main() -> i32 { return dup_name(); }\n",
         );
         let mut sink: Vec<u8> = Vec::new();
-        let frontend = run_frontend(&main, FrontendKind::Check, None, &mut sink);
+        let frontend = run_frontend(&main, FrontendKind::Check, None, false, &mut sink);
         assert!(
             frontend.is_none(),
             "an ambiguous auto-match must not guess a module"
@@ -383,7 +384,7 @@
             "fn mini_answer() -> i32 { return 7; }\nfn main() -> i32 { return mini_answer(); }\n",
         );
         let mut sink: Vec<u8> = Vec::new();
-        let frontend = run_frontend(&main, FrontendKind::Check, None, &mut sink);
+        let frontend = run_frontend(&main, FrontendKind::Check, None, false, &mut sink);
         assert!(
             frontend.is_some(),
             "local definition must win; output: {}",
@@ -411,7 +412,7 @@
             "@import \"lib.sla\"\nfn main() -> i32 { return mini_answer(); }\n",
         );
         let mut sink: Vec<u8> = Vec::new();
-        let frontend = run_frontend(&main, FrontendKind::Check, None, &mut sink);
+        let frontend = run_frontend(&main, FrontendKind::Check, None, false, &mut sink);
         assert!(
             frontend.is_some(),
             "explicit import must win; output: {}",
@@ -442,7 +443,7 @@
             "fn take(p: ptr) -> i32 { return 0; }\nfn main() -> i32 { return take(MINI_PTR(\"x\")); }\n",
         );
         let mut sink: Vec<u8> = Vec::new();
-        let frontend = run_frontend(&main, FrontendKind::Check, None, &mut sink);
+        let frontend = run_frontend(&main, FrontendKind::Check, None, false, &mut sink);
         assert!(
             frontend.is_some(),
             "macro auto-match must succeed; output: {}",

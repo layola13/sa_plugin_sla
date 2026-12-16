@@ -152,6 +152,7 @@ impl Monomorphizer {
                 Node::ExprStmt(Box::new(self.substitute_node(*expr, params, args)))
             }
             Node::ReturnStmt(r) => Node::ReturnStmt(ReturnStmt {
+                line: r.line,
                 value: self.substitute_opt_node(r.value, params, args),
             }),
             Node::ForStmt(f) => Node::ForStmt(ForStmt {
@@ -257,6 +258,7 @@ impl Monomorphizer {
                 right: Box::new(self.substitute_node(*b.right, params, args)),
             }),
             Node::CallExpr(call) => Node::CallExpr(CallExpr {
+                line: call.line,
                 func_name: call.func_name,
                 associated_target: call.associated_target,
                 generics: call

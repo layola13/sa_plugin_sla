@@ -229,6 +229,7 @@ impl Checker {
         // goroutine boundary with an arena-owned value is the
         // arena fault regardless of the callee's own shape.
         let synth = CallExpr {
+            line: 0,
             func_name: "go".to_string(),
             associated_target: None,
             generics: Vec::new(),

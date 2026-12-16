@@ -41,6 +41,7 @@ fn let_typed(name: &str, ty: Type, value: Node) -> Node {
 
 fn ret(value: Node) -> Node {
     Node::ReturnStmt(ReturnStmt {
+        line: 0,
         value: Some(Box::new(value)),
     })
 }
@@ -81,6 +82,7 @@ fn func(name: &str, params: Vec<Param>, ret_ty: Type, body: Vec<Node>) -> Node {
 
 fn call(name: &str, args: Vec<Node>) -> Node {
     Node::CallExpr(CallExpr {
+        line: 0,
         func_name: name.to_string(),
         associated_target: None,
         generics: vec![],
@@ -186,6 +188,7 @@ fn trait_impl_ok_and_associated_call_resolves() {
         methods: vec![draw_method()],
     });
     let call_draw = Node::CallExpr(CallExpr {
+        line: 0,
         func_name: "draw".to_string(),
         associated_target: Some("Circle".to_string()),
         generics: vec![],
@@ -511,6 +514,7 @@ fn iife_closure_call() {
         body: Box::new(bin(BinaryOp::Mul, ident("x"), int_lit(2))),
     });
     let iife = Node::CallExpr(CallExpr {
+        line: 0,
         func_name: String::new(),
         associated_target: None,
         generics: vec![],

@@ -32,6 +32,7 @@ fn let_stmt(name: &str, value: Node) -> Node {
 
 fn ret(value: Node) -> Node {
     Node::ReturnStmt(ReturnStmt {
+        line: 0,
         value: Some(Box::new(value)),
     })
 }
@@ -377,6 +378,7 @@ fn generic_function_checked_against_unsubstituted_signature() {
     assert!(result.is_ok(), "generic body must check: {result:?}");
 
     let call = Node::CallExpr(CallExpr {
+        line: 0,
         func_name: "id".to_string(),
         args: vec![int_lit(5)],
         associated_target: None,
@@ -559,6 +561,7 @@ fn macro_try_call_records_cleanup_and_consumes() {
         }))],
     });
     let call = Node::CallExpr(CallExpr {
+        line: 0,
         func_name: "m".to_string(),
         args: vec![ident("r")],
         associated_target: None,

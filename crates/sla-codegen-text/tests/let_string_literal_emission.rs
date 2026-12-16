@@ -47,7 +47,7 @@ fn func_with_let(name: &str, ty: Option<Type>) -> Node {
                     ty: ty.map(Box::new),
                     value: Box::new(Node::Literal(Literal::StringVal("hi".to_string()))),
                 }),
-                Node::ReturnStmt(ReturnStmt { value: None }),
+                Node::ReturnStmt(ReturnStmt { line: 0, value: None }),
             ],
             is_inline: false,
             is_async: false,

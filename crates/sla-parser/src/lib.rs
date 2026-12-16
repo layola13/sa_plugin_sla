@@ -34,6 +34,7 @@ pub mod contract;
 pub mod contract_load;
 pub mod imported_macros;
 pub mod decl;
+pub mod decl_contract;
 pub mod decl_shader;
 pub mod decl_impl;
 pub mod decl_overload;

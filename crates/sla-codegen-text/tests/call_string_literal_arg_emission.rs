@@ -53,6 +53,7 @@ fn func_decl(name: &str, params: Vec<Param>, body: Vec<Node>) -> Node {
         ret_fallible_sugar: false,
         ret_borrow_origin: None,
         is_variadic: false,
+        contracts: Vec::new(),
     })
 }
 

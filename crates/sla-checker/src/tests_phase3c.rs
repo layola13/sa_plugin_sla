@@ -72,6 +72,7 @@ fn func(
         ret_borrow_origin: None,
         is_async: false,
         is_variadic: false,
+        contracts: Vec::new(),
     })
 }
 
@@ -253,6 +254,7 @@ fn generic_receiver_key_uses_base_name() {
         ret_borrow_origin: None,
         is_async: false,
         is_variadic: false,
+        contracts: Vec::new(),
     });
     let result = checker.check_program(&Program { decls: vec![host] });
     assert!(result.is_ok(), "{result:?}");

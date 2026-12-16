@@ -120,6 +120,7 @@ pub fn assign(target: &str, value: Node) -> Node {
 pub fn func(name: &str, params: &[&str], body: Vec<Node>) -> Node {
     Node::FuncDecl(FuncDecl {
         is_variadic: false,
+        contracts: Vec::new(),
         name: name.to_string(),
         is_pub: false,
         is_extern: false,

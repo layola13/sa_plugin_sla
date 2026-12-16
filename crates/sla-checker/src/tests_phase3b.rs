@@ -111,6 +111,7 @@ fn func(
         ret_borrow_origin: None,
         is_async: false,
         is_variadic: false,
+        contracts: Vec::new(),
     })
 }
 

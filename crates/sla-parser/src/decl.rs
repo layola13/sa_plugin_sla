@@ -176,6 +176,8 @@ impl<'a> Parser<'a> {
                 | "no_mangle"
                 | "derive"
                 | "intrinsic"
+                | "requires"
+                | "ensures"
                
         )
         // NOTE: Zig also admits imported-macro names and
@@ -196,6 +198,9 @@ impl<'a> Parser<'a> {
     /// Zig `parseAtDecl`: `@test`, `@import`, `@no_mangle`, `@derive`.
     /// Zig `parseAtDecl`: `@test`, `@import`, `@no_mangle`, `@derive`.
     pub fn parse_at_decl(&mut self) -> Result<Node, ParseError> {
+        // contract-attr 55859 (S1): the `@` line anchors contract
+        // diagnostics; captured before the `@` is consumed.
+        let at_line = self.cur_line();
         self.expect(Tag::At)?;
         if self.peek() == Tag::KeywordOverload {
             // R-3 overload slice: `@overload Type { fn <op> ... }`.
@@ -212,6 +217,9 @@ impl<'a> Parser<'a> {
                 Ok(Node::CheckHookDecl(sla_ast::CheckHookDecl {
                     name: hook,
                 }))
+            }
+            "requires" | "ensures" => {
+                self.parse_contract_attr_decl(name == "ensures", at_line)
             }
             "sublanguage" => self.parse_sublanguage_decl(),
             "test" => self.parse_test_decl(),
@@ -447,6 +455,7 @@ impl<'a> Parser<'a> {
             ret_fallible_sugar,
             ret_borrow_origin,
             is_variadic: is_variadic_decl,
+            contracts: Vec::new(),
         }))
     }
 

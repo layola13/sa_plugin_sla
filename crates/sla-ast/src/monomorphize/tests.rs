@@ -66,6 +66,7 @@ fn func(name: &str, generics: &[&str], params: Vec<Param>, ret: Type, body: Vec<
         ret_fallible_sugar: false,
         ret_borrow_origin: None,
         is_variadic: false,
+        contracts: Vec::new(),
     })
 }
 

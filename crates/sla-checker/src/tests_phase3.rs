@@ -122,6 +122,7 @@ fn if_legacy_integer_condition_passes() {
         ret_borrow_origin: None,
         is_async: false,
         is_variadic: false,
+        contracts: Vec::new(),
     });
     let result = check_ast(Program { decls: vec![func] });
     assert!(result.is_ok(), "{result:?}");
@@ -168,6 +169,7 @@ fn if_infer_condition_passes() {
         ret_borrow_origin: None,
         is_async: false,
         is_variadic: false,
+        contracts: Vec::new(),
     });
     let result = check_ast(Program { decls: vec![func] });
     assert!(result.is_ok(), "{result:?}");

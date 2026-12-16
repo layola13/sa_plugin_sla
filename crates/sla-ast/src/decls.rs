@@ -140,6 +140,40 @@ pub struct FuncDecl {
     /// R-3: extern declaration ends with a C-variadic `...`
     /// marker parameter.
     pub is_variadic: bool,
+    /// contract-attr 55859 (S1): `@requires(...)` / `@ensures(...)`
+    /// attributes stacked before this function, in source order.
+    /// Empty for functions without contracts (the common case).
+    pub contracts: Vec<ContractAttr>,
+}
+
+/// contract-attr 55859 (S1): which side of a function a contract
+/// attribute constrains.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContractKind {
+    /// Caller-side precondition (`@requires`).
+    Requires,
+    /// Callee-side postcondition (`@ensures`).
+    Ensures,
+}
+
+/// contract-attr 55859 (S1): one `@requires(...)` / `@ensures(...)`
+/// attribute. The predicate is stored as the parsed expression
+/// node; subset legality (integer-linear, `result`/`old`
+/// placement, single width) is the checker's S2 job, not the
+/// parser's.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ContractAttr {
+    pub kind: ContractKind,
+    /// Written `@requires(runtime, ...)` — the runtime-checked
+    /// tier. 1A accepts the syntax and rejects it loudly in the
+    /// checker (SLA-CONTRACT-003, 1B not open yet); it is never
+    /// silently downgraded to a static contract.
+    pub is_runtime: bool,
+    /// The predicate expression as parsed.
+    pub predicate: Box<Node>,
+    /// 1-based source line of the `@` attribute — the contract
+    /// anchor of the two-point diagnostics (S4).
+    pub line: u32,
 }
 
 /// Mirrors Zig `Param`.

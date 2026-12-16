@@ -103,6 +103,7 @@ fn assigned_output_aggregate_uses_temp_and_writeback() {
             ret_fallible_sugar: false,
             ret_borrow_origin: None,
             is_variadic: false,
+            contracts: Vec::new(),
         })],
     });
     let mut check = MapCheckInfo::new();

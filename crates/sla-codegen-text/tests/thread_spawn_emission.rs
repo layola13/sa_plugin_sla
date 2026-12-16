@@ -69,6 +69,7 @@ fn func(name: &str, params: Vec<Param>, ret_ty: Type, body: Vec<Node>) -> Node {
         ret_fallible_sugar: false,
         ret_borrow_origin: None,
         is_variadic: false,
+        contracts: Vec::new(),
     })
 }
 

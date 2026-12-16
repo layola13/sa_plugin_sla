@@ -349,6 +349,7 @@ mod tests {
     fn func_decl(name: &str, is_extern: bool, no_mangle: bool, decl_only: bool) -> FuncDecl {
         FuncDecl {
             is_variadic: false,
+            contracts: Vec::new(),
             name: name.to_string(),
             is_pub: false,
             is_extern,

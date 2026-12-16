@@ -210,6 +210,7 @@ impl Monomorphizer {
                     ret_fallible_sugar: f.ret_fallible_sugar,
                     ret_borrow_origin: f.ret_borrow_origin,
                     is_variadic: f.is_variadic,
+                    contracts: f.contracts.clone(),
                 })
             }
             Node::MacroDecl(m) => Node::MacroDecl(MacroDecl {

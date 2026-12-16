@@ -205,6 +205,19 @@ impl<'a> Parser<'a> {
         self.text(self.tok())
     }
 
+    /// contract-attr 55859 (S1): source text of the token after
+    /// the current one (stacked-attribute lookahead).
+    pub fn peek2_text(&self) -> &'a str {
+        self.text(self.token_at(self.pos + 1))
+    }
+
+    /// contract-attr 55859 (S1): 1-based source line of the
+    /// current token, derived from its byte offset.
+    pub fn cur_line(&self) -> u32 {
+        let start = self.tok().loc.start.min(self.source.len());
+        (self.source[..start].matches('\n').count() + 1) as u32
+    }
+
     // -- errors --------------------------------------------------------------
 
     pub fn err_here(&self, kind: ParseErrorKind) -> ParseError {

@@ -111,6 +111,7 @@ fn match_over_user_enum_emits_tag_dispatch() {
                 ret_fallible_sugar: false,
                 ret_borrow_origin: None,
                 is_variadic: false,
+                contracts: Vec::new(),
             }),
         ],
     });
@@ -241,6 +242,7 @@ fn build_string_payload_program() -> Node {
                 ret_fallible_sugar: false,
                 ret_borrow_origin: None,
                 is_variadic: false,
+                contracts: Vec::new(),
             }),
         ],
     })

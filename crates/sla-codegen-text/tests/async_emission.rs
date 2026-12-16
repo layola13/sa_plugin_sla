@@ -64,6 +64,7 @@ fn func(name: &str, is_async: bool, ret: Type, body: Vec<Node>) -> Node {
         ret_fallible_sugar: false,
         ret_borrow_origin: None,
         is_variadic: false,
+        contracts: Vec::new(),
     })
 }
 

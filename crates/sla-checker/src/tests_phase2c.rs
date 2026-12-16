@@ -80,6 +80,7 @@ fn func(name: &str, params: Vec<Param>, ret_ty: Type, body: Vec<Node>) -> Node {
         ret_borrow_origin: None,
         is_async: false,
         is_variadic: false,
+        contracts: Vec::new(),
     })
 }
 

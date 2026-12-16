@@ -104,7 +104,9 @@ fn len_field_on_string_is_legal() {
 
 #[test]
 fn old_snapshot_is_legal_in_ensures() {
-    expect_ok("@ensures(result == old(i) + 1)\nfn f(i: u64) -> u64 { return i; }\n");
+    expect_ok(
+        "@requires(i < 100)\n@ensures(result == old(i) + 1)\nfn f(i: u64) -> u64 { return i + 1; }\n",
+    );
 }
 
 #[test]

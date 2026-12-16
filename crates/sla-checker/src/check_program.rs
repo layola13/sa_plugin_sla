@@ -676,6 +676,9 @@ impl Checker {
                 _ => {}
             }
         }
+        // contract-attr 55859 (S3): 1A static proof pass over
+        // the checked program (001/002/005 obligations).
+        self.check_contract_proofs(program)?;
         Ok(())
     }
 

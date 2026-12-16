@@ -104,6 +104,12 @@ pub enum ErrorKind {
     // other post-Zig additions.
     ContractPredicateIllegal,
     ContractResultOldMisplaced,
+    // contract-attr 55859 (S3): 1A proof obligations. The
+    // stable SLA-CONTRACT-001 / -002 / -005 codes ride in
+    // `Diagnostic::marker`.
+    ContractRequiresUnproven,
+    ContractEnsuresUnproven,
+    ContractRecursive,
 }
 
 impl ErrorKind {
@@ -165,6 +171,9 @@ impl ErrorKind {
             ErrorKind::ConstReassign => "ConstReassign",
             ErrorKind::ContractPredicateIllegal => "ContractPredicateIllegal",
             ErrorKind::ContractResultOldMisplaced => "ContractResultOldMisplaced",
+            ErrorKind::ContractRequiresUnproven => "ContractRequiresUnproven",
+            ErrorKind::ContractEnsuresUnproven => "ContractEnsuresUnproven",
+            ErrorKind::ContractRecursive => "ContractRecursive",
         }
     }
 }

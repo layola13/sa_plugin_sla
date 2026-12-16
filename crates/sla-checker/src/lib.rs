@@ -73,6 +73,9 @@ mod check_std_leaf2;
 mod check_std_leaf3;
 mod check_trait;
 mod check_contract;
+mod check_contract_lin;
+mod check_contract_proof;
+mod check_contract_exec;
 
 #[cfg(test)]
 mod tests;
@@ -117,6 +120,9 @@ mod tests_const_assign;
 
 #[cfg(test)]
 mod tests_contract;
+
+#[cfg(test)]
+mod tests_contract_proof;
 
 pub use checker::{
     Checker, EnumVariantInfo, ExternParam, ExternSig, FuncSig, ImportedMacroInfo,

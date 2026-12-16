@@ -98,6 +98,12 @@ pub enum ErrorKind {
     // reassigned]"); the Rust `check_assign` never consulted
     // `is_const`, so the three const forms passed check/build.
     ConstReassign,
+    // contract-attr 55859 (S2): contract predicate gates. The
+    // stable SLA-CONTRACT-003 / -004 codes ride in
+    // `Diagnostic::marker`; kinds stay form-named like the
+    // other post-Zig additions.
+    ContractPredicateIllegal,
+    ContractResultOldMisplaced,
 }
 
 impl ErrorKind {
@@ -157,6 +163,8 @@ impl ErrorKind {
             ErrorKind::UncloneableClone => "UncloneableClone",
             ErrorKind::UncloneableCopy => "UncloneableCopy",
             ErrorKind::ConstReassign => "ConstReassign",
+            ErrorKind::ContractPredicateIllegal => "ContractPredicateIllegal",
+            ErrorKind::ContractResultOldMisplaced => "ContractResultOldMisplaced",
         }
     }
 }

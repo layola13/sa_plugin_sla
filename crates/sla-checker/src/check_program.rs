@@ -652,6 +652,11 @@ impl Checker {
                     // are skipped).
                     if !f.is_decl_only && (!f.is_extern || !f.body.is_empty()) {
                         self.check_func(f)?;
+                    } else if !f.contracts.is_empty() {
+                        // contract-attr 55859 (S2): a body-less
+                        // declaration's predicates are still
+                        // judged; the gate is declaration-level.
+                        self.check_contracts(f)?;
                     }
                 }
                 Node::TestDecl(t) => self.check_test(t)?,
@@ -676,6 +681,10 @@ impl Checker {
 
     /// Mirrors Zig `checkFunc` (type_checker.zig:2573).
     pub fn check_func(&mut self, func: &FuncDecl) -> CheckResult<()> {
+        // contract-attr 55859 (S2): predicate legality +
+        // typing at declaration level, before the body, so an
+        // illegal predicate is rejected at its attribute line.
+        self.check_contracts(func)?;
         // R-3: borrow-origin declaration gates + per-function
         // ledger reset; the current function is remembered for
         // the return gate.

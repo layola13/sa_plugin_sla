@@ -1257,6 +1257,13 @@ impl<'c> Codegen<'c> {
         if func_name == "str_eq" && call.args.len() == 2 {
             return self.gen_str_eq_call(call);
         }
+        // region-p3 58457 (S3): the promote operator lowers
+        // to a deep copy into the target domain (clone.rs).
+        // The checker claims the name in its name-special
+        // block, so no user function can own it here.
+        if func_name == "region_promote" && call.args.len() == 1 {
+            return self.gen_region_promote_call(call);
+        }
         if func_name == "ptr__null" || func_name == "std__ptr__null" {
             // codegen.zig:20853 (`isPtrNullCall` arm, the shared
             // fact is lowering_rules `isPtrNullBuiltinName`):

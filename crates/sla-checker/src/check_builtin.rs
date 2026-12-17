@@ -152,6 +152,10 @@ impl Checker {
             "hash" => Some(self.check_hash_call(call)),
             "debug" => Some(self.check_debug_call(call)),
             "println" => Some(self.check_println_call(call)),
+            // region-p3 58457 (S3): the promote operator is a
+            // name-special builtin like `len` — a user
+            // function of the same name cannot shadow it.
+            "region_promote" => Some(self.check_region_promote_call(call)),
             "std__panic__catch_unwind" => {
                 Some(self.check_catch_unwind_call(call))
             }

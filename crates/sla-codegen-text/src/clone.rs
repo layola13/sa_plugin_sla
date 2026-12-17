@@ -822,4 +822,550 @@ impl<'c> Codegen<'c> {
         }
         Ok(Some(target))
     }
+
+    // -- region-p3 58457 (S3): region_promote lowering ------
+    //
+    // `region_promote(x)` lowers to a deep copy of `x` into a
+    // fresh allocation owned by the target domain. The copy
+    // reuses the deep-clone dispatcher where it already
+    // covers the type (String / Vec / GrowVec buffers /
+    // Box / Rc / Arc) and adds the arms the dispatcher
+    // declines: enums, Option and Result (tag dispatch over
+    // payload clones — the registered enum-payload clone
+    // gap), plus record/array/tuple/Vec-element recursion
+    // routed through the promote clone so enum payloads
+    // nested inside aggregates clone instead of aliasing.
+    // The checker (SLA-REGION-102) has already rejected
+    // every type whose closure reaches a banned class, so
+    // every type reaching this lowering has a defined deep
+    // copy. `None` means the type is plain-copyable (no
+    // owned heap in its closure): the word copy IS the
+    // deep copy.
+
+    /// `region_promote(x)`: generate the source, deep-copy
+    /// it, and yield the copy. The source register stays
+    /// live for its binding (the scope-exit release frees
+    /// the original; the copy is independent), exactly as
+    /// in `clone_array_copy_value`.
+    pub(crate) fn gen_region_promote_call(
+        &mut self,
+        call: &sla_ast::CallExpr,
+    ) -> Result<String> {
+        let arg = &call.args[0];
+        let reg = self.gen_expr(arg)?;
+        let ty = self.expr_type(arg).ok_or_else(|| TextError::Unsupported {
+            feature: "region_promote argument type".to_string(),
+            zig_ref: "region-p3 58457 (S3) promote lowering",
+        })?;
+        match self.gen_promote_clone_value(&reg, &ty)? {
+            Some(cloned) => Ok(cloned),
+            None => Ok(reg),
+        }
+    }
+
+    /// Does a deep copy of `ty` need more than copying its
+    /// word(s)? `deep_clone_needed` plus the enum /
+    /// Option / Result payload arms.
+    fn promote_clone_needed(&self, ty: &Type, depth: usize) -> bool {
+        if depth > 8 {
+            return false;
+        }
+        if self.deep_clone_needed(ty, depth) {
+            return true;
+        }
+        match peel_borrow_pointer_type(ty) {
+            Type::UserDefined(u) => {
+                if u.name == "Option" || u.name == "Result" {
+                    return u
+                        .generics
+                        .iter()
+                        .any(|g| self.promote_clone_needed(g, depth + 1));
+                }
+                if let Some(decl) = self.enum_decl(&u.name) {
+                    return decl.variants.iter().any(|v| {
+                        v.fields
+                            .iter()
+                            .any(|f| self.promote_clone_needed(&f.ty, depth + 1))
+                    });
+                }
+                match crate::place::struct_decl_lookup(self.check, &u.name) {
+                    Some(decl) => decl
+                        .fields
+                        .iter()
+                        .any(|f| self.promote_clone_needed(&f.ty, depth + 1)),
+                    None => false,
+                }
+            }
+            Type::Array(a) => self.promote_clone_needed(&a.elem, depth + 1),
+            Type::Tuple(t) => t
+                .elems
+                .iter()
+                .any(|e| self.promote_clone_needed(e, depth + 1)),
+            _ => false,
+        }
+    }
+
+    /// Deep-copy `source_reg` of type `ty` for promote.
+    /// Returns the fresh register, or `None` when the type
+    /// is plain-copyable.
+    pub(crate) fn gen_promote_clone_value(
+        &mut self,
+        source_reg: &str,
+        ty: &Type,
+    ) -> Result<Option<String>> {
+        if is_string_ty(ty)
+            || generic_inner(ty, "Box").is_some()
+            || generic_inner(ty, "Rc").is_some()
+            || generic_inner(ty, "Arc").is_some()
+        {
+            return self.gen_deep_clone_value(source_reg, ty);
+        }
+        if let Some((is_grow, elem)) = crate::place::vec_like_element_type(ty) {
+            let out = if is_grow {
+                self.gen_growvec_clone_value(source_reg, &elem)
+            } else {
+                self.gen_vec_clone_value(source_reg, &elem)
+            };
+            if !self.promote_clone_needed(&elem, 0) {
+                return Ok(Some(out));
+            }
+            let len_reg = self.new_tmp();
+            if is_grow {
+                self.ins(&format!("{len_reg} = load {out}+GrowVec_len as u64"));
+            } else {
+                self.ins(&format!("{len_reg} = call @sa_vec_len(&{out})"));
+            }
+            let data_reg = self.new_tmp();
+            let ptr_field = if is_grow { "GrowVec_ptr" } else { "Vec_ptr" };
+            self.ins(&format!("{data_reg} = load {out}+{ptr_field} as ptr"));
+            self.gen_replace_buffer_elements_with_promote_clones(&data_reg, &len_reg, &elem)?;
+            self.emit_release(&len_reg)?;
+            self.emit_release(&data_reg)?;
+            return Ok(Some(out));
+        }
+        match peel_borrow_pointer_type(ty) {
+            Type::Array(arr) => {
+                let arr = arr.clone();
+                Ok(Some(self.gen_promote_array_clone(source_reg, &arr.elem, arr.len)?))
+            }
+            Type::Tuple(t) => {
+                let elems = t.elems.clone();
+                Ok(Some(self.gen_promote_tuple_clone(source_reg, &elems)?))
+            }
+            Type::UserDefined(u) => {
+                if u.name == "Option" {
+                    let elem = u.generics.first().cloned().ok_or_else(|| {
+                        TextError::Unsupported {
+                            feature: "region_promote of Option without element type"
+                                .to_string(),
+                            zig_ref: "region-p3 58457 (S3) promote lowering",
+                        }
+                    })?;
+                    return Ok(Some(self.gen_promote_option_clone(source_reg, &elem)?));
+                }
+                if u.name == "Result" {
+                    let ok_ty = u.generics.first().cloned().ok_or_else(|| {
+                        TextError::Unsupported {
+                            feature: "region_promote of Result without payload types"
+                                .to_string(),
+                            zig_ref: "region-p3 58457 (S3) promote lowering",
+                        }
+                    })?;
+                    let err_ty = u.generics.get(1).cloned().ok_or_else(|| {
+                        TextError::Unsupported {
+                            feature: "region_promote of Result without payload types"
+                                .to_string(),
+                            zig_ref: "region-p3 58457 (S3) promote lowering",
+                        }
+                    })?;
+                    return Ok(Some(self.gen_promote_result_clone(
+                        source_reg, &ok_ty, &err_ty,
+                    )?));
+                }
+                if let Some(decl) = self.enum_decl(&u.name).cloned() {
+                    return Ok(Some(self.gen_promote_enum_clone(source_reg, &decl)?));
+                }
+                if crate::place::struct_decl_lookup(self.check, &u.name).is_some() {
+                    if self.type_has_recursive_clone(ty) {
+                        return Ok(Some(self.gen_recursive_clone_call(source_reg, ty)?));
+                    }
+                    return self.gen_promote_record_clone(source_reg, ty);
+                }
+                Ok(None)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Buffer-element replacement loop for promote (mirror
+    /// of `gen_replace_buffer_elements_with_clones`, with
+    /// the element clone routed through the promote clone
+    /// so enum elements clone instead of aliasing).
+    fn gen_replace_buffer_elements_with_promote_clones(
+        &mut self,
+        data_reg: &str,
+        len_reg: &str,
+        elem: &Type,
+    ) -> Result<()> {
+        let elem_ty_str = type_string(elem);
+        let idx_slot = self.new_tmp();
+        self.ins(&format!("{idx_slot} = stack_alloc 8"));
+        self.ins(&format!("store {idx_slot}+0, 0 as u64"));
+        let head_label = self.new_label("L_PROMOTE_ELEM_HEAD");
+        let body_label = self.new_label("L_PROMOTE_ELEM_BODY");
+        let end_label = self.new_label("L_PROMOTE_ELEM_END");
+        self.ins(&format!("jmp {head_label}"));
+        self.wl("");
+        self.wl(&format!("{head_label}:"));
+        let idx_reg = self.new_tmp();
+        self.ins(&format!("{idx_reg} = load {idx_slot}+0 as u64"));
+        let more_reg = self.new_tmp();
+        self.ins(&format!("{more_reg} = ult {idx_reg}, {len_reg}"));
+        self.ins(&format!("br {more_reg} -> {body_label}, {end_label}"));
+        self.wl("");
+        self.wl(&format!("{body_label}:"));
+        self.ins(&format!("!{more_reg}"));
+        let off_reg = self.new_tmp();
+        self.ins(&format!(
+            "{off_reg} = mul {idx_reg}, {}",
+            vec_element_slot_size(elem)
+        ));
+        let slot_reg = self.new_tmp();
+        self.ins(&format!("{slot_reg} = ptr_add {data_reg}, {off_reg}"));
+        let item_reg = self.new_tmp();
+        self.ins(&format!("{item_reg} = load {slot_reg}+0 as {elem_ty_str}"));
+        let cloned = self
+            .gen_promote_clone_value(&item_reg, elem)?
+            .unwrap_or_else(|| item_reg.clone());
+        self.ins(&format!(
+            "store {slot_reg}+0, ^{cloned} as {elem_ty_str}"
+        ));
+        if cloned != item_reg {
+            self.emit_release(&item_reg)?;
+        }
+        self.emit_release(&off_reg)?;
+        self.emit_release(&slot_reg)?;
+        let next_idx = self.new_tmp();
+        self.ins(&format!("{next_idx} = add {idx_reg}, 1"));
+        self.ins(&format!("store {idx_slot}+0, {next_idx} as u64"));
+        self.emit_release(&next_idx)?;
+        self.emit_release(&idx_reg)?;
+        self.ins(&format!("jmp {head_label}"));
+        self.wl("");
+        self.wl(&format!("{end_label}:"));
+        self.ins(&format!("!{more_reg}"));
+        Ok(())
+    }
+
+    /// Promote array clone (mirror of `gen_array_clone_value`
+    /// with promote recursion).
+    fn gen_promote_array_clone(
+        &mut self,
+        source_reg: &str,
+        elem: &Type,
+        len: usize,
+    ) -> Result<String> {
+        let elem_size = type_size(elem);
+        let elem_ty_str = type_string(elem);
+        let out = self.new_tmp();
+        self.ins(&format!("{out} = alloc {}", (elem_size * len).max(1)));
+        if crate::place::inline_pod_element(self.check, elem) {
+            for i in 0..len {
+                let word = self.new_tmp();
+                self.ins(&format!(
+                    "{word} = load {source_reg}+{} as u64",
+                    elem_size * i
+                ));
+                self.ins(&format!(
+                    "store {out}+{}, {word} as u64",
+                    elem_size * i
+                ));
+                self.emit_forget_moved_value(&word)?;
+            }
+            return Ok(out);
+        }
+        for i in 0..len {
+            let elem_reg = self.new_tmp();
+            self.ins(&format!(
+                "{elem_reg} = load {source_reg}+{} as {elem_ty_str}",
+                elem_size * i
+            ));
+            if let Some(cloned) = self.gen_promote_clone_value(&elem_reg, elem)? {
+                self.ins(&format!(
+                    "store {out}+{}, ^{cloned} as {elem_ty_str}",
+                    elem_size * i
+                ));
+            } else {
+                self.ins(&format!(
+                    "store {out}+{}, {elem_reg} as {elem_ty_str}",
+                    elem_size * i
+                ));
+            }
+            self.emit_release(&elem_reg)?;
+        }
+        Ok(out)
+    }
+
+    /// Promote tuple clone (mirror of `gen_tuple_clone_value`
+    /// with promote recursion).
+    fn gen_promote_tuple_clone(
+        &mut self,
+        source_reg: &str,
+        elems: &[Type],
+    ) -> Result<String> {
+        let tuple = sla_ast::TupleType {
+            elems: elems.to_vec(),
+        };
+        let out = self.new_tmp();
+        self.ins(&format!(
+            "{out} = alloc {}",
+            sla_lowering::tuple_abi_size(&tuple)
+        ));
+        for (i, elem_ty) in elems.iter().enumerate() {
+            let (offset, _) = layout::tuple_field_layout(elems, i).ok_or_else(|| {
+                TextError::Unsupported {
+                    feature: format!("region_promote tuple field layout {i}"),
+                    zig_ref: "region-p3 58457 (S3) promote lowering",
+                }
+            })?;
+            let elem_ty_str = type_string(elem_ty);
+            let elem_reg = self.new_tmp();
+            self.ins(&format!(
+                "{elem_reg} = load {source_reg}+{offset} as {elem_ty_str}"
+            ));
+            if let Some(cloned) = self.gen_promote_clone_value(&elem_reg, elem_ty)? {
+                self.ins(&format!(
+                    "store {out}+{offset}, ^{cloned} as {elem_ty_str}"
+                ));
+            } else {
+                self.ins(&format!(
+                    "store {out}+{offset}, {elem_reg} as {elem_ty_str}"
+                ));
+            }
+            self.emit_release(&elem_reg)?;
+        }
+        Ok(out)
+    }
+
+    /// Promote record clone: fresh record, each field
+    /// promote-cloned. Unlike the shallow record clone this
+    /// does not require the shallow-copy-arg subset (the
+    /// checker has already gated the type closure), and a
+    /// missing field layout is a loud error, never a
+    /// half-emitted record.
+    fn gen_promote_record_clone(
+        &mut self,
+        source_reg: &str,
+        ty: &Type,
+    ) -> Result<Option<String>> {
+        let Type::UserDefined(u) = peel_borrow_pointer_type(ty) else {
+            return Ok(None);
+        };
+        let Some(decl) = crate::place::struct_decl_lookup(self.check, &u.name) else {
+            return Ok(None);
+        };
+        if decl.is_opaque || decl.is_union {
+            return Err(TextError::Unsupported {
+                feature: format!(
+                    "region_promote of opaque/union struct `{}` (checker gate should have rejected it)",
+                    u.name
+                ),
+                zig_ref: "region-p3 58457 (S3) promote lowering",
+            });
+        }
+        let mut layouts = Vec::new();
+        for field in &decl.fields {
+            let layout = layout::struct_field_layout(&decl, &field.name).ok_or_else(|| {
+                TextError::Unsupported {
+                    feature: format!(
+                        "region_promote field layout `{}.{}`",
+                        u.name, field.name
+                    ),
+                    zig_ref: "region-p3 58457 (S3) promote lowering",
+                }
+            })?;
+            layouts.push(layout);
+        }
+        let target = self.new_tmp();
+        self.ins(&format!("{target} = alloc {}", layout::struct_size(&decl)));
+        for (offset, field_ty) in layouts {
+            let field_reg = self.new_tmp();
+            self.ins(&format!(
+                "{field_reg} = load {source_reg}+{offset} as {}",
+                type_string(&field_ty)
+            ));
+            if let Some(cloned) = self.gen_promote_clone_value(&field_reg, &field_ty)? {
+                self.ins(&format!(
+                    "store {target}+{offset}, ^{cloned} as {}",
+                    type_string(&field_ty)
+                ));
+            } else {
+                self.ins(&format!(
+                    "store {target}+{offset}, {field_reg} as {}",
+                    type_string(&field_ty)
+                ));
+            }
+            self.emit_release(&field_reg)?;
+        }
+        Ok(Some(target))
+    }
+
+    /// Promote Option clone: copy the tag; on Some (tag 1)
+    /// clone the payload at +8.
+    fn gen_promote_option_clone(
+        &mut self,
+        source_reg: &str,
+        elem: &Type,
+    ) -> Result<String> {
+        let ty = Type::UserDefined(sla_ast::UserDefined {
+            name: "Option".to_string(),
+            generics: vec![elem.clone()],
+        });
+        let out = self.new_tmp();
+        self.ins(&format!("{out} = alloc {}", type_size(&ty)));
+        let tag_reg = self.new_tmp();
+        self.ins(&format!("{tag_reg} = load {source_reg}+0 as i64"));
+        self.ins(&format!("store {out}+0, {tag_reg} as i64"));
+        let cmp = self.new_tmp();
+        self.ins(&format!("{cmp} = eq {tag_reg}, 1"));
+        let some_label = self.new_label("L_PROMOTE_OPTION_SOME");
+        let done_label = self.new_label("L_PROMOTE_OPTION_DONE");
+        self.ins(&format!("br {cmp} -> {some_label}, {done_label}"));
+        self.wl("");
+        self.wl(&format!("{some_label}:"));
+        self.ins(&format!("!{cmp}"));
+        self.gen_promote_payload_clone(source_reg, &out, 8, elem)?;
+        self.ins(&format!("jmp {done_label}"));
+        self.wl("");
+        self.wl(&format!("{done_label}:"));
+        self.emit_release(&tag_reg)?;
+        Ok(out)
+    }
+
+    /// Promote Result clone: copy the tag; Ok (tag 0) clones
+    /// the payload at +8, Err (tag 1) at +16.
+    fn gen_promote_result_clone(
+        &mut self,
+        source_reg: &str,
+        ok_ty: &Type,
+        err_ty: &Type,
+    ) -> Result<String> {
+        let ty = Type::UserDefined(sla_ast::UserDefined {
+            name: "Result".to_string(),
+            generics: vec![ok_ty.clone(), err_ty.clone()],
+        });
+        let out = self.new_tmp();
+        self.ins(&format!("{out} = alloc {}", type_size(&ty)));
+        let tag_reg = self.new_tmp();
+        self.ins(&format!("{tag_reg} = load {source_reg}+0 as i64"));
+        self.ins(&format!("store {out}+0, {tag_reg} as i64"));
+        let cmp = self.new_tmp();
+        self.ins(&format!("{cmp} = eq {tag_reg}, 0"));
+        let ok_label = self.new_label("L_PROMOTE_RESULT_OK");
+        let err_label = self.new_label("L_PROMOTE_RESULT_ERR");
+        let done_label = self.new_label("L_PROMOTE_RESULT_DONE");
+        self.ins(&format!("br {cmp} -> {ok_label}, {err_label}"));
+        self.wl("");
+        self.wl(&format!("{ok_label}:"));
+        self.ins(&format!("!{cmp}"));
+        self.gen_promote_payload_clone(source_reg, &out, 8, ok_ty)?;
+        self.ins(&format!("jmp {done_label}"));
+        self.wl("");
+        self.wl(&format!("{err_label}:"));
+        self.ins(&format!("!{cmp}"));
+        self.gen_promote_payload_clone(source_reg, &out, 16, err_ty)?;
+        self.ins(&format!("jmp {done_label}"));
+        self.wl("");
+        self.wl(&format!("{done_label}:"));
+        self.emit_release(&tag_reg)?;
+        Ok(out)
+    }
+
+    /// Promote enum clone: copy the tag, then dispatch on
+    /// it to clone the active variant's payload fields.
+    fn gen_promote_enum_clone(
+        &mut self,
+        source_reg: &str,
+        decl: &sla_ast::EnumDecl,
+    ) -> Result<String> {
+        let out = self.new_tmp();
+        self.ins(&format!("{out} = alloc {}", layout::enum_abi_size(decl)));
+        let tag_reg = self.new_tmp();
+        self.ins(&format!("{tag_reg} = load {source_reg}+0 as i64"));
+        self.ins(&format!("store {out}+0, {tag_reg} as i64"));
+        let done_label = self.new_label("L_PROMOTE_ENUM_DONE");
+        for variant in &decl.variants {
+            if variant.fields.is_empty() {
+                continue;
+            }
+            let tag_value = layout::enum_variant_value(decl, &variant.name).ok_or_else(|| {
+                TextError::Unsupported {
+                    feature: format!(
+                        "region_promote enum variant {}::{}",
+                        decl.name, variant.name
+                    ),
+                    zig_ref: "region-p3 58457 (S3) promote lowering",
+                }
+            })?;
+            let mut layouts = Vec::new();
+            for field in &variant.fields {
+                let layout = layout::enum_field_layout(variant, &field.name).ok_or_else(|| {
+                    TextError::Unsupported {
+                        feature: format!(
+                            "region_promote enum field layout {}::{}::{}",
+                            decl.name, variant.name, field.name
+                        ),
+                        zig_ref: "region-p3 58457 (S3) promote lowering",
+                    }
+                })?;
+                layouts.push(layout);
+            }
+            let cmp = self.new_tmp();
+            self.ins(&format!("{cmp} = eq {tag_reg}, {tag_value}"));
+            let body_label = self.new_label("L_PROMOTE_ENUM_VARIANT");
+            let next_label = self.new_label("L_PROMOTE_ENUM_NEXT");
+            self.ins(&format!("br {cmp} -> {body_label}, {next_label}"));
+            self.wl("");
+            self.wl(&format!("{body_label}:"));
+            self.ins(&format!("!{cmp}"));
+            for (offset, field_ty) in layouts {
+                self.gen_promote_payload_clone(source_reg, &out, offset, &field_ty)?;
+            }
+            self.ins(&format!("jmp {done_label}"));
+            self.wl("");
+            self.wl(&format!("{next_label}:"));
+        }
+        self.wl(&format!("{done_label}:"));
+        self.emit_release(&tag_reg)?;
+        Ok(out)
+    }
+
+    /// Load one payload field from the source, promote-clone
+    /// it, and store it into the fresh aggregate.
+    fn gen_promote_payload_clone(
+        &mut self,
+        source_reg: &str,
+        out: &str,
+        offset: usize,
+        field_ty: &Type,
+    ) -> Result<()> {
+        let field_reg = self.new_tmp();
+        self.ins(&format!(
+            "{field_reg} = load {source_reg}+{offset} as {}",
+            type_string(field_ty)
+        ));
+        if let Some(cloned) = self.gen_promote_clone_value(&field_reg, field_ty)? {
+            self.ins(&format!(
+                "store {out}+{offset}, ^{cloned} as {}",
+                type_string(field_ty)
+            ));
+        } else {
+            self.ins(&format!(
+                "store {out}+{offset}, {field_reg} as {}",
+                type_string(field_ty)
+            ));
+        }
+        self.emit_release(&field_reg)?;
+        Ok(())
+    }
 }

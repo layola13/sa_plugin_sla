@@ -1,0 +1,52 @@
+// region-p3 58457 (S3): region_promote emission minim.
+// Each promote must lower to a deep copy: VEC_CLONE for the
+// Vec buffer, STRING_BUF_CLONE for its String elements and
+// the Option payload, and the L_PROMOTE_ENUM tag dispatch
+// for the enum payload. The promoted values are used after
+// their arena blocks exit, so an aliased (shallow) copy
+// would dangle.
+enum Pick {
+    Have { s: String },
+    Lack,
+}
+
+fn promote_vec() -> Vec<String> {
+    arena {
+        let v: Vec<String> = Vec::new();
+        v.push(format("x"));
+        return region_promote(v);
+    }
+}
+
+fn promote_pick() -> Pick {
+    arena {
+        let p: Pick = Pick::Have { s: format("xy") };
+        return region_promote(p);
+    }
+}
+
+fn promote_opt() -> Option<String> {
+    arena {
+        let o: Option<String> = Some(format("z"));
+        return region_promote(o);
+    }
+}
+
+fn main() -> i32 {
+    let v = promote_vec();
+    if len(v) != 1 { return 1; };
+    let p = promote_pick();
+    let n = match p {
+        Pick::Have { s } => { len(s) },
+        Pick::Lack => { 0 },
+    };
+    if n != 2 { return 2; };
+    let o = promote_opt();
+    let m = match o {
+        Some(s) => { len(s) },
+        None => { 0 },
+    };
+    if m != 1 { return 3; };
+    println("PROMOTE-PASS");
+    return 0;
+}

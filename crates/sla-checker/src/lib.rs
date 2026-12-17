@@ -74,6 +74,7 @@ mod check_std_leaf3;
 mod check_trait;
 mod check_contract;
 mod check_region;
+mod check_promote;
 mod check_contract_lin;
 mod check_contract_proof;
 mod check_contract_exec;

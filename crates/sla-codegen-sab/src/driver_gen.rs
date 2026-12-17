@@ -360,6 +360,21 @@ impl<'c> Driver<'c> {
         if call.func_name == "format" && call.associated_target.is_none() {
             return self.gen_format_call(call);
         }
+        // region-p3 58457 (S3): the promote operator lowers
+        // to a deep copy (aggregate_copy.rs). The checker
+        // claims the name in its name-special block.
+        if call.func_name == "region_promote" && call.associated_target.is_none() {
+            let arg = &call.args[0];
+            let source = self.gen_expr(arg)?;
+            let ty = self.check.expr_type(arg).cloned().ok_or_else(|| {
+                unsupported(
+                    "region_promote argument type",
+                    "region-p3 58457 (S3) promote lowering",
+                    "genDeepCloneValue 7663",
+                )
+            })?;
+            return self.gen_promote_clone_value(source, &ty);
+        }
         // G wiring (Zig genCall's bare-name builtin arms, ahead
         // of the associated probes): STR_PTR / STR_LEN literal
         // forms and the stack_alloc builtin. Non-literal STR_PTR /

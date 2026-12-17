@@ -277,6 +277,112 @@ impl<'c> Driver<'c> {
         Ok(())
     }
 
+    /// region-p3 58457 (S3): `region_promote(x)` deep copy.
+    /// Routes through `gen_deep_clone_value` (array / tuple /
+    /// shallow-struct arms; the String / Vec / GrowVec arms
+    /// keep their existing fragment-backed loud stop). When
+    /// the dispatcher declines, a plain-copyable aggregate
+    /// (no owned heap in its closure) gets a shell copy so
+    /// the result never aliases the source allocation; a
+    /// Copy-derive struct goes through `gen_copy_value`;
+    /// anything else (enum / Option / Result heap payloads —
+    /// SAB has no enum table yet, SAB-D27) stops loudly.
+    /// The checker (SLA-REGION-102) has already rejected
+    /// banned closures, so every type here has a defined
+    /// deep copy in the language semantics.
+    pub(crate) fn gen_promote_clone_value(
+        &mut self,
+        source: u32,
+        ty: &Type,
+    ) -> Result<u32> {
+        if let Some(cloned) = self.gen_deep_clone_value(source, ty)? {
+            return Ok(cloned);
+        }
+        if self.promote_type_is_plain(ty, 0) {
+            return match ty {
+                Type::UserDefined(_) | Type::Array(_) | Type::Tuple(_) => {
+                    self.gen_promote_shell_copy(source, ty)
+                }
+                _ => Ok(source),
+            };
+        }
+        let mut layouts = LayoutAdapter::new(self.check);
+        if layouts.struct_decl_for_type(ty).is_some() {
+            return self.gen_copy_value(source, ty);
+        }
+        Err(unsupported(
+            &format!(
+                "region_promote deep copy of `{}` (SAB enum/Option/Result clone arm)",
+                sla_lowering::abi_type_string(ty)
+            ),
+            "region-p3 58457 (S3) promote lowering",
+            "genDeepCloneValue 7663",
+        ))
+    }
+
+    /// No owned heap anywhere in the type closure: a word
+    /// copy is the deep copy. User enums are not plain here
+    /// (SAB has no enum table to inspect payloads, SAB-D27);
+    /// Option / Result payloads are inspected through their
+    /// generics.
+    fn promote_type_is_plain(&mut self, ty: &Type, depth: usize) -> bool {
+        if depth > 8 {
+            return false;
+        }
+        match ty {
+            Type::Primitive(_) => true,
+            Type::Array(arr) => self.promote_type_is_plain(&arr.elem, depth + 1),
+            Type::Tuple(tuple) => tuple
+                .elems
+                .iter()
+                .all(|e| self.promote_type_is_plain(e, depth + 1)),
+            Type::UserDefined(ud) => {
+                if matches!(
+                    ud.name.as_str(),
+                    "String" | "Vec" | "GrowVec" | "Box" | "Rc" | "Arc"
+                ) {
+                    return false;
+                }
+                if ud.name == "Option" || ud.name == "Result" {
+                    return ud
+                        .generics
+                        .iter()
+                        .all(|g| self.promote_type_is_plain(g, depth + 1));
+                }
+                let mut layouts = LayoutAdapter::new(self.check);
+                match layouts.struct_decl_for_type(ty) {
+                    Some(decl) => {
+                        !decl.is_opaque
+                            && !decl.is_union
+                            && decl
+                                .fields
+                                .iter()
+                                .all(|f| self.promote_type_is_plain(&f.ty, depth + 1))
+                    }
+                    None => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// Fresh allocation with the source's words copied over
+    /// (plain aggregates only: no owned heap to duplicate).
+    fn gen_promote_shell_copy(&mut self, source: u32, ty: &Type) -> Result<u32> {
+        let size = layout::type_size(ty).max(8);
+        let dst = self.b().new_tmp();
+        self.emit_alloc(dst, size);
+        let mut offset = 0usize;
+        while offset < size {
+            let word = self.b().new_tmp();
+            self.emit_load(word, source, offset, crate::ir::PrimType::U64);
+            self.emit_store(dst, offset, word, crate::ir::PrimType::U64);
+            self.emit_consumed_marker(word);
+            offset += 8;
+        }
+        Ok(dst)
+    }
+
     /// Zig `storeArrayValueIntoStructField` (22202). The bulk
     /// path (`arr.len > 32`, sab_codegen.zig:25 threshold) emits
     /// one `@sa_mem_copy_nonoverlapping` call body over the whole

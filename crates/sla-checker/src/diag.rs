@@ -122,6 +122,12 @@ pub enum ErrorKind {
     RegionReturnTie,
     RegionCallEscape,
     RegionStaticTie,
+    // region-p3 58457 (S3): `region_promote` gates
+    // (SLA-REGION-101..104), design §3.2.
+    RegionPromoteNoDomain,
+    RegionPromoteBanned,
+    RegionPromoteBorrowSource,
+    RegionPromoteDirection,
 }
 
 impl ErrorKind {
@@ -192,6 +198,12 @@ impl ErrorKind {
             ErrorKind::RegionReturnTie => "RegionReturnTie",
             ErrorKind::RegionCallEscape => "RegionCallEscape",
             ErrorKind::RegionStaticTie => "RegionStaticTie",
+            ErrorKind::RegionPromoteNoDomain => "RegionPromoteNoDomain",
+            ErrorKind::RegionPromoteBanned => "RegionPromoteBanned",
+            ErrorKind::RegionPromoteBorrowSource => {
+                "RegionPromoteBorrowSource"
+            }
+            ErrorKind::RegionPromoteDirection => "RegionPromoteDirection",
         }
     }
 }

@@ -51,10 +51,89 @@ pub struct ArenaFrame {
     /// Bindings defined in this domain whose value is a closure that
     /// captured one of this domain's roots (escape via return).
     pub tainted_closures: Vec<String>,
+    /// region-p3 58457 (S3): root definition lines, parallel to
+    /// `roots` entries as (name, line); line 0 when the defining
+    /// value carries no line. Feeds the SLA-REGION-102 root-def
+    /// point.
+    pub root_lines: Vec<(String, u32)>,
+    /// region-p3 58457 (S3): bindings defined in this frame
+    /// whose value is a `region_promote` result (design §3).
+    pub promoted: Vec<PromotedBinding>,
+}
+
+/// region-p3 58457 (S3): one promoted binding's domain record.
+/// `target` is the arena-stack index of the domain the value
+/// now belongs to (`None` = the ordinary domain); `def_index`
+/// is the stack index of the frame the binding was defined in.
+#[derive(Clone)]
+pub struct PromotedBinding {
+    pub name: String,
+    pub target: Option<usize>,
+    pub call_line: u32,
+    pub def_index: usize,
+}
+
+/// region-p3 58457 (S3): the promote verdict handed from the
+/// call check (inside `check_expr`) to `arena_on_let` (after
+/// the binding is defined). A stack: nested promotes push
+/// inner-first; the consumer takes the top and clears the
+/// rest, and frame pop clears leftovers (return-position
+/// promotes never reach a let).
+#[derive(Clone, Copy)]
+pub struct PendingPromote {
+    pub target: Option<usize>,
+    pub call_line: u32,
 }
 
 thread_local! {
     static ARENA_STACK: RefCell<Vec<ArenaFrame>> = const { RefCell::new(Vec::new()) };
+    static PENDING_PROMOTE: RefCell<Vec<PendingPromote>> = const { RefCell::new(Vec::new()) };
+}
+
+/// region-p3 58457 (S3): record a checked promote's target
+/// domain for the enclosing let / return gate.
+pub fn push_pending_promote(target: Option<usize>, call_line: u32) {
+    PENDING_PROMOTE.with(|p| p.borrow_mut().push(PendingPromote { target, call_line }));
+}
+
+/// region-p3 58457 (S3): the innermost pending promote's
+/// target (`Some(None)` = ordinary domain), if any.
+pub fn pending_promote_target() -> Option<Option<usize>> {
+    PENDING_PROMOTE.with(|p| p.borrow().last().map(|pp| pp.target))
+}
+
+fn take_pending_promote() -> Option<PendingPromote> {
+    PENDING_PROMOTE.with(|p| {
+        let mut v = p.borrow_mut();
+        let top = v.pop();
+        v.clear();
+        top
+    })
+}
+
+fn clear_pending_promote() {
+    PENDING_PROMOTE.with(|p| p.borrow_mut().clear());
+}
+
+/// region-p3 58457 (S3): best-effort source line of a value
+/// node (0 when the form carries none; points skip line 0).
+pub fn value_line(node: &Node) -> u32 {
+    match node {
+        Node::CallExpr(call) => call.line,
+        Node::MoveExpr(m) => value_line(&m.expr),
+        Node::CastExpr(c) => value_line(&c.expr),
+        Node::TryExpr(t) => value_line(&t.expr),
+        _ => 0,
+    }
+}
+
+/// region-p3 58457 (S3): is this call the `region_promote`
+/// operator (bare-name form; the checker claims it in the
+/// name-special block, so a user function cannot shadow it)?
+pub fn is_region_promote_call(call: &CallExpr) -> bool {
+    call.func_name == "region_promote"
+        && call.associated_target.is_none()
+        && call.callee.is_none()
 }
 
 /// Push a domain whose roots live in scope frame `frame`
@@ -65,12 +144,15 @@ pub fn push_arena_frame(frame: usize) {
             frame,
             roots: Vec::new(),
             tainted_closures: Vec::new(),
+            root_lines: Vec::new(),
+            promoted: Vec::new(),
         })
     });
 }
 
 /// Pop the innermost domain.
 pub fn pop_arena_frame() {
+    clear_pending_promote();
     with_stack(|s| {
         s.pop();
     });
@@ -143,6 +225,29 @@ impl Checker {
             },
             _ => None,
         };
+        // region-p3 58457 (S3): a move of a promoted binding.
+        // Into a deeper frame than the one that defined it the
+        // direction is wrong (SLA-REGION-104, design §3.2);
+        // in the defining frame it is a rename and the
+        // promotion record transfers to the new name.
+        if let Some(src) = move_src {
+            if let Some(p) = self.promoted_binding(src) {
+                let current = with_stack(|s| s.len() - 1);
+                if current > p.def_index {
+                    return Err(Diagnostic::marked(
+                        ErrorKind::RegionPromoteDirection,
+                        "SLA-REGION-104",
+                        format!(
+                            "SLA-REGION-104: promoted value `{src}` is moved back into an inner arena domain; fix: keep the promoted value in its target domain or promote it again at the outer level"
+                        ),
+                    )
+                    .with_point("promote", p.call_line)
+                    .with_point("move", value_line(value)));
+                }
+                self.register_promoted(name, p.target, p.call_line);
+                return Ok(());
+            }
+        }
         if let Some(src) = move_src {
             if !self.is_current_root(src) {
                 if let Some(t) = self.lookup_ty(src) {
@@ -156,6 +261,19 @@ impl Checker {
                             ),
                         ));
                     }
+                }
+            }
+        }
+        // region-p3 58457 (S3): a promote result binding lives
+        // in its TARGET domain, not the defining one: register
+        // the promotion (and, for an arena target, root
+        // membership in that frame) instead of the generic
+        // root registration below.
+        if let Node::CallExpr(call) = value {
+            if is_region_promote_call(call) {
+                if let Some(p) = take_pending_promote() {
+                    self.register_promoted(name, p.target, p.call_line);
+                    return Ok(());
                 }
             }
         }
@@ -173,9 +291,11 @@ impl Checker {
                 self.arena_check_root_safe(name, ty)?;
             }
             let captured = self.expr_reaches_current_root(value);
+            let def_line = value_line(value);
             with_stack(|s| {
                 if let Some(f) = s.last_mut() {
                     f.roots.push(name.to_string());
+                    f.root_lines.push((name.to_string(), def_line));
                     if captured {
                         // Route 4 taint is about VALUES that can carry
                         // the capture out (closures): a plain aggregate
@@ -213,6 +333,165 @@ impl Checker {
         })
     }
 
+    /// region-p3 58457 (S3): number of live arena domains.
+    pub(crate) fn arena_stack_len(&self) -> usize {
+        with_stack(|s| s.len())
+    }
+
+    /// region-p3 58457 (S3): the promotion record of `name`,
+    /// searching innermost frame first.
+    pub(crate) fn promoted_binding(&self, name: &str) -> Option<PromotedBinding> {
+        with_stack(|s| {
+            s.iter().rev().find_map(|f| {
+                f.promoted.iter().rev().find(|p| p.name == name).cloned()
+            })
+        })
+    }
+
+    /// region-p3 58457 (S3): `Some(k)` when `name` is a
+    /// promoted binding whose value still belongs to arena
+    /// domain `k` (escaping it is an arena escape).
+    pub(crate) fn promoted_arena_target(&self, name: &str) -> Option<usize> {
+        self.promoted_binding(name).and_then(|p| p.target)
+    }
+
+    /// region-p3 58457 (S3): definition line of root `name`
+    /// (0 when unknown).
+    pub(crate) fn root_def_line(&self, name: &str) -> u32 {
+        with_stack(|s| {
+            s.iter().rev().find_map(|f| {
+                f.root_lines
+                    .iter()
+                    .rev()
+                    .find(|(n, _)| n == name)
+                    .map(|(_, l)| *l)
+            })
+        })
+        .unwrap_or(0)
+    }
+
+    /// region-p3 58457 (S3): register `name` (just defined in
+    /// the innermost frame) as a promote result living in
+    /// `target` domain; an arena target also gains root
+    /// membership in that frame.
+    fn register_promoted(&self, name: &str, target: Option<usize>, call_line: u32) {
+        with_stack(|s| {
+            let def_index = s.len() - 1;
+            if let Some(f) = s.last_mut() {
+                f.promoted.push(PromotedBinding {
+                    name: name.to_string(),
+                    target,
+                    call_line,
+                    def_index,
+                });
+            }
+            if let Some(k) = target {
+                if let Some(f) = s.get_mut(k) {
+                    f.roots.push(name.to_string());
+                    f.root_lines.push((name.to_string(), call_line));
+                }
+            }
+        });
+    }
+
+    /// region-p3 58457 (S3): does `expr` reach a promoted
+    /// binding that still belongs to an arena domain?
+    pub fn expr_reaches_promoted_arena(&self, expr: &Node) -> bool {
+        match expr {
+            Node::Identifier(name) => self.promoted_arena_target(name).is_some(),
+            Node::MoveExpr(m) => self.expr_reaches_promoted_arena(&m.expr),
+            Node::CastExpr(c) => self.expr_reaches_promoted_arena(&c.expr),
+            Node::TryExpr(t) => self.expr_reaches_promoted_arena(&t.expr),
+            Node::FieldExpr(f) => self.expr_reaches_promoted_arena(&f.expr),
+            Node::IndexExpr(i) => self.expr_reaches_promoted_arena(&i.target),
+            Node::StructLiteral(lit) => lit
+                .fields
+                .iter()
+                .any(|f| self.expr_reaches_promoted_arena(&f.value)),
+            Node::EnumLiteral(lit) => lit
+                .fields
+                .iter()
+                .any(|f| self.expr_reaches_promoted_arena(&f.value)),
+            Node::TupleLiteral(lit) => lit
+                .elements
+                .iter()
+                .any(|e| self.expr_reaches_promoted_arena(e)),
+            Node::ArrayLiteral(lit) => lit
+                .elements
+                .iter()
+                .any(|e| self.expr_reaches_promoted_arena(e)),
+            _ => false,
+        }
+    }
+
+    /// region-p3 58457 (S3): the outermost `region_promote`
+    /// call inside `expr`, if any (return-position promote
+    /// results are judged by their target domain).
+    fn find_promote_call<'n>(&self, expr: &'n Node) -> Option<&'n CallExpr> {
+        match expr {
+            Node::CallExpr(call) => {
+                if is_region_promote_call(call) {
+                    Some(call)
+                } else {
+                    call.args.iter().find_map(|a| self.find_promote_call(a))
+                }
+            }
+            Node::MoveExpr(m) => self.find_promote_call(&m.expr),
+            Node::CastExpr(c) => self.find_promote_call(&c.expr),
+            Node::TryExpr(t) => self.find_promote_call(&t.expr),
+            Node::FieldExpr(f) => self.find_promote_call(&f.expr),
+            Node::IndexExpr(i) => self.find_promote_call(&i.target),
+            Node::StructLiteral(lit) => lit
+                .fields
+                .iter()
+                .find_map(|f| self.find_promote_call(&f.value)),
+            Node::EnumLiteral(lit) => lit
+                .fields
+                .iter()
+                .find_map(|f| self.find_promote_call(&f.value)),
+            Node::TupleLiteral(lit) => lit
+                .elements
+                .iter()
+                .find_map(|e| self.find_promote_call(e)),
+            Node::ArrayLiteral(lit) => lit
+                .elements
+                .iter()
+                .find_map(|e| self.find_promote_call(e)),
+            _ => None,
+        }
+    }
+
+    /// region-p3 58457 (S3): static source-domain derivation
+    /// for a promote argument, mirroring
+    /// `classify_promote_source` without its diagnostics
+    /// (the return gate runs before the value is typed).
+    /// `None` = not an owned root / owned temporary shape.
+    pub(crate) fn promote_source_domain(&self, arg: &Node) -> Option<usize> {
+        match arg {
+            Node::Identifier(name) => self.arena_root_domain(name),
+            Node::MoveExpr(m) => self.promote_source_domain(&m.expr),
+            Node::CastExpr(c) => self.promote_source_domain(&c.expr),
+            Node::TryExpr(t) => self.promote_source_domain(&t.expr),
+            Node::BorrowExpr(_)
+            | Node::FieldExpr(_)
+            | Node::IndexExpr(_)
+            | Node::DerefExpr(_)
+            | Node::ClosureLiteral(_) => None,
+            Node::CallExpr(inner) if is_region_promote_call(inner) => {
+                let domain = inner
+                    .args
+                    .first()
+                    .and_then(|a| self.promote_source_domain(a))?;
+                if domain == 0 {
+                    None
+                } else {
+                    Some(domain - 1)
+                }
+            }
+            _ => Some(self.arena_stack_len() - 1),
+        }
+    }
+
     /// ArenaUnsafe gate: the root type's closure must stay inside the
     /// flat value world (design 2.2 / 2.4).
     fn arena_check_root_safe(&mut self, name: &str, ty: &Type) -> CheckResult<()> {
@@ -235,7 +514,7 @@ impl Checker {
     /// NOT cut for reachability (a recursive type is unsafe iff any
     /// unfolding reaches a banned leaf), so a name is only skipped
     /// after its full expansion found nothing.
-    fn type_closure_banned(
+    pub(crate) fn type_closure_banned(
         &mut self,
         ty: &Type,
         visiting: &mut HashSet<String>,
@@ -460,6 +739,30 @@ impl Checker {
                     "ArenaEscape: returning an arena-owned value moves it out of its arena domain; clone it out explicitly".to_string(),
                 ));
             }
+            // region-p3 58457 (S3): a promoted value that still
+            // belongs to an outer arena domain escapes that
+            // domain by returning; a promote result in return
+            // position is judged by its pending target domain.
+            if self.expr_reaches_promoted_arena(v) {
+                return Err(err(
+                    ErrorKind::ArenaEscape,
+                    "ArenaEscape: returning a promoted value that still belongs to an outer arena domain moves it out of that domain; promote it again to the ordinary domain".to_string(),
+                ));
+            }
+            // The return gate runs before the value is
+            // checked, so the promote target is derived
+            // statically from the source's domain (the call
+            // check re-judges 101-103 when the value is typed).
+            if let Some(call) = self.find_promote_call(v) {
+                if let Some(domain) = call.args.first().and_then(|a| self.promote_source_domain(a)) {
+                    if domain > 0 {
+                        return Err(err(
+                            ErrorKind::ArenaEscape,
+                            "ArenaEscape: returning a value promoted only to an outer arena domain moves it out of that domain; promote it again to the ordinary domain".to_string(),
+                        ));
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -475,11 +778,40 @@ impl Checker {
             return Ok(());
         }
         if let Node::Identifier(name) = target {
+            // region-p3 58457 (S3): storing a promoted value
+            // into a deeper domain's root is SLA-REGION-104;
+            // storing one that still belongs to an arena
+            // domain into an outer place is an escape.
+            if let Node::Identifier(src) = value {
+                if let Some(p) = self.promoted_binding(src) {
+                    if let Some(t_idx) = self.arena_root_domain(name) {
+                        if t_idx > p.def_index {
+                            return Err(Diagnostic::marked(
+                                ErrorKind::RegionPromoteDirection,
+                                "SLA-REGION-104",
+                                format!(
+                                    "SLA-REGION-104: promoted value `{src}` is stored back into an inner arena domain; fix: keep the promoted value in its target domain or promote it again at the outer level"
+                                ),
+                            )
+                            .with_point("promote", p.call_line)
+                            .with_point("move", value_line(value)));
+                        }
+                    }
+                }
+            }
             if !self.is_current_root(name) && self.expr_reaches_current_root(value) {
                 return Err(err(
                     ErrorKind::ArenaEscape,
                     format!(
                         "ArenaEscape: storing an arena-owned value into outer-domain place `{name}` moves it out of its arena domain"
+                    ),
+                ));
+            }
+            if !self.is_current_root(name) && self.expr_reaches_promoted_arena(value) {
+                return Err(err(
+                    ErrorKind::ArenaEscape,
+                    format!(
+                        "ArenaEscape: storing a promoted value that still belongs to an arena domain into outer-domain place `{name}` moves it out of that domain"
                     ),
                 ));
             }
@@ -518,6 +850,15 @@ impl Checker {
                         "ArenaGoroutine: passing an arena-owned value to a spawned function crosses the goroutine boundary; clone it out first".to_string(),
                     ));
                 }
+                // region-p3 58457 (S3): a promoted value still
+                // owned by an arena domain crosses the same
+                // boundary.
+                if self.expr_reaches_promoted_arena(a) {
+                    return Err(err(
+                        ErrorKind::ArenaGoroutine,
+                        "ArenaGoroutine: passing a promoted value that still belongs to an arena domain to a spawned function crosses the goroutine boundary; promote it to the ordinary domain first".to_string(),
+                    ));
+                }
             }
             return Ok(());
         }
@@ -540,6 +881,15 @@ impl Checker {
                                 return Err(err(
                                     ErrorKind::ArenaGoroutine,
                                     "ArenaGoroutine: sending an arena-owned value on a channel crosses the goroutine boundary; clone it out first".to_string(),
+                                ));
+                            }
+                            // region-p3 58457 (S3): promoted
+                            // values still in an arena domain
+                            // cross the same boundary.
+                            if self.expr_reaches_promoted_arena(a) {
+                                return Err(err(
+                                    ErrorKind::ArenaGoroutine,
+                                    "ArenaGoroutine: sending a promoted value that still belongs to an arena domain on a channel crosses the goroutine boundary; promote it to the ordinary domain first".to_string(),
                                 ));
                             }
                         }
@@ -580,6 +930,18 @@ impl Checker {
                         ErrorKind::ArenaEscape,
                         format!(
                             "ArenaEscape: passing arena-owned value `{name}` by value to `{}` moves it out of its arena domain; pass a borrow or clone it",
+                            call.func_name
+                        ),
+                    ));
+                }
+                // region-p3 58457 (S3): a promoted value still
+                // owned by an arena domain escapes it the same
+                // way.
+                if self.promoted_arena_target(name).is_some() {
+                    return Err(err(
+                        ErrorKind::ArenaEscape,
+                        format!(
+                            "ArenaEscape: passing promoted value `{name}` by value to `{}` moves it out of the arena domain it still belongs to; pass a borrow or promote it to the ordinary domain",
                             call.func_name
                         ),
                     ));
@@ -682,7 +1044,11 @@ impl Checker {
         };
         for (idx, a) in call.args.iter().enumerate() {
             if let Node::Identifier(name) = a {
-                if !self.is_current_root(name) {
+                // region-p3 58457 (S3): promoted values still
+                // owned by an arena domain ride the same
+                // signature-based route 3.
+                let promoted_arena = self.promoted_arena_target(name).is_some();
+                if !self.is_current_root(name) && !promoted_arena {
                     continue;
                 }
                 let Some((is_borrow, _is_move, pty)) = params.get(idx) else {

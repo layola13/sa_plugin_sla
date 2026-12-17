@@ -378,3 +378,196 @@ fn extern_contract_region_ties_call_site() {
     assert_eq!(err.kind, ErrorKind::RegionCallEscape, "{err:?}");
     assert_eq!(err.marker, Some("SLA-REGION-004"), "{err:?}");
 }
+
+// -- S3: region_promote (design §3, probes P1-P6 + X2) ----------------------
+
+fn expect_kind(source: &str, kind: ErrorKind) -> Diagnostic {
+    let err = check_source(source).expect_err("source must fail check");
+    assert_eq!(err.kind, kind, "{err:?}");
+    err
+}
+
+#[test]
+fn promote_return_is_legal() {
+    // Probe P1: the promoted value may be returned.
+    expect_ok(
+        "fn ok_promote() -> Vec<String> {\n    arena {\n        let v: Vec<String> = Vec::new();\n        v.push(format(\"x\"));\n        return region_promote(v);\n    }\n}\n",
+    );
+}
+
+#[test]
+fn promote_binding_return_is_legal() {
+    expect_ok(
+        "fn ok_promote() -> Vec<String> {\n    arena {\n        let v: Vec<String> = Vec::new();\n        let w = region_promote(v);\n        return w;\n    }\n}\n",
+    );
+}
+
+#[test]
+fn promote_stored_out_is_legal() {
+    expect_ok(
+        "fn ok_promote() -> Vec<String> {\n    let out: Vec<String> = Vec::new();\n    arena {\n        let v: Vec<String> = Vec::new();\n        out = region_promote(v);\n    }\n    return out;\n}\n",
+    );
+}
+
+#[test]
+fn promote_nested_two_levels_is_legal() {
+    // Probe P4: two promotes lift inner -> outer -> ordinary.
+    expect_ok(
+        "fn ok_promote_nested() -> Vec<String> {\n    arena {\n        arena {\n            let v: Vec<String> = Vec::new();\n            let mid = region_promote(v);\n            return region_promote(mid);\n        }\n    }\n}\n",
+    );
+}
+
+#[test]
+fn promote_once_from_nested_return_escapes() {
+    // One promote from the inner domain lands in the outer
+    // arena domain; returning it escapes that domain.
+    expect_kind(
+        "fn bad() -> Vec<String> {\n    arena {\n        arena {\n            let v: Vec<String> = Vec::new();\n            return region_promote(v);\n        }\n    }\n}\n",
+        ErrorKind::ArenaEscape,
+    );
+}
+
+#[test]
+fn promote_banned_temporary_is_102() {
+    // Probe P2 (temporary form): the type closure reaches a
+    // banned class; no root exists, so the call-site point
+    // stands alone.
+    let err = expect_region(
+        "struct Holder { b: Box<i32> }\nfn bad() -> i32 {\n    arena {\n        let w = region_promote(Holder { b: Box::new(1) });\n    }\n    return 0;\n}\n",
+        ErrorKind::RegionPromoteBanned,
+        "SLA-REGION-102",
+    );
+    assert_eq!(err.points.len(), 1, "{err:?}");
+    assert_eq!(err.points[0].role, "call-site");
+}
+
+#[test]
+fn promote_banned_root_is_arena_unsafe_first() {
+    // Probe P2 (root form): the root gate rejects a banned
+    // root at its defining let, before promote runs.
+    expect_kind(
+        "fn bad() -> i32 {\n    arena {\n        let m: HashMap<String, i32> = HashMap::new();\n        let w = region_promote(m);\n    }\n    return 0;\n}\n",
+        ErrorKind::ArenaUnsafe,
+    );
+}
+
+#[test]
+fn promote_borrow_source_is_103() {
+    // Probe P3.
+    let err = expect_region(
+        "fn bad() -> i32 {\n    arena {\n        let v: Vec<String> = Vec::new();\n        let w = region_promote(&v);\n    }\n    return 0;\n}\n",
+        ErrorKind::RegionPromoteBorrowSource,
+        "SLA-REGION-103",
+    );
+    assert_eq!(err.points.len(), 1, "{err:?}");
+    assert_eq!(err.points[0].role, "call-site");
+}
+
+#[test]
+fn promote_ordinary_source_is_103() {
+    expect_region(
+        "fn bad() -> i32 {\n    let v: Vec<String> = Vec::new();\n    arena {\n        let w = region_promote(v);\n    }\n    return 0;\n}\n",
+        ErrorKind::RegionPromoteBorrowSource,
+        "SLA-REGION-103",
+    );
+}
+
+#[test]
+fn promote_source_reuse_is_use_after_move() {
+    // Probe P5: promote consumes the source binding.
+    expect_kind(
+        "fn bad() -> i32 {\n    arena {\n        let v: Vec<String> = Vec::new();\n        let w = region_promote(v);\n        let n = len(v);\n    }\n    return 0;\n}\n",
+        ErrorKind::UseAfterMove,
+    );
+}
+
+#[test]
+fn promote_outside_arena_is_101() {
+    // Probe P6.
+    let err = expect_region(
+        "fn bad() -> i32 {\n    let v: Vec<String> = Vec::new();\n    let w = region_promote(v);\n    return 0;\n}\n",
+        ErrorKind::RegionPromoteNoDomain,
+        "SLA-REGION-101",
+    );
+    assert_eq!(err.points.len(), 1, "{err:?}");
+    assert_eq!(err.points[0].role, "call-site");
+    assert_eq!(err.points[0].line, 3);
+}
+
+#[test]
+fn promote_moved_back_in_is_104() {
+    let err = expect_region(
+        "fn bad() -> i32 {\n    arena {\n        let v: Vec<String> = Vec::new();\n        let w = region_promote(v);\n        arena {\n            let x = w;\n        }\n    }\n    return 0;\n}\n",
+        ErrorKind::RegionPromoteDirection,
+        "SLA-REGION-104",
+    );
+    assert_eq!(err.points[0].role, "promote");
+    assert_eq!(err.points[0].line, 4);
+}
+
+#[test]
+fn promote_stored_back_in_is_104() {
+    expect_region(
+        "fn bad() -> i32 {\n    arena {\n        let v: Vec<String> = Vec::new();\n        let w = region_promote(v);\n        arena {\n            let u: Vec<String> = Vec::new();\n            u = w;\n        }\n    }\n    return 0;\n}\n",
+        ErrorKind::RegionPromoteDirection,
+        "SLA-REGION-104",
+    );
+}
+
+#[test]
+fn promote_rename_transfer_is_legal() {
+    // A same-frame rename carries the promotion with it.
+    expect_ok(
+        "fn ok() -> Vec<String> {\n    arena {\n        let v: Vec<String> = Vec::new();\n        let w = region_promote(v);\n        let x = w;\n        return x;\n    }\n}\n",
+    );
+}
+
+#[test]
+fn promote_to_outer_arena_stored_out_escapes() {
+    expect_kind(
+        "fn bad() -> i32 {\n    let out: Vec<String> = Vec::new();\n    arena {\n        arena {\n            let v: Vec<String> = Vec::new();\n            let w = region_promote(v);\n            out = w;\n        }\n    }\n    return 0;\n}\n",
+        ErrorKind::ArenaEscape,
+    );
+}
+
+#[test]
+fn promote_after_region_contract_is_legal() {
+    // Probe X2: a borrow tied by @region to a promoted
+    // value follows the promoted (outer) domain.
+    expect_ok(
+        "@region(a)\nfn first(a: &Vec<String>) -> &String {\n    return &a[0];\n}\nfn arena_promoted() -> Vec<String> {\n    arena {\n        let v: Vec<String> = Vec::new();\n        v.push(format(\"x\"));\n        return region_promote(v);\n    }\n}\nfn ok_after_promote() -> i32 {\n    let w = arena_promoted();\n    let s = first(&w);\n    if len(s) != 1 { return 1; };\n    return 0;\n}\n",
+    );
+}
+
+#[test]
+fn promote_struct_and_option_are_legal() {
+    expect_ok(
+        "struct Pair { s: String }\nfn ok_pair() -> Pair {\n    arena {\n        let p: Pair = Pair { s: format(\"x\") };\n        return region_promote(p);\n    }\n}\nfn ok_opt() -> Option<String> {\n    arena {\n        let o: Option<String> = Some(format(\"x\"));\n        return region_promote(o);\n    }\n}\n",
+    );
+}
+
+#[test]
+fn promote_scalar_is_legal() {
+    expect_ok(
+        "fn ok() -> i32 {\n    arena {\n        let n: i32 = 3;\n        let m = region_promote(n);\n        if m != 3 { return 1; };\n        return 0;\n    }\n}\n",
+    );
+}
+
+#[test]
+fn promote_arity_is_invalid_args() {
+    expect_kind(
+        "fn bad() -> i32 {\n    arena {\n        let v: Vec<String> = Vec::new();\n        let w = region_promote(v, v);\n    }\n    return 0;\n}\n",
+        ErrorKind::InvalidArgsCount,
+    );
+}
+
+#[test]
+fn promote_name_cannot_be_shadowed() {
+    // The builtin arm wins over a user function of the same
+    // name (name-special block discipline).
+    expect_region(
+        "fn region_promote(x: i32) -> i32 { return x; }\nfn f() -> i32 { return region_promote(1); }\n",
+        ErrorKind::RegionPromoteNoDomain,
+        "SLA-REGION-101",
+    );
+}

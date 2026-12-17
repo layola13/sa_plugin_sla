@@ -108,3 +108,26 @@ fn sai_frozen_return_write_002() {
     assert_eq!(err.kind, ErrorKind::FrozenWrite, "{err:?}");
     assert_eq!(err.marker, Some("SLA-FROZEN-002"), "{err:?}");
 }
+
+
+// -- S3 differential (muse 59368): R1 param-root exemption ------------------
+
+#[test]
+fn r1_return_param_aggregate_is_ok() {
+    // Corpus test_error_arena_borrow_field shape: returning a
+    // parameter aggregate carrying a borrow is sound — the
+    // carried borrow targets caller data.
+    expect_ok(
+        "struct W {\n    r: &Vec<u8>,\n}\nfn id(w: W) -> W {\n    return w;\n}\nfn ok() -> i32 {\n    return 0;\n}\n",
+    );
+}
+
+#[test]
+fn r1_return_shadowed_param_name_local_borrow_is_rejected() {
+    // A local shadowing the parameter name still dangles: its
+    // holder place roots at the local Vec, not at the parameter.
+    expect_kind(
+        "struct W {\n    r: &String,\n}\nfn bad(w: W) -> W {\n    let v: Vec<String> = Vec::new();\n    v.push(format(\"x\"));\n    {\n        let w = W { r: &v[0] };\n        return w;\n    }\n}\n",
+        ErrorKind::BorrowConflict,
+    );
+}

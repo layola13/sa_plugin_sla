@@ -520,6 +520,22 @@ impl Checker {
                 if self.scopes.frame_of(&place.root) == Some(0) {
                     continue;
                 }
+                // S3 differential (muse 59368): a parameter root is
+                // caller-owned — a borrow a parameter aggregate
+                // carries targets caller data, so returning it
+                // cannot dangle from this frame (same premise as
+                // region_root_is_param in check_region.rs). Without
+                // this, returning a parameter aggregate was
+                // rejected where pre-P1 reported the arena-side
+                // ArenaUnsafe (corpus test_error_arena_borrow_field).
+                if self
+                    .current_func
+                    .as_ref()
+                    .map(|f| f.params.iter().any(|p| p.name == place.root))
+                    .unwrap_or(false)
+                {
+                    continue;
+                }
                 if matches!(rty, Type::Pointer(_))
                     && place.segs.first().map(|s| s.as_str()) == Some("@")
                 {

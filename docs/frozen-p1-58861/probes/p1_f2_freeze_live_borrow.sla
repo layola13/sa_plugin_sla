@@ -1,0 +1,28 @@
+// SPEC-ONLY (P1 58861, not wired into harness yet)
+// expect: SLA-FROZEN-001 (FreezeWithLiveBorrow), two points:
+//   freeze line + the borrower's let line.
+// Design: 2.2 zero-alias gate - a live place borrow overlapping the
+// freeze source rejects. Three shapes: field borrow (field_borrows
+// ledger), call-produced view (origin_views), @region-tied view.
+// Diff role: new-feature gate (negative). Turns green: S1.
+
+fn bad_field_borrow() -> i64 {
+    let v: Vec<String> = Vec::new();
+    v.push(format("x"));
+    let r = &v[0];
+    let f = freeze(^v);
+    return r.len();
+}
+
+@region(a)
+fn first(a: &Vec<String>) -> &String {
+    return &a[0];
+}
+
+fn bad_region_view() -> i64 {
+    let v: Vec<String> = Vec::new();
+    v.push(format("x"));
+    let s = first(&v);
+    let f = freeze(^v);
+    return s.len();
+}

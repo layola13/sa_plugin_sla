@@ -1,0 +1,25 @@
+// SPEC-ONLY (P1 58861, not wired into harness yet)
+// expect: SLA-FROZEN-001 (FreezeWithLiveBorrow), two points:
+//   freeze line + the closure let's line.
+// Design: 2.3 soundness probe - a live closure capturing a borrow
+// of the freeze source (direct &x form and indirect via a borrow
+// binding) is a live alias; the zero-alias gate must see closure
+// captures (audit item: captures do not enter field_borrows today).
+// Diff role: new-feature gate (negative, soundness). Turns green: S1.
+
+fn bad_closure_capture() -> i64 {
+    let v: Vec<String> = Vec::new();
+    v.push(format("x"));
+    let c = || v[0].len();
+    let f = freeze(^v);
+    return c();
+}
+
+fn bad_indirect_capture() -> i64 {
+    let v: Vec<String> = Vec::new();
+    v.push(format("x"));
+    let r = &v[0];
+    let c = || r.len();
+    let f = freeze(^v);
+    return c();
+}

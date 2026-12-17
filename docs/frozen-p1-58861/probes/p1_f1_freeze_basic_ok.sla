@@ -1,0 +1,20 @@
+// SPEC-ONLY (P1 58861, not wired into harness yet)
+// expect: pass
+// Design: 2.1/3.1/3.3 - freeze consumes a unique value with zero live
+// borrows; the frozen result reads through projections (field, element,
+// payload) and copies freely (non-affine); two copies read consistently.
+// Diff role: new-feature gate. Turns green: S1 (gate) + S2 (projection).
+struct Config {
+    table: Vec<String>,
+    limit: i64,
+}
+
+fn ok_freeze_basic() -> i64 {
+    let c0: Config = Config { table: Vec::new(), limit: 3 };
+    c0.table.push(format("a"));
+    c0.table.push(format("b"));
+    let cfg = freeze(^c0);
+    let copy = cfg;
+    let n = cfg.table.len() + copy.table.len() + cfg.limit;
+    return n;
+}

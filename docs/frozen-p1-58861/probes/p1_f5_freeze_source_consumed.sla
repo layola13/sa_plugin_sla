@@ -1,0 +1,12 @@
+// SPEC-ONLY (P1 58861, not wired into harness yet)
+// expect: UseAfterMove (existing diagnostic)
+// Design: 2.1 consumption semantics - freeze consumes the unique
+// source binding (consume_binding, promote precedent); any later
+// use of the source rejects.
+// Diff role: new-feature gate (negative). Turns green: S1.
+
+fn bad_source_reuse() -> i64 {
+    let v: Vec<String> = Vec::new();
+    let f = freeze(^v);
+    return v.len();
+}

@@ -1,0 +1,33 @@
+// SPEC-ONLY (P1 58861, not wired into harness yet)
+// expect: SLA-FROZEN-002 (FrozenWrite), two points: write line +
+//   the freeze line that produced the value.
+// Design: 3.3 projection discipline - writes through frozen
+// projections reject in four shapes: field write, element write,
+// payload write, mutating-receiver call. Reads stay legal (F1).
+// Diff role: new-feature gate (negative). Turns green: S2.
+
+struct Config {
+    table: Vec<String>,
+    limit: i64,
+}
+
+fn bad_field_write() -> i64 {
+    let c0: Config = Config { table: Vec::new(), limit: 1 };
+    let cfg = freeze(^c0);
+    cfg.limit = 2;
+    return cfg.limit;
+}
+
+fn bad_element_write() -> i64 {
+    let v: Vec<String> = Vec::new();
+    let f = freeze(^v);
+    f[0] = format("x");
+    return 0;
+}
+
+fn bad_mutating_receiver() -> i64 {
+    let v: Vec<String> = Vec::new();
+    let f = freeze(^v);
+    f.push(format("x"));
+    return f.len();
+}

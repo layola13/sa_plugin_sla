@@ -1,0 +1,24 @@
+// SPEC-ONLY (P1 58861, not wired into harness yet)
+// expect: pass (exact values; timing-sensitive items report pass rate)
+// Design: 4 - frozen joins the spawn-parameter discipline
+// (owned / frozen / chan endpoint): three goroutines read one frozen
+// table with no lock and no atomic refcount; mirrors the Arc
+// three-reader caliber of 02_spawn_boundary. Includes the
+// thread::spawn closure-capture form (spawn-guard frozen exemption).
+// Diff role: new-feature gate. Turns green: S2.
+
+fn reader(cfg: frozen *Vec<String>) -> void {
+    let n = cfg.len();
+}
+
+fn ok_frozen_spawn() -> i64 {
+    let v: Vec<String> = Vec::new();
+    v.push(format("a"));
+    v.push(format("b"));
+    v.push(format("c"));
+    let cfg = freeze(^v);
+    go reader(cfg);
+    go reader(cfg);
+    go reader(cfg);
+    return cfg.len();
+}

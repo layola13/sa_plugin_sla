@@ -1,0 +1,28 @@
+// SPEC-ONLY (P1 58861, not wired into harness yet)
+// expect: SLA-FROZEN-001 for bad_container_alias; pass for
+//   ok_after_container_consumed.
+// Design: 2.3 soundness probe - a borrow stored as a container
+// element (Vec<&T> push) is a live alias of the freeze source
+// (audit item: element borrows do not register today); once the
+// container binding is consumed, the alias dies and freeze passes.
+// Diff role: new-feature gate (soundness). Turns green: S1.
+
+fn bad_container_alias() -> i64 {
+    let v: Vec<String> = Vec::new();
+    v.push(format("x"));
+    let refs: Vec<&String> = Vec::new();
+    refs.push(&v[0]);
+    let f = freeze(^v);
+    return refs[0].len();
+}
+
+fn ok_after_container_consumed() -> i64 {
+    let v: Vec<String> = Vec::new();
+    v.push(format("x"));
+    let refs: Vec<&String> = Vec::new();
+    refs.push(&v[0]);
+    let n = refs[0].len();
+    drop(^refs);
+    let f = freeze(^v);
+    return n + f.len();
+}

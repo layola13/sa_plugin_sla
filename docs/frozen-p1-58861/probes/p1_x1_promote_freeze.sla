@@ -1,0 +1,43 @@
+// SPEC-ONLY (P1 58861, not wired into harness yet)
+// expect: pass for ok_promote_freeze; SLA-FROZEN-003 for
+//   bad_freeze_arena_borrow; ArenaEscape for bad_frozen_escape.
+// Design: 2.5/4 combination point (P3-X1 promoted) - promote then
+// freeze is the zero-copy sharing finish: the promoted ordinary-
+// domain value freezes and crosses spawn legally. Freezing an
+// arena borrow directly rejects (source not owned; the zero-alias
+// gate applies to region borrows equally). A value frozen inside
+// an arena stays domain-bound: escaping it is still ArenaEscape.
+// Diff role: new-feature gate (combination). Turns green: S2.
+
+fn reader(cfg: frozen *Vec<String>) -> void {
+    let n = cfg.len();
+}
+
+fn ok_promote_freeze() -> i64 {
+    arena {
+        let v: Vec<String> = Vec::new();
+        v.push(format("a"));
+        let cfg = freeze(^region_promote(v));
+        go reader(cfg);
+        return cfg.len();
+    }
+}
+
+fn bad_freeze_arena_borrow() -> i64 {
+    arena {
+        let v: Vec<String> = Vec::new();
+        v.push(format("a"));
+        let r = &v;
+        let f = freeze(^r);
+        return f.len();
+    }
+}
+
+fn bad_frozen_escape() -> Vec<String> {
+    arena {
+        let v: Vec<String> = Vec::new();
+        v.push(format("a"));
+        let f = freeze(^v);
+        return f;
+    }
+}

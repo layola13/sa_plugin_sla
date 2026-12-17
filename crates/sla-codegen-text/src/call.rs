@@ -1264,6 +1264,13 @@ impl<'c> Codegen<'c> {
         if func_name == "region_promote" && call.args.len() == 1 {
             return self.gen_region_promote_call(call);
         }
+        // frozen-p1 58861 (S1): freezing is representation-
+        // identical to the payload (design §3.2) — the freeze
+        // call lowers to its argument with no instruction. The
+        // checker claims the name in its name-special block.
+        if func_name == "freeze" && call.args.len() == 1 {
+            return self.gen_expr(&call.args[0]);
+        }
         if func_name == "ptr__null" || func_name == "std__ptr__null" {
             // codegen.zig:20853 (`isPtrNullCall` arm, the shared
             // fact is lowering_rules `isPtrNullBuiltinName`):

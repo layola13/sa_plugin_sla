@@ -28,6 +28,7 @@ impl Monomorphizer {
             Type::Infer | Type::Primitive(_) => ty,
             Type::Pointer(inner) => Type::Pointer(Box::new(self.specialize_type(*inner)?)),
             Type::Borrow(inner) => Type::Borrow(Box::new(self.specialize_type(*inner)?)),
+            Type::Frozen(inner) => Type::Frozen(Box::new(self.specialize_type(*inner)?)),
             Type::Array(arr) => Type::Array(ArrayType {
                 elem: Box::new(self.specialize_type(*arr.elem)?),
                 len: arr.len,
@@ -120,6 +121,9 @@ impl Monomorphizer {
             }
             Type::Borrow(inner) => {
                 Type::Borrow(Box::new(self.substitute_type(inner, params, args)))
+            }
+            Type::Frozen(inner) => {
+                Type::Frozen(Box::new(self.substitute_type(inner, params, args)))
             }
             Type::Array(arr) => Type::Array(ArrayType {
                 elem: Box::new(self.substitute_type(&arr.elem, params, args)),
@@ -229,6 +233,10 @@ fn append_type_name(buf: &mut String, ty: &Type) {
         }
         Type::Borrow(inner) => {
             buf.push_str("ref_");
+            append_type_name(buf, inner);
+        }
+        Type::Frozen(inner) => {
+            buf.push_str("frozen_");
             append_type_name(buf, inner);
         }
         Type::Array(arr) => {
@@ -382,6 +390,12 @@ fn collect_generic_bindings(
         }
         Type::Borrow(inner) => {
             let Type::Borrow(actual_inner) = actual_ty else {
+                return false;
+            };
+            collect_generic_bindings(generic_names, inner, actual_inner, inferred)
+        }
+        Type::Frozen(inner) => {
+            let Type::Frozen(actual_inner) = actual_ty else {
                 return false;
             };
             collect_generic_bindings(generic_names, inner, actual_inner, inferred)

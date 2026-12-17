@@ -585,6 +585,9 @@ impl Checker {
             Ok(t) => t,
             Err(e) => return Some(Err(e)),
         };
+        // frozen-p1 58861 (S1): receiver matching peels the
+        // frozen wrapper (write gates are S2's SLA-FROZEN-002).
+        let recv_ty = crate::types_util::peel_frozen(&recv_ty);
 
         // 1. Inherent: peel borrow/pointer to a user-defined type.
         if let Type::UserDefined(u) = peel_borrow_pointer(&recv_ty) {

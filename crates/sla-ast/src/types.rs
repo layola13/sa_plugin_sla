@@ -12,6 +12,11 @@ pub enum Type {
     Primitive(Primitive),
     Pointer(Box<Type>),
     Borrow(Box<Type>),
+    /// frozen-p1 58861 (S1): a deeply-immutable value produced
+    /// only by the `freeze` builtin (design §3.1). Wraps the
+    /// frozen payload type; representation is identical to the
+    /// payload (zero-instruction lowering).
+    Frozen(Box<Type>),
     Array(ArrayType),
     Tuple(TupleType),
     Future(Box<Type>),
@@ -68,6 +73,7 @@ pub fn overload_type_tag(ty: &Type) -> String {
         .to_string(),
         Type::Pointer(_) => "ptr".to_string(),
         Type::Borrow(_) => "ref".to_string(),
+        Type::Frozen(inner) => format!("frozen_{}", overload_type_tag(inner)),
         Type::Array(_) => "array".to_string(),
         Type::Tuple(_) => "tuple".to_string(),
         Type::Future(_) => "future".to_string(),
@@ -114,7 +120,9 @@ pub fn overload_type_tag(ty: &Type) -> String {
 pub fn extern_spelling_convertible(ty: &Type) -> bool {
     match ty {
         Type::Primitive(_) => true,
-        Type::Pointer(inner) | Type::Borrow(inner) => extern_spelling_convertible(inner),
+        Type::Pointer(inner) | Type::Borrow(inner) | Type::Frozen(inner) => {
+            extern_spelling_convertible(inner)
+        }
         Type::Array(_)
         | Type::Tuple(_)
         | Type::Future(_)

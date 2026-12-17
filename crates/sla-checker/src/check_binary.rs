@@ -33,6 +33,11 @@ impl Checker {
     pub fn check_binary_expr(&mut self, b: &BinaryExpr) -> CheckResult<Type> {
         let left = self.check_expr(&b.left)?;
         let right = self.check_expr(&b.right)?;
+        // frozen-p1 58861 (S1): binary operands are reads —
+        // frozen scalars participate as their payload type and
+        // the result is a plain value (design §3.3).
+        let left = crate::types_util::peel_frozen(&left);
+        let right = crate::types_util::peel_frozen(&right);
         match b.op {
             BinaryOp::Add
             | BinaryOp::Sub

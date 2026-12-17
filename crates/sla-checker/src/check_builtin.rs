@@ -156,6 +156,9 @@ impl Checker {
             // name-special builtin like `len` — a user
             // function of the same name cannot shadow it.
             "region_promote" => Some(self.check_region_promote_call(call)),
+            // frozen-p1 58861 (S1): `freeze` is a name-special
+            // builtin like `region_promote` (design §3.1).
+            "freeze" => Some(self.check_freeze_call(call)),
             "std__panic__catch_unwind" => {
                 Some(self.check_catch_unwind_call(call))
             }

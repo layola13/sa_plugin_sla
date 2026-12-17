@@ -378,7 +378,7 @@ impl Checker {
     /// region-p3 58457 (S3): definition line of root `name`
     /// (0 when unknown).
     pub(crate) fn root_def_line(&self, name: &str) -> u32 {
-        with_stack(|s| {
+        let arena_line = with_stack(|s| {
             s.iter().rev().find_map(|f| {
                 f.root_lines
                     .iter()
@@ -387,7 +387,19 @@ impl Checker {
                     .map(|(_, l)| *l)
             })
         })
-        .unwrap_or(0)
+        .unwrap_or(0);
+        if arena_line > 0 {
+            return arena_line;
+        }
+        // frozen-p1 58861 (S1): fall back to the let-site ledger
+        // so SLA-FROZEN-004's definition point also resolves
+        // outside arena blocks.
+        self.def_lines
+            .iter()
+            .rev()
+            .find(|(n, _)| n == name)
+            .map(|(_, l)| *l)
+            .unwrap_or(0)
     }
 
     /// region-p3 58457 (S3): register `name` (just defined in
@@ -552,6 +564,10 @@ impl Checker {
                 None
             }
             Type::Future(inner) => self.type_closure_banned(inner, visiting),
+            // frozen-p1 58861 (S1): the banned closure walk
+            // penetrates the frozen wrapper (a banned class
+            // inside a frozen payload stays banned).
+            Type::Frozen(inner) => self.type_closure_banned(inner, visiting),
             Type::UserDefined(ud) => {
                 let (name, generics) = (&ud.name, &ud.generics);
                 let base = name.rsplit("::").next().unwrap_or(name.as_str());

@@ -150,6 +150,9 @@ impl Checker {
         let arg_name = arg_name.clone();
         self.consume_binding(&arg_name, "call argument")?;
         self.set_consumed_by_call(&arg_name, call_name);
+        // frozen-p1 58861 (S1): the holder's borrows escaped
+        // into the callee — they stay live for the freeze gate.
+        self.mark_borrows_escaped(&arg_name);
         Ok(())
     }
 

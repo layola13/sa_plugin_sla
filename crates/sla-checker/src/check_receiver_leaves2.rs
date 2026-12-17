@@ -81,6 +81,9 @@ impl Checker {
                     if !types_equal(&inner, &value_ty) {
                         return Err(type_mismatch());
                     }
+                    // frozen-p1 58861 (S1): a sent value's borrow
+                    // places escaped to the receiver (audit G4).
+                    self.mark_sent_borrows_escaped(&call.args[1], call.line);
                     Ok(user_ty("Result", vec![void_ty(), i32_ty()]))
                 })(),
                 _ => return None,
@@ -107,6 +110,9 @@ impl Checker {
                     if !types_equal(&inner, &value_ty) {
                         return Err(type_mismatch());
                     }
+                    // frozen-p1 58861 (S1): sent borrows escaped
+                    // (audit G4).
+                    self.mark_sent_borrows_escaped(&call.args[1], call.line);
                     Ok(i32_ty())
                 })(),
                 // `recv` yields the (payload, closed) pair:
@@ -272,6 +278,14 @@ impl Checker {
                     &value_ty,
                     "push_back element argument",
                 )?;
+                // frozen-p1 58861 (S1): container holder
+                // registration (audit gap G2).
+                if let Some(root) =
+                    crate::check_field_borrow::place_root_name(&call.args[0])
+                {
+                    let root = root.to_string();
+                    self.register_borrow_holders(&root, &call.args[1], call.line, true);
+                }
                 if matches!(elem, Type::Infer) {
                     self.concretize_receiver(
                         &call.args[0],
@@ -438,6 +452,15 @@ impl Checker {
                     &call.args[2],
                     &value_ty,
                 )?;
+                // frozen-p1 58861 (S1): container holder
+                // registration (audit gap G2).
+                if let Some(root) =
+                    crate::check_field_borrow::place_root_name(&call.args[0])
+                {
+                    let root = root.to_string();
+                    self.register_borrow_holders(&root, &call.args[1], call.line, true);
+                    self.register_borrow_holders(&root, &call.args[2], call.line, true);
+                }
                 Ok(user_ty("Option", vec![value_ty]))
             })(),
             "get" => (|| {
@@ -508,6 +531,14 @@ impl Checker {
                     );
                 }
                 self.consume_insert_arg(&call.args[0], &call.args[1], &key_ty)?;
+                // frozen-p1 58861 (S1): container holder
+                // registration (audit gap G2).
+                if let Some(root) =
+                    crate::check_field_borrow::place_root_name(&call.args[0])
+                {
+                    let root = root.to_string();
+                    self.register_borrow_holders(&root, &call.args[1], call.line, true);
+                }
                 Ok(bool_ty())
             })(),
             "contains" => (|| {

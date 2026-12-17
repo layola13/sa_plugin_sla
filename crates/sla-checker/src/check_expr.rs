@@ -95,15 +95,27 @@ impl Checker {
             }
             Node::DerefExpr(d) => {
                 let inner = self.check_expr(&d.expr)?;
-                crate::check_expr_util::peel_pointer(&inner).ok_or_else(|| {
-                    Diagnostic::new(
-                        ErrorKind::DereferenceNonPointer,
-                        format!(
-                            "DereferenceNonPointer: cannot dereference {}",
-                            type_desc(&inner)
-                        ),
-                    )
-                })
+                // frozen-p1 58861 (S1): deref of a frozen pointer
+                // (or a borrow of one) yields a frozen value.
+                let frozen = crate::types_util::type_is_frozen_head(&inner);
+                let peeled = crate::types_util::peel_frozen(&inner);
+                crate::check_expr_util::peel_pointer(&peeled)
+                    .map(|t| {
+                        if frozen {
+                            Type::Frozen(Box::new(t))
+                        } else {
+                            t
+                        }
+                    })
+                    .ok_or_else(|| {
+                        Diagnostic::new(
+                            ErrorKind::DereferenceNonPointer,
+                            format!(
+                                "DereferenceNonPointer: cannot dereference {}",
+                                type_desc(&inner)
+                            ),
+                        )
+                    })
             }
             Node::CastExpr(c) => {
                 let inner = self.check_expr(&c.expr)?;
@@ -161,6 +173,10 @@ impl Checker {
             }
             Node::IndexExpr(i) => {
                 let target = self.check_expr(&i.target)?;
+                // frozen-p1 58861 (S1): indexing a frozen
+                // container yields a frozen element.
+                let frozen = crate::types_util::type_is_frozen_head(&target);
+                let target = crate::types_util::peel_frozen(&target);
                 let index = self.check_expr(&i.index)?;
                 // DEF-RUST-STRKEY-V2: map targets key the index
                 // by the declared key type and yield the value
@@ -170,7 +186,13 @@ impl Checker {
                 if let Some(res) =
                     crate::check_expr_util::map_index_result_type(&target, &i.index, &index)
                 {
-                    return res;
+                    return res.map(|t| {
+                        if frozen {
+                            Type::Frozen(Box::new(t))
+                        } else {
+                            t
+                        }
+                    });
                 }
                 if !is_integer_type(&index) {
                     return Err(Diagnostic::new(
@@ -178,12 +200,23 @@ impl Checker {
                         "index must be an integer",
                     ));
                 }
-                crate::check_expr_util::index_result_type(&target).ok_or_else(|| {
-                    Diagnostic::new(
-                        ErrorKind::TypeMismatch,
-                        format!("TypeMismatch: {} is not indexable", type_desc(&target)),
-                    )
-                })
+                crate::check_expr_util::index_result_type(&target)
+                    .map(|t| {
+                        if frozen {
+                            Type::Frozen(Box::new(t))
+                        } else {
+                            t
+                        }
+                    })
+                    .ok_or_else(|| {
+                        Diagnostic::new(
+                            ErrorKind::TypeMismatch,
+                            format!(
+                                "TypeMismatch: {} is not indexable",
+                                type_desc(&target)
+                            ),
+                        )
+                    })
             }
             Node::TryExpr(t) => {
                 // Zig try arm (:3562): non-Copy non-borrow identifier
@@ -389,7 +422,7 @@ impl Checker {
         }
     }
 
-    fn check_identifier(&mut self, name: &str) -> CheckResult<Type> {
+    pub(crate) fn check_identifier(&mut self, name: &str) -> CheckResult<Type> {
         // `None` literal of the Option family.
         if name == "None" {
             return Ok(Type::UserDefined(sla_ast::types::UserDefined {
@@ -485,7 +518,18 @@ impl Checker {
                 return Ok(u64_ty());
             }
         }
+        // frozen-p1 58861 (S1): field reads of a frozen value
+        // yield frozen fields (deep immutability projection).
+        let frozen = crate::types_util::type_is_frozen_head(&base_ty);
+        let base_ty = crate::types_util::peel_frozen(&base_ty);
         let peeled = crate::check_expr_util::peel_borrow_pointer(&base_ty);
+        let wrap = |t: Type| {
+            if frozen {
+                Type::Frozen(Box::new(t))
+            } else {
+                t
+            }
+        };
         match peeled {
             Type::UserDefined(u) => match self.structs.get(&u.name) {
                 Some(info) => {
@@ -503,13 +547,13 @@ impl Checker {
                     // so `q.value.x` read the raw parameter T and
                     // failed NotAStruct downstream.
                     if info.generics.is_empty() {
-                        Ok(raw)
+                        Ok(wrap(raw))
                     } else {
-                        Ok(crate::check_arena::substitute_generics(
+                        Ok(wrap(crate::check_arena::substitute_generics(
                             &raw,
                             &info.generics,
                             &u.generics,
-                        ))
+                        )))
                     }
                 }
                 None => Err(Diagnostic::new(
@@ -520,7 +564,7 @@ impl Checker {
             Type::Tuple(t) => {
                 if let Ok(idx) = field_name.parse::<usize>() {
                     if idx < t.elems.len() {
-                        return Ok(t.elems[idx].clone());
+                        return Ok(wrap(t.elems[idx].clone()));
                     }
                 }
                 Err(Diagnostic::new(

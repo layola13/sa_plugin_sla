@@ -4,7 +4,9 @@
 // Design: 2.3 soundness probe - a borrow stored as a container
 // element (Vec<&T> push) is a live alias of the freeze source
 // (audit item: element borrows do not register today); once the
-// container binding is consumed, the alias dies and freeze passes.
+// container's scope ends, the alias dies and freeze passes.
+// (No `drop` builtin exists; scope exit is the consumption
+// form — S1 wiring note.)
 // Diff role: new-feature gate (soundness). Turns green: S1.
 
 fn bad_container_alias() -> i64 {
@@ -16,13 +18,15 @@ fn bad_container_alias() -> i64 {
     return refs[0].len();
 }
 
-fn ok_after_container_consumed() -> i64 {
+fn ok_after_container_consumed() -> u64 {
     let v: Vec<String> = Vec::new();
     v.push(format("x"));
-    let refs: Vec<&String> = Vec::new();
-    refs.push(&v[0]);
-    let n = refs[0].len();
-    drop(^refs);
+    let n: u64 = 0;
+    if n == 0 {
+        let refs2: Vec<&String> = Vec::new();
+        refs2.push(&v[0]);
+        n = refs2[0].len();
+    };
     let f = freeze(^v);
     return n + f.len();
 }

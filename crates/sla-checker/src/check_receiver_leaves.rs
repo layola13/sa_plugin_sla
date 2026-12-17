@@ -117,6 +117,10 @@ impl Checker {
             Ok(t) => t,
             Err(e) => return Some(Err(e)),
         };
+        // frozen-p1 58861 (S1): read-only receiver matching
+        // peels the frozen wrapper (mutating-receiver rejection
+        // is S2's SLA-FROZEN-002).
+        let recv_ty = crate::types_util::peel_frozen(&recv_ty);
         let segments: [fn(&mut Checker, &CallExpr, &Type) -> Option<CheckResult<Type>>; 16] = [
             Self::seg_option,
             Self::seg_result,
@@ -413,6 +417,14 @@ impl Checker {
             &arg_ty,
             "push element argument",
         )?;
+        // frozen-p1 58861 (S1): the container now holds the
+        // element's borrow places (audit gap G2).
+        if let Some(root) =
+            crate::check_field_borrow::place_root_name(&call.args[0])
+        {
+            let root = root.to_string();
+            self.register_borrow_holders(&root, &call.args[1], call.line, true);
+        }
         if matches!(elem, Type::Infer) {
             let concrete = if ud_inner(&recv_ty, "GrowVec").is_some() {
                 user_ty("GrowVec", vec![arg_ty])

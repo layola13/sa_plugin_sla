@@ -1,4 +1,5 @@
-// SPEC-ONLY (P3 58457, placeholder for P1)
+// SPEC-ONLY (P3 58457, placeholder for P1; freeze spelling
+// finalized to `freeze(^...)` by P1 D-1, frozen-p1 58861 S1)
 // expect: pass AFTER P1 (freeze) lands
 // Design: 3.1 combination point - promote then freeze is the
 // zero-copy sharing finish; specified here so P1 inherits the
@@ -7,7 +8,7 @@
 fn ok_promote_freeze() -> i32 {
     arena {
         let v: Vec<String> = Vec::new();
-        let cfg = freeze(move region_promote(v));
+        let cfg = freeze(^region_promote(v));
         let n = len(cfg);
     }
     return 0;

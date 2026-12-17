@@ -75,6 +75,7 @@ mod check_trait;
 mod check_contract;
 mod check_region;
 mod check_promote;
+mod check_freeze;
 mod check_contract_lin;
 mod check_contract_proof;
 mod check_contract_exec;
@@ -125,6 +126,9 @@ mod tests_contract;
 
 #[cfg(test)]
 mod tests_region;
+
+#[cfg(test)]
+mod tests_frozen;
 
 #[cfg(test)]
 mod tests_contract_proof;

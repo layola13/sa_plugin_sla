@@ -45,7 +45,7 @@ impl Checker {
                 // region-p3 58457 (S2): tied-domain store gate
                 // (SLA-REGION-004) beside the arena store gate.
                 self.region_check_escape_assign(&a.target, &a.value)?;
-                self.check_assign(&a.target, &a.value)
+                self.check_assign(&a.target, &a.value, a.line)
             }
             Node::BlockStmt(b) => self.check_block(&b.body),
             Node::ArenaStmt(b) => self.check_arena_block(&b.body),
@@ -251,9 +251,12 @@ impl Checker {
             // R-3: arena domain gates for the new binding.
             self.arena_on_let(name, &expected, value, stmt_line)?;
             // R-3: borrow-origin registration for view bindings.
-            self.origin_on_bind(name, value, &expected)?;
+            self.origin_on_bind(name, value, &expected, stmt_line)?;
             // region-p3 58457 (S2): region-tied view registration.
-            self.region_on_bind(name, value);
+            self.region_on_bind(name, value, stmt_line);
+            // frozen-p1 58861 (S1): definition line for
+            // SLA-FROZEN-004's second point.
+            self.def_lines.push((name.to_string(), stmt_line));
         }
         // Implicit-move consumption exists only in the `let` arm.
         if !is_const {
@@ -279,7 +282,7 @@ impl Checker {
         }
         // R-6 (F3): register the field borrow on the new binding.
         if !is_const && !is_discard_name(name) {
-            self.register_borrow_from_value(name, value, &expected);
+            self.register_borrow_from_value(name, value, &expected, stmt_line);
         }
         Ok(())
     }
@@ -476,12 +479,23 @@ impl Checker {
                 .unwrap_or(false);
             if !root_exempt {
                 self.consume_binding(&root, "destructuring move")?;
+                // frozen-p1 58861 (S1): destructuring a holder
+                // splits its borrows among the component bindings
+                // with no per-component map; conservatively the
+                // root's borrows stay escaped-live for the freeze
+                // gate.
+                self.mark_borrows_escaped(&root);
             }
         }
         Ok(())
     }
 
-    fn check_assign(&mut self, target: &Node, value: &Node) -> CheckResult<()> {
+    fn check_assign(
+        &mut self,
+        target: &Node,
+        value: &Node,
+        line: u32,
+    ) -> CheckResult<()> {
         if let Node::Identifier(name) = target {
             let target_ty = match self.lookup_ty(name) {
                 Some(t) => t,
@@ -525,9 +539,9 @@ impl Checker {
                 ));
             }
             // R-3: borrow-origin merge/rebind gate.
-            self.origin_on_assign(name, value, &val_ty)?;
+            self.origin_on_assign(name, value, &val_ty, line)?;
             // region-p3 58457 (S2): region-tied view rebind.
-            self.region_on_assign(name, value);
+            self.region_on_assign(name, value, line);
             if let Node::Identifier(src) = value {
                 if !self.type_is_copy(&val_ty) && !is_borrow_like_type(&val_ty) {
                     self.consume_binding(src, "assignment move")?;
@@ -540,7 +554,7 @@ impl Checker {
             // R-6 (F3): assigning a borrowed place re-registers
             // the borrow against the target (Zig gates this on the
             // target type being borrow-like).
-            self.register_borrow_from_value(name, value, &target_ty);
+            self.register_borrow_from_value(name, value, &target_ty, line);
             return Ok(());
         }
         // Field / index / deref targets: a direct write to a place
@@ -586,6 +600,14 @@ impl Checker {
                     type_desc(&val_ty)
                 ),
             ));
+        }
+        // frozen-p1 58861 (S1): storing a borrow-carrying value
+        // into a place registers its borrow places under the
+        // place's root holder (audit gap G3); the overwritten
+        // place's previous row is replaced.
+        if let Some(place) = crate::check_field_borrow::place_of_expr(target) {
+            self.drop_field_borrow_place(&place.root, &place);
+            self.register_borrow_holders(&place.root, value, line, true);
         }
         Ok(())
     }

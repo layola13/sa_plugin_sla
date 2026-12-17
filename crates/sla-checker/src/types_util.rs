@@ -145,6 +145,7 @@ pub fn type_desc(ty: &Type) -> String {
         Type::Primitive(p) => primitive_tag(*p).to_string(),
         Type::Pointer(_) => "pointer".to_string(),
         Type::Borrow(_) => "borrow".to_string(),
+        Type::Frozen(inner) => format!("frozen {}", type_desc(inner)),
         Type::Array(_) => "array".to_string(),
         Type::Tuple(_) => "tuple".to_string(),
         Type::Future(_) => "future".to_string(),
@@ -182,6 +183,7 @@ pub fn types_equal(a: &Type, b: &Type) -> bool {
         }
         (Type::Pointer(x), Type::Pointer(y)) => types_equal(x, y),
         (Type::Borrow(x), Type::Borrow(y)) => types_equal(x, y),
+        (Type::Frozen(x), Type::Frozen(y)) => types_equal(x, y),
         (Type::Future(x), Type::Future(y)) => types_equal(x, y),
         (Type::Array(x), Type::Array(y)) => {
             x.len == y.len && types_equal(&x.elem, &y.elem)
@@ -238,6 +240,7 @@ pub fn types_structurally_equal(a: &Type, b: &Type) -> bool {
         (Type::Primitive(pa), Type::Primitive(pb)) => pa == pb,
         (Type::Pointer(x), Type::Pointer(y)) => types_structurally_equal(x, y),
         (Type::Borrow(x), Type::Borrow(y)) => types_structurally_equal(x, y),
+        (Type::Frozen(x), Type::Frozen(y)) => types_structurally_equal(x, y),
         (Type::Array(x), Type::Array(y)) => {
             x.len == y.len && types_structurally_equal(&x.elem, &y.elem)
         }
@@ -257,6 +260,30 @@ pub fn types_structurally_equal(a: &Type, b: &Type) -> bool {
                     .all(|(u, v)| types_structurally_equal(u, v))
         }
         (Type::Future(x), Type::Future(y)) => types_structurally_equal(x, y),
+        _ => false,
+    }
+}
+
+/// frozen-p1 58861 (S1): strip `Frozen` wrappers wherever they
+/// sit under borrow/pointer layers (`Borrow(Frozen(T))` ->
+/// `Borrow(T)`), for read-projection matching. The frozen-ness
+/// itself is tracked separately where the result must rewrap.
+pub fn peel_frozen(ty: &Type) -> Type {
+    match ty {
+        Type::Frozen(inner) => peel_frozen(inner),
+        Type::Borrow(inner) => Type::Borrow(Box::new(peel_frozen(inner))),
+        Type::Pointer(inner) => Type::Pointer(Box::new(peel_frozen(inner))),
+        other => other.clone(),
+    }
+}
+
+/// frozen-p1 58861 (S1): whether a type mentions `Frozen` at its
+/// head (under borrow/pointer layers) — the projection rewrap
+/// predicate.
+pub fn type_is_frozen_head(ty: &Type) -> bool {
+    match ty {
+        Type::Frozen(_) => true,
+        Type::Borrow(inner) | Type::Pointer(inner) => type_is_frozen_head(inner),
         _ => false,
     }
 }
@@ -309,6 +336,7 @@ pub fn type_tag_name(ty: &Type) -> &'static str {
         Type::Primitive(_) => "primitive",
         Type::Pointer(_) => "pointer",
         Type::Borrow(_) => "borrow",
+        Type::Frozen(_) => "frozen",
         Type::Array(_) => "array",
         Type::Tuple(_) => "tuple",
         Type::UserDefined(_) => "user_defined",

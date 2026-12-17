@@ -98,6 +98,7 @@ impl Checker {
     pub fn origin_reset(&mut self) {
         self.origin_views.clear();
         self.origin_invalidated.clear();
+        self.def_lines.clear();
     }
 
     /// Look up a binding's view owner.
@@ -105,25 +106,27 @@ impl Checker {
         self.origin_views
             .iter()
             .rev()
-            .find(|(v, _)| v == name)
-            .map(|(_, o)| o.clone())
+            .find(|(v, _, _)| v == name)
+            .map(|(_, o, _)| o.clone())
     }
 
-    fn origin_register(&mut self, view: &str, owner: &str) {
+    fn origin_register(&mut self, view: &str, owner: &str, line: u32) {
         if let Some(slot) = self
             .origin_views
             .iter_mut()
-            .find(|(v, _)| v == view)
+            .find(|(v, _, _)| v == view)
         {
             slot.1 = owner.to_string();
+            slot.2 = line;
         } else {
-            self.origin_views.push((view.to_string(), owner.to_string()));
+            self.origin_views
+                .push((view.to_string(), owner.to_string(), line));
         }
         self.origin_invalidated.remove(view);
     }
 
     fn origin_invalidate_owner(&mut self, owner: &str) {
-        for (view, o) in &self.origin_views {
+        for (view, o, _) in &self.origin_views {
             if o == owner {
                 self.origin_invalidated.insert(view.clone());
             }
@@ -231,7 +234,7 @@ impl Checker {
             let Some(root) = place_root(arg) else { continue };
             let consumed = move_params.get(i).copied().unwrap_or(false)
                 || matches!(arg, Node::MoveExpr(_));
-            let has_views = self.origin_views.iter().any(|(_, o)| o == &root);
+            let has_views = self.origin_views.iter().any(|(_, o, _)| o == &root);
             if !has_views {
                 continue;
             }
@@ -250,10 +253,11 @@ impl Checker {
         name: &str,
         value: &Node,
         val_ty: &Type,
+        line: u32,
     ) -> CheckResult<()> {
         if let Node::CallExpr(call) = value {
             if let Some(owner) = self.origin_call_owner(call)? {
-                self.origin_register(name, &owner);
+                self.origin_register(name, &owner, line);
                 return Ok(());
             }
         }
@@ -261,7 +265,7 @@ impl Checker {
         if is_borrow_ty(val_ty) {
             if let Some(root) = place_root(value) {
                 if let Some(owner) = self.origin_owner_of(&root) {
-                    self.origin_register(name, &owner);
+                    self.origin_register(name, &owner, line);
                 }
             }
         }
@@ -277,6 +281,7 @@ impl Checker {
         name: &str,
         value: &Node,
         val_ty: &Type,
+        line: u32,
     ) -> CheckResult<()> {
         if let Node::CallExpr(call) = value {
             if let Some(owner) = self.origin_call_owner(call)? {
@@ -290,7 +295,7 @@ impl Checker {
                         ));
                     }
                 }
-                self.origin_register(name, &owner);
+                self.origin_register(name, &owner, line);
                 return Ok(());
             }
         }
@@ -307,11 +312,30 @@ impl Checker {
                             ));
                         }
                     }
-                    self.origin_register(name, &owner);
+                    self.origin_register(name, &owner, line);
                 }
             }
         }
         Ok(())
+    }
+
+    /// frozen-p1 58861 (S1): a live (non-invalidated, still
+    /// active) origin view of `owner`, with its registration
+    /// line — the freeze gate's origin-ledger probe.
+    pub fn origin_live_view_of(&self, owner: &str) -> Option<(String, u32)> {
+        self.origin_views
+            .iter()
+            .rev()
+            .find(|(v, o, _)| {
+                o == owner
+                    && !self.origin_invalidated.contains(v)
+                    && self
+                        .scopes
+                        .lookup(v)
+                        .map(|b| b.state == crate::rules::ValueState::Active)
+                        .unwrap_or(false)
+            })
+            .map(|(v, _, line)| (v.clone(), *line))
     }
 
     /// Moving a binding (`let moved = owner;`, by-value pass)
@@ -399,7 +423,7 @@ impl Checker {
     }
 
     /// Snapshot the ledger (branch-merge detection).
-    pub fn origin_snapshot(&self) -> Vec<(String, String)> {
+    pub fn origin_snapshot(&self) -> Vec<(String, String, u32)> {
         self.origin_views.clone()
     }
 
@@ -408,15 +432,15 @@ impl Checker {
     /// rebound — has merged two origins.
     pub fn origin_check_merge(
         &self,
-        before: &[(String, String)],
+        before: &[(String, String, u32)],
         rebound: &[String],
     ) -> CheckResult<()> {
         for name in rebound {
             let prev = before
                 .iter()
                 .rev()
-                .find(|(v, _)| v == name)
-                .map(|(_, o)| o.clone());
+                .find(|(v, _, _)| v == name)
+                .map(|(_, o, _)| o.clone());
             let now = self.origin_owner_of(name);
             if let (Some(p), Some(n)) = (prev, now) {
                 if p != n {

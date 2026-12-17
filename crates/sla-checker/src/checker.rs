@@ -270,9 +270,15 @@ pub struct Checker {
     /// R-6: stage-1 field-borrow ledger (check_field_borrow.rs);
     /// append = registration order; conflicts return FIRST live hit.
     pub field_borrows: Vec<crate::check_field_borrow::FieldBorrow>,
+    /// frozen-p1 58861 (S1): function-local binding definition
+    /// lines (let sites), for SLA-FROZEN-004's second point.
+    /// Cleared with the origin ledger at function entry.
+    pub def_lines: Vec<(String, u32)>,
     /// R-3: live borrow-origin views, function-local
     /// (check_borrow_origin.rs): view binding -> owner binding.
-    pub origin_views: Vec<(String, String)>,
+    /// (view, owner, registration line) — the line is the view
+    /// point for SLA-FROZEN-001 (frozen-p1 S1).
+    pub origin_views: Vec<(String, String, u32)>,
     /// R-3: borrow-origin views invalidated by a may-invalidate
     /// event on their owner; reading one is
     /// BorrowUseAfterInvalidation.
@@ -416,6 +422,7 @@ impl Checker {
             extern_overload_sets: HashMap::new(),
             imported_overload_sets: HashMap::new(),
             field_borrows: Vec::new(),
+            def_lines: Vec::new(),
             origin_views: Vec::new(),
             origin_invalidated: std::collections::HashSet::new(),
             region_clauses: HashMap::new(),
@@ -684,6 +691,10 @@ impl Checker {
     /// names) is not Copy.
     pub fn type_is_copy(&self, ty: &Type) -> bool {
         match ty {
+            // frozen-p1 58861 (S1): frozen values are non-affine
+            // (design §3.1) — copying is a representation copy
+            // over immortal storage.
+            Type::Frozen(_) => true,
             Type::Primitive(p) => {
                 !matches!(p, sla_ast::types::Primitive::RawPtr | sla_ast::types::Primitive::VoidType)
             }

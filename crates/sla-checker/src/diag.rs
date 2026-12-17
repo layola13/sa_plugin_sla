@@ -128,6 +128,12 @@ pub enum ErrorKind {
     RegionPromoteBanned,
     RegionPromoteBorrowSource,
     RegionPromoteDirection,
+    // frozen-p1 58861 (S1): `freeze` gates (SLA-FROZEN-001 /
+    // -003 / -004 / -006), design §5. 002/005 land in S2.
+    FreezeWithLiveBorrow,
+    FreezeNonOwned,
+    FreezeBannedType,
+    FreezeOfFrozen,
 }
 
 impl ErrorKind {
@@ -204,6 +210,10 @@ impl ErrorKind {
                 "RegionPromoteBorrowSource"
             }
             ErrorKind::RegionPromoteDirection => "RegionPromoteDirection",
+            ErrorKind::FreezeWithLiveBorrow => "FreezeWithLiveBorrow",
+            ErrorKind::FreezeNonOwned => "FreezeNonOwned",
+            ErrorKind::FreezeBannedType => "FreezeBannedType",
+            ErrorKind::FreezeOfFrozen => "FreezeOfFrozen",
         }
     }
 }
@@ -263,9 +273,19 @@ impl Diagnostic {
 
     /// contract-attr 55859 (S4b): attach one labelled point.
     /// Line 0 (synthetic/test nodes) attaches nothing.
+    /// frozen-p1 58861 (S1, muse 59002): points are kept in
+    /// ascending line order (stable for equal lines) so the
+    /// JSON form and every consumer see one canonical order —
+    /// the p2 ordering deviation ([10,9]) is fixed here, at
+    /// the single insertion point.
     pub fn with_point(mut self, role: &'static str, line: u32) -> Diagnostic {
         if line > 0 {
-            self.points.push(DiagPoint { role, line });
+            let pos = self
+                .points
+                .iter()
+                .position(|p| p.line > line)
+                .unwrap_or(self.points.len());
+            self.points.insert(pos, DiagPoint { role, line });
         }
         self
     }

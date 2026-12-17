@@ -116,6 +116,11 @@ impl Checker {
         }
         match ty {
             Type::Borrow(_) => true,
+            // frozen-p1 58861: a frozen value carries no borrow
+            // by construction (the freeze gate rejects borrow
+            // carriers, design §2.4/§4); the walk does not
+            // penetrate the wrapper.
+            Type::Frozen(_) => false,
             Type::Pointer(inner) => self.go_type_has_borrow(inner, depth + 1),
             Type::Array(a) => self.go_type_has_borrow(&a.elem, depth + 1),
             Type::Tuple(t) => t

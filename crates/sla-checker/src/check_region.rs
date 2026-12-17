@@ -228,6 +228,9 @@ pub struct RegionRootTie {
 pub struct RegionView {
     pub binding: String,
     pub roots: Vec<RegionRootTie>,
+    /// Registration (binding) line — the view point for
+    /// SLA-FROZEN-001 (frozen-p1 S1).
+    pub line: u32,
 }
 
 /// Projection tier of a returned place (design §2.2).
@@ -503,7 +506,7 @@ impl Checker {
         }
     }
 
-    fn region_register(&mut self, name: &str, roots: Vec<RegionRootTie>) {
+    fn region_register(&mut self, name: &str, roots: Vec<RegionRootTie>, line: u32) {
         if roots.is_empty() {
             return;
         }
@@ -519,24 +522,44 @@ impl Checker {
                     slot.roots.push(r);
                 }
             }
+            slot.line = line;
         } else {
             self.region_views.push(RegionView {
                 binding: name.to_string(),
                 roots,
+                line,
             });
         }
     }
 
     /// Let-site registration (beside `origin_on_bind`).
-    pub fn region_on_bind(&mut self, name: &str, value: &Node) {
+    pub fn region_on_bind(&mut self, name: &str, value: &Node, line: u32) {
         let roots = self.region_value_roots(value);
-        self.region_register(name, roots);
+        self.region_register(name, roots, line);
     }
 
     /// Assign-site registration (beside `origin_on_assign`).
-    pub fn region_on_assign(&mut self, name: &str, value: &Node) {
+    pub fn region_on_assign(&mut self, name: &str, value: &Node, line: u32) {
         let roots = self.region_value_roots(value);
-        self.region_register(name, roots);
+        self.region_register(name, roots, line);
+    }
+
+    /// frozen-p1 58861 (S1): a live region-tied view of `root`
+    /// (tie root still named, view binding still active), with
+    /// its registration line — the freeze gate's region probe.
+    pub fn region_live_view_of(&self, root: &str) -> Option<(String, u32)> {
+        self.region_views
+            .iter()
+            .rev()
+            .find(|v| {
+                v.roots.iter().any(|t| t.root.as_deref() == Some(root))
+                    && self
+                        .scopes
+                        .lookup(&v.binding)
+                        .map(|b| b.state == crate::rules::ValueState::Active)
+                        .unwrap_or(false)
+            })
+            .map(|v| (v.binding.clone(), v.line))
     }
 
     /// Moving a tied root invalidates its views (beside

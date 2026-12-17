@@ -1,0 +1,25 @@
+// SPEC-ONLY (P3 58457, not wired into harness yet)
+// expect: pass
+// Design: 2.2 + 3.1 - a borrow tied by @region to a promoted value
+// follows the promoted (outer) domain, so it may leave the arena
+// block that produced the original root.
+// Diff role: new-feature gate (combination).
+@region(a)
+fn first(a: &Vec<String>) -> &String {
+    return &a[0];
+}
+
+fn ok_after_promote() -> i32 {
+    let w = arena_promoted();
+    let s = first(&w);
+    if len(s) != 1 { return 1; };
+    return 0;
+}
+
+fn arena_promoted() -> Vec<String> {
+    arena {
+        let v: Vec<String> = Vec::new();
+        v.push(format("x"));
+        return region_promote(v);
+    }
+}

@@ -1,0 +1,10 @@
+// SPEC-ONLY (P3 58457, not wired into harness yet)
+// expect: SLA-REGION-003
+// Design: 2.2/2.3 R-3 - return borrow tied to a local, not to a contract item.
+// Points: contract line + exit line.
+// Diff role: new-feature gate (negative).
+@region(a)
+fn bad(a: &Vec<String>) -> &String {
+    let local: String = format("y");
+    return &local;
+}

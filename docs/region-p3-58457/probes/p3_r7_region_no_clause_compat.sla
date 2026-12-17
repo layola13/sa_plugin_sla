@@ -1,0 +1,15 @@
+// SPEC-ONLY (P3 58457, not wired into harness yet)
+// expect: pass (unchanged from base 4c05c0e behaviour)
+// Design: 2.1 - no @region clause means current semantics; call-site
+// handling stays conservative (shortest of all borrow params).
+// Diff role: cand-only=0 gate (must pass on base AND cand).
+fn count(x: &Vec<String>) -> i32 { return 7; }
+
+fn ok_no_clause() -> i32 {
+    arena {
+        let v: Vec<String> = Vec::new();
+        let n = count(&v);
+        if n != 7 { return 1; };
+    }
+    return 0;
+}

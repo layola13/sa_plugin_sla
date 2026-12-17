@@ -1,0 +1,12 @@
+// SPEC-ONLY (P3 58457, not wired into harness yet)
+// expect: pass
+// Design: 3.1 - region_promote deep-copies the root to the enclosing
+// (ordinary) domain; the promoted value may be returned.
+// Diff role: new-feature gate.
+fn ok_promote() -> Vec<String> {
+    arena {
+        let v: Vec<String> = Vec::new();
+        v.push(format("x"));
+        return region_promote(v);
+    }
+}

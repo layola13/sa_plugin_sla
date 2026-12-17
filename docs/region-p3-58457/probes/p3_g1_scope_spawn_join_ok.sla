@@ -1,0 +1,19 @@
+// SPEC-ONLY (P3 58457, not wired into harness yet)
+// expect: pass AFTER P2 scope lands; ArenaGoroutine before P2
+// Design: 4.1/4.2 - Concurrency-Lifetime Rule: spawn lexically inside
+// the arena block, handle joined inside the same block, so the task
+// lifetime is within the arena domain lifetime.
+// Diff role: deferred (enable with P2); before P2 this file must
+// still be rejected exactly as test_error_arena_go_spawn.sla is.
+fn worker(x: Vec<String>) -> i32 { return 0; }
+
+fn ok_scope_spawn() -> i32 {
+    arena {
+        let v: Vec<String> = Vec::new();
+        scope {
+            let h = go worker(v);
+            join(h);
+        }
+    }
+    return 0;
+}

@@ -1,0 +1,14 @@
+// SPEC-ONLY (P3 58457, placeholder for P1)
+// expect: pass AFTER P1 (freeze) lands
+// Design: 3.1 combination point - promote then freeze is the
+// zero-copy sharing finish; specified here so P1 inherits the
+// probe, not implemented in P3.
+// Diff role: deferred (P1).
+fn ok_promote_freeze() -> i32 {
+    arena {
+        let v: Vec<String> = Vec::new();
+        let cfg = freeze(move region_promote(v));
+        let n = len(cfg);
+    }
+    return 0;
+}

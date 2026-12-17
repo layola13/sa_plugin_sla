@@ -1,0 +1,8 @@
+// SPEC-ONLY (P3 58457, not wired into harness yet)
+// expect: SLA-REGION-002
+// Design: 2.3 R-2 - a by-value parameter cannot tie a return borrow.
+// Diff role: new-feature gate (negative).
+@region(a)
+fn bad(a: Vec<String>) -> &String {
+    return &a[0];
+}

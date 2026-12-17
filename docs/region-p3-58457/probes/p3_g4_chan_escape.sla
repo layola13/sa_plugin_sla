@@ -1,0 +1,15 @@
+// SPEC-ONLY (P3 58457, not wired into harness yet)
+// expect: ArenaGoroutine
+// Design: 4.2 G-4 - sending an arena value on a channel whose
+// receiver is not scope-contained stays rejected (same as today's
+// chan route).
+// Diff role: deferred negative (enable with P2); cand-only=0 gate
+// before P2 (must be rejected on base AND cand).
+fn bad_chan_escape() -> i32 {
+    let ch = Chan::new();
+    arena {
+        let v: Vec<String> = Vec::new();
+        ch.send(v);
+    }
+    return 0;
+}

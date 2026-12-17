@@ -1,0 +1,15 @@
+// SPEC-ONLY (P3 58457, not wired into harness yet)
+// expect: pass for ok_static; SLA-REGION-006 for bad_static
+// Design: 2.1/2.3 R-6 - @region() ties only to static data (literals);
+// a borrow of a local String violates the empty clause.
+// Diff role: new-feature gate.
+@region()
+fn ok_static() -> &String {
+    return &"lit";
+}
+
+@region()
+fn bad_static() -> &String {
+    let s: String = format("z");
+    return &s;
+}

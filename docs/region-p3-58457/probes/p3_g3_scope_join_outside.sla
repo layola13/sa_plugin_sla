@@ -1,0 +1,16 @@
+// SPEC-ONLY (P3 58457, not wired into harness yet)
+// expect: ArenaGoroutine (points: spawn line + arena exit line)
+// Design: 4.2 G-3 - join outside the arena block breaks the
+// lifetime inclusion even if the spawn was inside.
+// Diff role: deferred negative (enable with P2).
+fn worker(x: Vec<String>) -> i32 { return 0; }
+
+fn bad_join_outside() -> i32 {
+    arena {
+        let v: Vec<String> = Vec::new();
+        scope {
+            let h = go worker(v);
+        }
+    }
+    return 0;
+}

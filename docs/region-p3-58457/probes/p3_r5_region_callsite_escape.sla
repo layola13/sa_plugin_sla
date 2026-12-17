@@ -1,0 +1,17 @@
+// SPEC-ONLY (P3 58457, not wired into harness yet)
+// expect: SLA-REGION-004 (ArenaEscape at call site)
+// Design: 2.2 call-site tying - result borrow is tied to the arena root's
+// borrow; returning it escapes the tied domain.
+// Points: contract line + escape (return) line.
+// Diff role: new-feature gate (negative).
+@region(a)
+fn first(a: &Vec<String>) -> &String {
+    return &a[0];
+}
+
+fn bad_escape() -> &String {
+    arena {
+        let v: Vec<String> = Vec::new();
+        return first(&v);
+    }
+}

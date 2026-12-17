@@ -1,0 +1,13 @@
+// SPEC-ONLY (P3 58457, not wired into harness yet)
+// expect: UseAfterMove (existing move discipline)
+// Design: 3.1 - promote consumes the source binding; reuse after
+// promote is a plain use-after-move, no new diagnostic needed.
+// Diff role: new-feature gate (negative, existing kind).
+fn bad_promote_reuse() -> i32 {
+    arena {
+        let v: Vec<String> = Vec::new();
+        let w = region_promote(v);
+        let n = len(v);
+    }
+    return 0;
+}

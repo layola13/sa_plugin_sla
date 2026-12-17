@@ -1,0 +1,17 @@
+// SPEC-ONLY (P3 58457, not wired into harness yet)
+// expect: pass for ok_deref; SLA-REGION-003 for bad_plain
+// Design: 2.2 projection levels - `a` covers direct borrow + one projection
+// level; `a.*` covers data behind the carrier (deref). bad_plain returns a
+// borrow of the pointed-to data while only `a` is declared.
+// Diff role: new-feature gate.
+struct Pair { s: String }
+
+@region(b.*)
+fn ok_deref(b: &Pair) -> &String {
+    return &b.s;
+}
+
+@region(b)
+fn bad_plain(b: &Pair) -> &String {
+    return &b.s;
+}

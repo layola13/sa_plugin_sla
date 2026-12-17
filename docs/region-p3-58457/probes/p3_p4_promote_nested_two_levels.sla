@@ -1,0 +1,14 @@
+// SPEC-ONLY (P3 58457, not wired into harness yet)
+// expect: pass
+// Design: 3.1 - promote targets the immediately enclosing domain;
+// two promotes lift inner -> outer arena -> ordinary domain.
+// Diff role: new-feature gate.
+fn ok_promote_nested() -> Vec<String> {
+    arena {
+        arena {
+            let v: Vec<String> = Vec::new();
+            let mid = region_promote(v);
+            return region_promote(mid);
+        }
+    }
+}

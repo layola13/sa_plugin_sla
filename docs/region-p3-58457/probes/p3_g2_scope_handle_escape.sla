@@ -1,0 +1,19 @@
+// SPEC-ONLY (P3 58457, not wired into harness yet)
+// expect: ArenaGoroutine (points: spawn line + arena exit line)
+// Design: 4.2 G-2 - task handle stored into an outer place escapes
+// the lexical containment, so the lifetime inclusion is not
+// statically provable.
+// Diff role: deferred negative (enable with P2).
+fn worker(x: Vec<String>) -> i32 { return 0; }
+
+fn bad_handle_escape() -> i32 {
+    let mut outer_h = 0;
+    arena {
+        let v: Vec<String> = Vec::new();
+        scope {
+            let h = go worker(v);
+            outer_h = h;
+        }
+    }
+    return 0;
+}

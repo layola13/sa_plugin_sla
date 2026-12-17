@@ -1,0 +1,18 @@
+// SPEC-ONLY (P3 58457, not wired into harness yet)
+// expect: SLA-REGION-004
+// Design: 2.2 - multiple items take the shortest tied lifetime; here the
+// result is tied to both a (outer) and b (arena root), so storing it in
+// an outer place escapes b's domain.
+// Diff role: new-feature gate (negative).
+@region(a, b)
+fn pick(a: &Vec<String>, b: &Vec<String>) -> &String {
+    return &b[0];
+}
+
+fn bad_multi() -> &String {
+    let outer: Vec<String> = Vec::new();
+    arena {
+        let inner: Vec<String> = Vec::new();
+        return pick(&outer, &inner);
+    }
+}

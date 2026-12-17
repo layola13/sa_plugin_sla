@@ -25,6 +25,22 @@
 //!   is moved INTO an arena binding (design 3 R3 / R6).
 //! * **ArenaGoroutine** — a root crosses the goroutine boundary:
 //!   sent on a channel or passed to a `go` spawn (design 4).
+//!   The written rule (region-p3 58457 S4, design §4.1) is the
+//!   Concurrency-Lifetime Rule: a task must terminate before
+//!   the arena memory it borrows or holds is reclaimed — with
+//!   task interval T = [spawn point, join/drain point] and
+//!   domain interval D = [arena entry, arena exit], legal iff
+//!   T ⊆ D, statically decidable from lexical structure. The
+//!   §4.2 relaxation table (carrier: P2 lexical `scope{}`):
+//!   spawn inside the block + join inside the block relaxes
+//!   (GoBorrowPayload still applies); a scope-contained chan
+//!   receiver relaxes likewise, a chan escaping stays
+//!   rejected; spawn outside / handle stored outward / join
+//!   outside stays rejected (G-1..G-3, ArenaGoroutine, points
+//!   = spawn point + arena exit point). No scope exists yet,
+//!   so today every crossing rejects; S4 changes no verdict,
+//!   it only writes the rule down (G probes SPEC-ONLY in
+//!   `docs/region-p3-58457/probes/`, G4 wired as corpus gate).
 //!
 //! State lives in a thread-local stack: `checker.rs` is at the
 //! 700-line cap, and arena checking is a single-threaded pass, so a

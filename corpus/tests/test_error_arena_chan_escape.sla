@@ -1,0 +1,18 @@
+// expect: ArenaGoroutine
+// region-p3 58457 S4 (design §4.2 G-4): sending an arena-owned
+// value on a channel whose receiver is not scope-contained
+// crosses the goroutine boundary; the Concurrency-Lifetime
+// Rule (task interval within domain interval) cannot be
+// statically established, so the send stays ArenaGoroutine.
+// Wired from probes/p3_g4_chan_escape.sla as a cand-only=0
+// gate: rejected on base (4c05c0e) and cand alike.
+@import "sa_std/task.sai"
+
+fn neg_chan_escape() -> i32 {
+    let ch: Chan<Vec<String>> = Chan::new(0);
+    arena {
+        let v: Vec<String> = Vec::new();
+        ch.send(v);
+    }
+    return 0;
+}

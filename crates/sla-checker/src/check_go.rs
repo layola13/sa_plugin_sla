@@ -27,6 +27,35 @@
 //!   an arena-owned argument is ArenaGoroutine (the arena
 //!   checker's synthetic-`go` route, driven here with the real
 //!   call so its argument walk sees the spawn's arguments).
+//! * Concurrency-Lifetime Rule (region-p3 58457 S4, design
+//!   §4.1): a task must terminate before the arena memory it
+//!   borrows or holds is reclaimed. Formally, with the task
+//!   lifetime interval T = [spawn point, join/drain point]
+//!   and the arena domain lifetime interval D = [arena block
+//!   entry, arena block exit], a crossing is legal iff
+//!   T ⊆ D and that inclusion is statically decidable from
+//!   the lexical structure. The relaxation decision table
+//!   (design §4.2; carrier = the P2 lexical `scope{}`):
+//!   - spawn lexically inside the arena block AND the handle
+//!     joined/drained inside the same block (P2 scope's
+//!     must-join affine handle) ⇒ an arena value may be a
+//!     spawn argument (still subject to the GoBorrowPayload
+//!     gate above: an owned root or a §2 contract-tied
+//!     borrow; a bare borrow payload stays rejected);
+//!   - a channel send whose receiver lifetime is likewise
+//!     scope-contained relaxes the same way; a channel that
+//!     escapes the scope/arena block stays ArenaGoroutine;
+//!   - spawn outside the arena block, a handle stored into
+//!     an outer container, or a join outside the block stays
+//!     rejected (G-1..G-3), code ArenaGoroutine with two
+//!     points: the spawn point and the arena exit point.
+//!   Until P2 lands, no `scope{}` exists, so every arena
+//!   crossing stays rejected exactly as today (the S4 §5
+//!   differential pins this: the 36 arena error corpus items
+//!   all reject, the 8 ok items all pass). The G probes
+//!   (`docs/region-p3-58457/probes/p3_g1..g4`) are SPEC-ONLY
+//!   until P2; G4 (chan escape, no scope syntax) is wired
+//!   into the corpus as a cand-only=0 gate.
 //! * `defer` requires a call operand (DeferNonCall otherwise);
 //!   the call itself is checked normally.
 //! * a BLOCKING `select` may not appear in an `async fn`

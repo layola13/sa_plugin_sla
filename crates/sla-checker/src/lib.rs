@@ -37,11 +37,14 @@ mod check_go;
 mod check_hook;
 mod check_shader;
 mod check_field_borrow;
+mod check_field_borrow2;
 mod check_leaves;
 mod check_spawn_guard;
 mod check_preassoc;
 mod check_receiver_leaves;
 mod check_receiver_leaves2;
+mod check_receiver_leaves3;
+mod check_receiver_leaves4;
 mod check_call;
 pub mod check_overload2;
 pub mod check_overload3;
@@ -71,11 +74,14 @@ mod check_std_ctor;
 mod check_std_leaf;
 mod check_std_leaf2;
 mod check_std_leaf3;
+mod check_std_leaf4;
 mod check_trait;
 mod check_contract;
 mod check_region;
 mod check_promote;
 mod check_freeze;
+mod check_freeze2;
+mod check_freeze3;
 mod check_contract_lin;
 mod check_contract_proof;
 mod check_contract_exec;
@@ -129,6 +135,8 @@ mod tests_region;
 
 #[cfg(test)]
 mod tests_frozen;
+#[cfg(test)]
+mod tests_frozen2;
 
 #[cfg(test)]
 mod tests_contract_proof;

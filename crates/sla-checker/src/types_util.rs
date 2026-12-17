@@ -268,6 +268,17 @@ pub fn types_structurally_equal(a: &Type, b: &Type) -> bool {
 /// sit under borrow/pointer layers (`Borrow(Frozen(T))` ->
 /// `Borrow(T)`), for read-projection matching. The frozen-ness
 /// itself is tracked separately where the result must rewrap.
+/// frozen-p1 58861 (S2): wrap a projection result in `Frozen`
+/// when its source was frozen (deep-immutability propagation,
+/// design §3.3). Already-frozen results stay single-wrapped.
+pub fn frozen_wrap(frozen: bool, ty: Type) -> Type {
+    if frozen && !matches!(ty, Type::Frozen(_)) {
+        Type::Frozen(Box::new(ty))
+    } else {
+        ty
+    }
+}
+
 pub fn peel_frozen(ty: &Type) -> Type {
     match ty {
         Type::Frozen(inner) => peel_frozen(inner),

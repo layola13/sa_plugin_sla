@@ -43,6 +43,7 @@ impl Checker {
         &mut self,
         call: &CallExpr,
         recv_ty: &Type,
+        frozen: bool,
     ) -> Option<CheckResult<Type>> {
         let name = call.func_name.as_str();
         let argc = call.args.len();
@@ -93,7 +94,12 @@ impl Checker {
                                 type_desc(&k)
                             )));
                         }
-                        Ok(option_ty(make_borrow_type(&value_ty)))
+                        Ok(option_ty(make_borrow_type(
+                            &crate::types_util::frozen_wrap(
+                                frozen,
+                                value_ty.clone(),
+                            ),
+                        )))
                     })());
                 }
                 "clear" => {
@@ -243,7 +249,12 @@ impl Checker {
                                 type_desc(&k)
                             )));
                         }
-                        Ok(option_ty(make_borrow_type(&value_ty)))
+                        Ok(option_ty(make_borrow_type(
+                            &crate::types_util::frozen_wrap(
+                                frozen,
+                                value_ty.clone(),
+                            ),
+                        )))
                     })());
                 }
                 "clear" => {

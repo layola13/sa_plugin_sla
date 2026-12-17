@@ -129,11 +129,15 @@ pub enum ErrorKind {
     RegionPromoteBorrowSource,
     RegionPromoteDirection,
     // frozen-p1 58861 (S1): `freeze` gates (SLA-FROZEN-001 /
-    // -003 / -004 / -006), design §5. 002/005 land in S2.
+    // -003 / -004 / -006), design §5. 002 lands in S2; 005
+    // reuses ArenaEscape / ArenaGoroutine (design §5).
     FreezeWithLiveBorrow,
     FreezeNonOwned,
     FreezeBannedType,
     FreezeOfFrozen,
+    // frozen-p1 58861 (S2): write through a frozen projection
+    // (SLA-FROZEN-002), design §3.3/§5.
+    FrozenWrite,
 }
 
 impl ErrorKind {
@@ -214,6 +218,7 @@ impl ErrorKind {
             ErrorKind::FreezeNonOwned => "FreezeNonOwned",
             ErrorKind::FreezeBannedType => "FreezeBannedType",
             ErrorKind::FreezeOfFrozen => "FreezeOfFrozen",
+            ErrorKind::FrozenWrite => "FrozenWrite",
         }
     }
 }

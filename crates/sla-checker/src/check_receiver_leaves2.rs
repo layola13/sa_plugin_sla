@@ -24,6 +24,7 @@ impl Checker {
         &mut self,
         call: &CallExpr,
         recv_ty: &Type,
+        _frozen: bool,
     ) -> Option<CheckResult<Type>> {
         let name = call.func_name.as_str();
         if ud_name(recv_ty) == Some("File") && name == "as_raw_fd" {
@@ -61,6 +62,7 @@ impl Checker {
         &mut self,
         call: &CallExpr,
         recv_ty: &Type,
+        _frozen: bool,
     ) -> Option<CheckResult<Type>> {
         let name = call.func_name.as_str();
         if let Some(inner) = ud_inner(recv_ty, "JoinHandle") {
@@ -145,6 +147,7 @@ impl Checker {
         &mut self,
         call: &CallExpr,
         recv_ty: &Type,
+        frozen: bool,
     ) -> Option<CheckResult<Type>> {
         let name = call.func_name.as_str();
         match name {
@@ -227,8 +230,11 @@ impl Checker {
                     .or_else(|| rc_inner_type(recv_ty))
                     .or_else(|| ud_inner(recv_ty, "Arc"));
                 inner.map(|inner| {
-                    arity(call, 1)
-                        .map(|_| Type::Pointer(Box::new(inner)))
+                    arity(call, 1).map(|_| {
+                        Type::Pointer(Box::new(crate::types_util::frozen_wrap(
+                            frozen, inner,
+                        )))
+                    })
                 })
             }
             _ => None,
@@ -239,6 +245,7 @@ impl Checker {
         &mut self,
         call: &CallExpr,
         recv_ty: &Type,
+        _frozen: bool,
     ) -> Option<CheckResult<Type>> {
         let inner = ud_inner(recv_ty, "AtomicPtr")?;
         if call.func_name != "load" {
@@ -255,6 +262,7 @@ impl Checker {
         &mut self,
         call: &CallExpr,
         recv_ty: &Type,
+        _frozen: bool,
     ) -> Option<CheckResult<Type>> {
         let elem = ud_inner(recv_ty, "VecDeque")?;
         Some(match call.func_name.as_str() {
@@ -309,12 +317,15 @@ impl Checker {
         &mut self,
         call: &CallExpr,
         recv_ty: &Type,
+        frozen: bool,
     ) -> Option<CheckResult<Type>> {
         let (elem, _) = array_type_of(recv_ty)?;
         Some(match call.func_name.as_str() {
-            "as_ptr" => {
-                arity(call, 1).map(|_| Type::Pointer(Box::new(elem)))
-            }
+            "as_ptr" => arity(call, 1).map(|_| {
+                Type::Pointer(Box::new(crate::types_util::frozen_wrap(
+                    frozen, elem,
+                )))
+            }),
             "fill" => (|| {
                 arity(call, 2)?;
                 let value_ty = self.check_expr(&call.args[1])?;
@@ -331,23 +342,29 @@ impl Checker {
         &mut self,
         call: &CallExpr,
         recv_ty: &Type,
+        frozen: bool,
     ) -> Option<CheckResult<Type>> {
         let name = call.func_name.as_str();
         if is_string_like_type(recv_ty) {
             match name {
                 "as_ptr" => {
-                    return Some(
-                        arity(call, 1).map(|_| {
-                            Type::Pointer(Box::new(prim(Primitive::U8)))
-                        }),
-                    )
+                    return Some(arity(call, 1).map(|_| {
+                        Type::Pointer(Box::new(crate::types_util::frozen_wrap(
+                            frozen,
+                            prim(Primitive::U8),
+                        )))
+                    }))
                 }
                 "as_bytes" | "bytes" => {
-                    return Some(
-                        arity(call, 1).map(|_| {
-                            user_ty("Slice", vec![prim(Primitive::U8)])
-                        }),
-                    )
+                    return Some(arity(call, 1).map(|_| {
+                        user_ty(
+                            "Slice",
+                            vec![crate::types_util::frozen_wrap(
+                                frozen,
+                                prim(Primitive::U8),
+                            )],
+                        )
+                    }))
                 }
                 "try_exists" | "is_file" | "is_dir" | "is_symlink" => {
                     return Some(arity(call, 1).map(|_| bool_ty()))
@@ -357,9 +374,11 @@ impl Checker {
         }
         if let Some(elem) = slice_element_type(recv_ty) {
             if name == "as_ptr" {
-                return Some(
-                    arity(call, 1).map(|_| Type::Pointer(Box::new(elem))),
-                );
+                return Some(arity(call, 1).map(|_| {
+                    Type::Pointer(Box::new(crate::types_util::frozen_wrap(
+                        frozen, elem,
+                    )))
+                }));
             }
         }
         // Zig checks the UNPEELED receiver tag for the pointer
@@ -373,7 +392,10 @@ impl Checker {
                     if !is_integer_type(&index_ty) {
                         return Err(type_mismatch());
                     }
-                    Ok(recv_ty.clone())
+                    Ok(crate::types_util::frozen_wrap(
+                        frozen,
+                        recv_ty.clone(),
+                    ))
                 })());
             }
         }
@@ -384,18 +406,19 @@ impl Checker {
         &mut self,
         call: &CallExpr,
         recv_ty: &Type,
+        frozen: bool,
     ) -> Option<CheckResult<Type>> {
         if let Some((key, value)) = ud2(recv_ty, "HashMap") {
-            return self.leaf_map(call, key, value, false, "HashMap");
+            return self.leaf_map(call, key, value, false, "HashMap", frozen);
         }
         if let Some((key, value)) = ud2(recv_ty, "BTreeMap") {
-            return self.leaf_map(call, key, value, true, "BTreeMap");
+            return self.leaf_map(call, key, value, true, "BTreeMap", frozen);
         }
         if let Some(key) = ud_inner(recv_ty, "HashSet") {
-            return self.leaf_set(call, key, false, "HashSet");
+            return self.leaf_set(call, key, false, "HashSet", frozen);
         }
         if let Some(key) = ud_inner(recv_ty, "BTreeSet") {
-            return self.leaf_set(call, key, true, "BTreeSet");
+            return self.leaf_set(call, key, true, "BTreeSet", frozen);
         }
         None
     }
@@ -407,6 +430,7 @@ impl Checker {
         value: Type,
         btree: bool,
         type_name: &str,
+        frozen: bool,
     ) -> Option<CheckResult<Type>> {
         Some(match call.func_name.as_str() {
             "insert" => (|| {
@@ -486,7 +510,9 @@ impl Checker {
                 }
                 Ok(user_ty(
                     "Option",
-                    vec![Type::Borrow(Box::new(value.clone()))],
+                    vec![Type::Borrow(Box::new(
+                        crate::types_util::frozen_wrap(frozen, value.clone()),
+                    ))],
                 ))
             })(),
             "clear" => arity(call, 1).map(|_| void_ty()),
@@ -501,7 +527,10 @@ impl Checker {
             // failing in codegen.
             "keys" if !btree => (|| {
                 arity(call, 1)?;
-                Ok(user_ty("Vec", vec![key.clone()]))
+                Ok(user_ty(
+                    "Vec",
+                    vec![crate::types_util::frozen_wrap(frozen, key.clone())],
+                ))
             })(),
             _ => return None,
         })
@@ -513,6 +542,7 @@ impl Checker {
         key: Type,
         btree: bool,
         type_name: &str,
+        _frozen: bool,
     ) -> Option<CheckResult<Type>> {
         Some(match call.func_name.as_str() {
             "insert" => (|| {
@@ -562,12 +592,15 @@ impl Checker {
         &mut self,
         call: &CallExpr,
         recv_ty: &Type,
+        frozen: bool,
     ) -> Option<CheckResult<Type>> {
         let name = call.func_name.as_str();
         match name {
             "iter" | "into_iter" => {
                 iterable_elem(recv_ty)?;
-                Some(arity(call, 1).map(|_| recv_ty.clone()))
+                Some(arity(call, 1).map(|_| {
+                    crate::types_util::frozen_wrap(frozen, recv_ty.clone())
+                }))
             }
             // P1 iter adapters (Zig type_checker.zig :10806 /
             // :10813, LINE-FITER-TEXT-PORT): rev / skip / take
@@ -578,7 +611,9 @@ impl Checker {
             // compose with sum / count / max and with each other.
             "rev" => {
                 iterable_elem(recv_ty)?;
-                Some(arity(call, 1).map(|_| recv_ty.clone()))
+                Some(arity(call, 1).map(|_| {
+                    crate::types_util::frozen_wrap(frozen, recv_ty.clone())
+                }))
             }
             "skip" | "take" => {
                 iterable_elem(recv_ty)?;
@@ -588,12 +623,17 @@ impl Checker {
                     if !is_integer_type(&count_ty) {
                         return Err(type_mismatch());
                     }
-                    Ok(recv_ty.clone())
+                    Ok(crate::types_util::frozen_wrap(
+                        frozen,
+                        recv_ty.clone(),
+                    ))
                 })())
             }
             "copied" => {
                 iterable_elem(recv_ty)?;
-                Some(arity(call, 1).map(|_| recv_ty.clone()))
+                Some(arity(call, 1).map(|_| {
+                    crate::types_util::frozen_wrap(frozen, recv_ty.clone())
+                }))
             }
             "collect" => {
                 let elem = iterable_elem(recv_ty)?;
@@ -633,6 +673,9 @@ impl Checker {
                     Some((e, len)) => (e, Some(len)),
                     None => (vec_like_elem(recv_ty)?, None),
                 };
+                // frozen-p1 58861 (S2): closure elements of a
+                // frozen collection are frozen (design §3.3).
+                let elem = crate::types_util::frozen_wrap(frozen, elem);
                 Some(match name {
                     "map" => (|| {
                         arity(call, 2)?;
@@ -658,7 +701,10 @@ impl Checker {
                         {
                             return Err(type_mismatch());
                         }
-                        Ok(recv_ty.clone())
+                        Ok(crate::types_util::frozen_wrap(
+                            frozen,
+                            recv_ty.clone(),
+                        ))
                     })(),
                     _ => (|| {
                         arity(call, 3)?;
@@ -718,6 +764,9 @@ impl Checker {
     pub(crate) fn leaf_remove(&mut self, call: &CallExpr) -> CheckResult<Type> {
         arity(call, 2)?;
         let recv_ty = self.check_expr(&call.args[0])?;
+        if let Some(d) = self.frozen_leaf_receiver_gate(call, &recv_ty) {
+            return Err(d);
+        }
         let elem = vec_element_type(&recv_ty).ok_or_else(type_mismatch)?;
         let index_ty = self.check_expr(&call.args[1])?;
         if !is_numeric_type(&index_ty) || matches!(elem, Type::Infer) {

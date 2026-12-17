@@ -742,13 +742,25 @@ impl Checker {
     }
 
     fn check_func_body(&mut self, func: &FuncDecl, _ret_ty: &Type) -> CheckResult<()> {
+        // frozen-p1 58861 (S2): a frozen parameter's freeze
+        // site degenerates to the function definition vicinity
+        // (Param carries no line; first body statement line).
+        let param_line = func
+            .body
+            .first()
+            .map(|n| crate::check_freeze::node_stmt_line(n))
+            .unwrap_or(0);
         for param in &func.params {
             let ty = if param.is_borrow {
                 crate::checker::make_borrow_type(&param.ty)
             } else {
                 (*param.ty).clone()
             };
+            let is_frozen = crate::types_util::type_is_frozen_head(&ty);
             self.define_symbol(&param.name, ty, false)?;
+            if is_frozen {
+                self.record_frozen_line(&param.name, param_line);
+            }
         }
         self.check_block(&func.body)
     }

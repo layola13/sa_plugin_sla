@@ -87,7 +87,17 @@ impl Checker {
         match node {
             Node::BorrowExpr(b) => {
                 if let Some(root) = spawn_place_root(&b.expr) {
-                    if !inner.iter().any(|n| n == root) && self.lookup_ty(root).is_some() {
+                    // frozen-p1 58861 (S2): borrowing a frozen
+                    // enclosing value across the spawn boundary
+                    // is legal (immortal, never written).
+                    let frozen_root = self
+                        .lookup_ty(root)
+                        .map(|t| crate::types_util::type_is_frozen_head(&t))
+                        .unwrap_or(false);
+                    if !frozen_root
+                        && !inner.iter().any(|n| n == root)
+                        && self.lookup_ty(root).is_some()
+                    {
                         return Err(spawn_escape(format!(
                             "BorrowEscape: thread::spawn: closure borrows `{root}` from the enclosing scope, which would dangle or race across the thread boundary; pass an owned value (such as an Arc clone) or a raw pointer instead"
                         )));
@@ -98,7 +108,11 @@ impl Checker {
             Node::Identifier(name) => {
                 if !inner.iter().any(|n| n == name) {
                     if let Some(ty) = self.lookup_ty(name) {
-                        if self.go_type_has_borrow(&ty, 0) {
+                        // frozen-p1 58861 (S2): a frozen (or
+                        // frozen-borrow) capture crosses freely.
+                        if !crate::types_util::type_is_frozen_head(&ty)
+                            && self.go_type_has_borrow(&ty, 0)
+                        {
                             return Err(spawn_escape(format!(
                                 "BorrowEscape: thread::spawn: closure captures borrowed value `{name}` from the enclosing scope, which would dangle or race across the thread boundary; pass an owned value (such as an Arc clone) or a raw pointer instead"
                             )));

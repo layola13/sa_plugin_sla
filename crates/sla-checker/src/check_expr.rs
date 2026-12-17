@@ -120,7 +120,40 @@ impl Checker {
             Node::CastExpr(c) => {
                 let inner = self.check_expr(&c.expr)?;
                 let target = (*c.ty).clone();
-                if crate::check_expr_util::cast_allowed(&inner, &target) {
+                // frozen-p1 58861 (S2): SLA-FROZEN-002 — a cast
+                // may not strip frozen from a carrier value
+                // (the write would then flow through a plain
+                // pointer/borrow). Scalar copies cast freely;
+                // `frozen T as frozen U` judges the inner cast.
+                let inner_frozen =
+                    crate::types_util::type_is_frozen_head(&inner);
+                let target_frozen =
+                    crate::types_util::type_is_frozen_head(&target);
+                let inner_base = crate::types_util::peel_frozen(&inner);
+                let scalar_copy = inner_frozen
+                    && matches!(inner_base, Type::Primitive(_))
+                    && crate::check_expr_util::cast_allowed(
+                        &inner_base,
+                        &target,
+                    );
+                if inner_frozen && !target_frozen && !scalar_copy {
+                    return Err(self.frozen_write_diag(
+                        crate::check_arena::value_line(node),
+                        crate::types_util::root_identifier_deep(&c.expr),
+                        "cannot cast away frozen to a mutable carrier",
+                    ));
+                }
+                let allowed = if inner_frozen && target_frozen {
+                    crate::check_expr_util::cast_allowed(
+                        &inner_base,
+                        &crate::types_util::peel_frozen(&target),
+                    )
+                } else if scalar_copy {
+                    true
+                } else {
+                    crate::check_expr_util::cast_allowed(&inner, &target)
+                };
+                if allowed {
                     Ok(target)
                 } else {
                     Err(Diagnostic::new(
@@ -236,15 +269,26 @@ impl Checker {
                 if matches!(operand_ty, Type::Infer) {
                     return Ok(operand_ty);
                 }
-                if let Some(unwrapped) = option_inner_type(&operand_ty) {
+                // frozen-p1 58861 (S2): `?` on a frozen
+                // Option/Result yields a frozen payload.
+                let operand_frozen =
+                    crate::types_util::type_is_frozen_head(&operand_ty);
+                let operand_base = crate::types_util::peel_frozen(&operand_ty);
+                if let Some(unwrapped) = option_inner_type(&operand_base) {
                     self.record_try_cleanup(node, &t.expr);
-                    return Ok(unwrapped);
+                    return Ok(crate::types_util::frozen_wrap(
+                        operand_frozen,
+                        unwrapped,
+                    ));
                 }
-                if let Some(unwrapped) = result_ok_type(&operand_ty) {
+                if let Some(unwrapped) = result_ok_type(&operand_base) {
                     self.record_try_cleanup(node, &t.expr);
-                    return Ok(unwrapped);
+                    return Ok(crate::types_util::frozen_wrap(
+                        operand_frozen,
+                        unwrapped,
+                    ));
                 }
-                let peeled = crate::check_expr_util::peel_borrow_pointer(&operand_ty).clone();
+                let peeled = crate::check_expr_util::peel_borrow_pointer(&operand_base).clone();
                 match &peeled {
                     Type::UserDefined(u) => {
                         let info = match self.structs.get(&u.name) {
@@ -263,7 +307,10 @@ impl Checker {
                             Some(value_ty) => {
                                 let value_ty = value_ty.clone();
                                 self.record_try_cleanup(node, &t.expr);
-                                Ok(value_ty)
+                                Ok(crate::types_util::frozen_wrap(
+                                    operand_frozen,
+                                    value_ty,
+                                ))
                             }
                             None => Err(Diagnostic::new(
                                 ErrorKind::FieldNotFound,
@@ -383,10 +430,21 @@ impl Checker {
                 // R-3: raise a deferred route-3 arena escape.
                 if r.is_ok() {
                     if let Some(msg) = self.arena_pending_escape.take() {
-                        return Err(Diagnostic::new(ErrorKind::ArenaEscape, msg));
+                        let diag = Diagnostic::new(ErrorKind::ArenaEscape, msg);
+                        let diag = match self.arena_pending_escape_points.take() {
+                            Some((escape, anchor, is_promote)) => diag
+                                .with_point("escape site", escape)
+                                .with_point(
+                                    if is_promote { "promote site" } else { "arena root site" },
+                                    anchor,
+                                ),
+                            None => diag,
+                        };
+                        return Err(diag);
                     }
                 } else {
                     self.arena_pending_escape = None;
+                    self.arena_pending_escape_points = None;
                 }
                 r
             }

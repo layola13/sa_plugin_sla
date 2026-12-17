@@ -89,6 +89,12 @@ impl<'a> Parser<'a> {
                 None => Err(self.err_here(ParseErrorKind::UnexpectedTypeToken)),
             };
         }
+        if name == "frozen" {
+            // frozen-p1 58861 (S2): `frozen T` type spelling
+            // (design §3.1; `future<T>` precedent below).
+            let inner = self.parse_type()?;
+            return Ok(Type::Frozen(Box::new(inner)));
+        }
         if let Some(prim) = primitive_by_name(name) {
             return Ok(Type::Primitive(prim));
         }

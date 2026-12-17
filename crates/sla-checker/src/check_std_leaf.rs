@@ -207,6 +207,9 @@ impl Checker {
         &mut self,
         call: &CallExpr,
         recv_ty: &Type,
+        // frozen-p1 58861 (S2): receiver was frozen-headed
+        // (projection results stay frozen).
+        frozen: bool,
     ) -> Option<CheckResult<Type>> {
         let name = call.func_name.as_str();
         let argc = call.args.len();
@@ -229,7 +232,12 @@ impl Checker {
                             return Err(arity(name, 1, argc));
                         }
                         match inner {
-                            Type::Borrow(b) => Ok(option_ty((*b).clone())),
+                            Type::Borrow(b) => Ok(option_ty(
+                                crate::types_util::frozen_wrap(
+                                    frozen,
+                                    (*b).clone(),
+                                ),
+                            )),
                             other => Err(mismatch(format!(
                                 "TypeMismatch: copied expects an Option of a borrow, actual Option<{}>",
                                 type_desc(&other)
@@ -246,7 +254,14 @@ impl Checker {
                         if params.len() != 1 {
                             return Err(arity(name, 1, params.len()));
                         }
-                        if !types_equal(&params[0], &inner) {
+                        if !types_equal(
+                            &params[0],
+                            &crate::types_util::frozen_wrap(
+                                frozen,
+                                inner.clone(),
+                            ),
+                        ) && !types_equal(&params[0], &inner)
+                        {
                             return Err(mismatch(format!(
                                 "TypeMismatch: Option::map closure parameter expects {}, actual {}",
                                 type_desc(&inner),
@@ -265,7 +280,14 @@ impl Checker {
                         if params.len() != 1 {
                             return Err(arity(name, 1, params.len()));
                         }
-                        if !types_equal(&params[0], &inner) {
+                        if !types_equal(
+                            &params[0],
+                            &crate::types_util::frozen_wrap(
+                                frozen,
+                                inner.clone(),
+                            ),
+                        ) && !types_equal(&params[0], &inner)
+                        {
                             return Err(mismatch(format!(
                                 "TypeMismatch: Option::and_then closure parameter expects {}, actual {}",
                                 type_desc(&inner),
@@ -286,7 +308,7 @@ impl Checker {
                         if argc != 1 {
                             return Err(arity(name, 1, argc));
                         }
-                        Ok(inner)
+                        Ok(crate::types_util::frozen_wrap(frozen, inner))
                     })());
                 }
                 "unwrap_or" => {
@@ -295,12 +317,28 @@ impl Checker {
                             return Err(arity(name, 2, argc));
                         }
                         let default_ty = self.check_expr(&call.args[1])?;
-                        if !types_equal(&inner, &default_ty) {
+                        let default_base =
+                            crate::types_util::peel_frozen(&default_ty);
+                        if !types_equal(&inner, &default_base) {
                             return Err(mismatch(format!(
                                 "TypeMismatch: unwrap_or default expects {}, actual {}",
                                 type_desc(&inner),
                                 type_desc(&default_ty)
                             )));
+                        }
+                        if frozen && !self.type_is_copy(&inner) {
+                            if !crate::types_util::type_is_frozen_head(
+                                &default_ty,
+                            ) {
+                                return Err(mismatch(format!(
+                                    "TypeMismatch: unwrap_or default expects {}, actual {}",
+                                    type_desc(&inner),
+                                    type_desc(&default_ty)
+                                )));
+                            }
+                            return Ok(crate::types_util::frozen_wrap(
+                                frozen, inner,
+                            ));
                         }
                         Ok(inner)
                     })());
@@ -314,12 +352,25 @@ impl Checker {
                         if !params.is_empty() {
                             return Err(arity(name, 0, params.len()));
                         }
-                        if !types_equal(&inner, &ret) {
+                        let ret_base = crate::types_util::peel_frozen(&ret);
+                        if !types_equal(&inner, &ret_base) {
                             return Err(mismatch(format!(
                                 "TypeMismatch: unwrap_or_else closure returns {}, expected {}",
                                 type_desc(&ret),
                                 type_desc(&inner)
                             )));
+                        }
+                        if frozen && !self.type_is_copy(&inner) {
+                            if !crate::types_util::type_is_frozen_head(&ret) {
+                                return Err(mismatch(format!(
+                                    "TypeMismatch: unwrap_or_else closure returns {}, expected {}",
+                                    type_desc(&ret),
+                                    type_desc(&inner)
+                                )));
+                            }
+                            return Ok(crate::types_util::frozen_wrap(
+                                frozen, inner,
+                            ));
                         }
                         Ok(inner)
                     })());
@@ -351,7 +402,11 @@ impl Checker {
                         if params.len() != 1 {
                             return Err(arity(name, 1, params.len()));
                         }
-                        if !types_equal(&params[0], &ok) {
+                        if !types_equal(
+                            &params[0],
+                            &crate::types_util::frozen_wrap(frozen, ok.clone()),
+                        ) && !types_equal(&params[0], &ok)
+                        {
                             return Err(mismatch(format!(
                                 "TypeMismatch: Result::map closure parameter expects {}, actual {}",
                                 type_desc(&ok),
@@ -366,7 +421,7 @@ impl Checker {
                         if argc != 1 {
                             return Err(arity(name, 1, argc));
                         }
-                        Ok(ok)
+                        Ok(crate::types_util::frozen_wrap(frozen, ok))
                     })());
                 }
                 "unwrap_or" => {
@@ -375,12 +430,28 @@ impl Checker {
                             return Err(arity(name, 2, argc));
                         }
                         let default_ty = self.check_expr(&call.args[1])?;
-                        if !types_equal(&ok, &default_ty) {
+                        let default_base =
+                            crate::types_util::peel_frozen(&default_ty);
+                        if !types_equal(&ok, &default_base) {
                             return Err(mismatch(format!(
                                 "TypeMismatch: unwrap_or default expects {}, actual {}",
                                 type_desc(&ok),
                                 type_desc(&default_ty)
                             )));
+                        }
+                        if frozen && !self.type_is_copy(&ok) {
+                            if !crate::types_util::type_is_frozen_head(
+                                &default_ty,
+                            ) {
+                                return Err(mismatch(format!(
+                                    "TypeMismatch: unwrap_or default expects {}, actual {}",
+                                    type_desc(&ok),
+                                    type_desc(&default_ty)
+                                )));
+                            }
+                            return Ok(crate::types_util::frozen_wrap(
+                                frozen, ok,
+                            ));
                         }
                         Ok(ok)
                     })());
@@ -425,7 +496,10 @@ impl Checker {
                     if argc != 1 {
                         return Err(arity(name, 1, argc));
                     }
-                    Ok(make_borrow_type(&inner))
+                    Ok(make_borrow_type(&crate::types_util::frozen_wrap(
+                        frozen,
+                        inner.clone(),
+                    )))
                 })());
             }
         }

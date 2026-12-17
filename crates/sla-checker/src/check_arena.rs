@@ -290,7 +290,21 @@ impl Checker {
         // membership in that frame) instead of the generic
         // root registration below.
         if let Node::CallExpr(call) = value {
-            if is_region_promote_call(call) {
+            // frozen-p1 58861 (S2): `freeze(^region_promote(v))`
+            // binds a frozen value in the promote's TARGET
+            // domain (X1 combination point) — same registration
+            // as the bare promote result.
+            let promote_shaped = is_region_promote_call(call)
+                || (call.func_name == "freeze"
+                    && call.args.len() == 1
+                    && matches!(
+                        &call.args[0],
+                        Node::MoveExpr(m) if matches!(
+                            &*m.expr,
+                            Node::CallExpr(pc) if is_region_promote_call(pc)
+                        )
+                    ));
+            if promote_shaped {
                 if let Some(p) = take_pending_promote() {
                     self.register_promoted(name, p.target, p.call_line);
                     return Ok(());
@@ -762,18 +776,131 @@ impl Checker {
         }
     }
 
+    /// frozen-p1 58861 (S2, muse 59317): the definition line of
+    /// the first current-domain root `expr` reaches (0 when
+    /// none) — the arena anchor point of the escape/goroutine
+    /// diagnostics (SLA-FROZEN-005 reuses these codes, and the
+    /// two-point form is required).
+    fn expr_root_line(&self, expr: &Node) -> u32 {
+        match expr {
+            Node::Identifier(name) => {
+                if self.is_current_root(name) {
+                    self.root_def_line(name)
+                } else {
+                    0
+                }
+            }
+            Node::CallExpr(call) => call
+                .args
+                .iter()
+                .map(|a| self.expr_root_line(a))
+                .find(|l| *l > 0)
+                .unwrap_or(0),
+            Node::BinaryExpr(b) => {
+                let l = self.expr_root_line(&b.left);
+                if l > 0 { l } else { self.expr_root_line(&b.right) }
+            }
+            Node::CastExpr(c) => self.expr_root_line(&c.expr),
+            Node::MoveExpr(m) => self.expr_root_line(&m.expr),
+            Node::BorrowExpr(b) => self.expr_root_line(&b.expr),
+            Node::TryExpr(t) => self.expr_root_line(&t.expr),
+            Node::FieldExpr(f) => self.expr_root_line(&f.expr),
+            Node::IndexExpr(i) => {
+                let l = self.expr_root_line(&i.target);
+                if l > 0 { l } else { self.expr_root_line(&i.index) }
+            }
+            Node::StructLiteral(lit) => lit
+                .fields
+                .iter()
+                .map(|f| self.expr_root_line(&f.value))
+                .find(|l| *l > 0)
+                .unwrap_or(0),
+            Node::EnumLiteral(lit) => lit
+                .fields
+                .iter()
+                .map(|f| self.expr_root_line(&f.value))
+                .find(|l| *l > 0)
+                .unwrap_or(0),
+            Node::TupleLiteral(lit) => lit
+                .elements
+                .iter()
+                .map(|e| self.expr_root_line(e))
+                .find(|l| *l > 0)
+                .unwrap_or(0),
+            Node::ArrayLiteral(lit) => lit
+                .elements
+                .iter()
+                .map(|e| self.expr_root_line(e))
+                .find(|l| *l > 0)
+                .unwrap_or(0),
+            _ => 0,
+        }
+    }
+
+    /// frozen-p1 58861 (S2, muse 59317): the promote call line of
+    /// the first promoted-arena identifier `expr` reaches (0
+    /// when none) — the anchor point of the promoted arms.
+    fn expr_promoted_line(&self, expr: &Node) -> u32 {
+        match expr {
+            Node::Identifier(name) => self
+                .promoted_binding(name)
+                .filter(|_| self.promoted_arena_target(name).is_some())
+                .map(|p| p.call_line)
+                .unwrap_or(0),
+            Node::CallExpr(call) => call
+                .args
+                .iter()
+                .map(|a| self.expr_promoted_line(a))
+                .find(|l| *l > 0)
+                .unwrap_or(0),
+            Node::CastExpr(c) => self.expr_promoted_line(&c.expr),
+            Node::MoveExpr(m) => self.expr_promoted_line(&m.expr),
+            Node::BorrowExpr(b) => self.expr_promoted_line(&b.expr),
+            Node::TryExpr(t) => self.expr_promoted_line(&t.expr),
+            Node::FieldExpr(f) => self.expr_promoted_line(&f.expr),
+            Node::IndexExpr(i) => self.expr_promoted_line(&i.target),
+            Node::StructLiteral(lit) => lit
+                .fields
+                .iter()
+                .map(|f| self.expr_promoted_line(&f.value))
+                .find(|l| *l > 0)
+                .unwrap_or(0),
+            Node::TupleLiteral(lit) => lit
+                .elements
+                .iter()
+                .map(|e| self.expr_promoted_line(e))
+                .find(|l| *l > 0)
+                .unwrap_or(0),
+            _ => 0,
+        }
+    }
+
     /// Return gate (escape route 1): a return value that reaches a
     /// current-domain root moves block memory to the caller.
-    pub fn arena_check_return(&self, value: Option<&Node>) -> CheckResult<()> {
+    pub fn arena_check_return(
+        &self,
+        value: Option<&Node>,
+        // frozen-p1 58861 (S2, muse 59317): the return
+        // statement's line, for the escape point (identifier
+        // values carry no line of their own).
+        stmt_line: u32,
+    ) -> CheckResult<()> {
         if !arena_active() {
             return Ok(());
         }
         if let Some(v) = value {
+            let escape_line = if stmt_line != 0 {
+                stmt_line
+            } else {
+                value_line(v)
+            };
             if self.expr_reaches_current_root(v) {
                 return Err(err(
                     ErrorKind::ArenaEscape,
                     "ArenaEscape: returning an arena-owned value moves it out of its arena domain; clone it out explicitly".to_string(),
-                ));
+                )
+                .with_point("escape site", escape_line)
+                .with_point("arena root site", self.expr_root_line(v)));
             }
             // region-p3 58457 (S3): a promoted value that still
             // belongs to an outer arena domain escapes that
@@ -783,7 +910,9 @@ impl Checker {
                 return Err(err(
                     ErrorKind::ArenaEscape,
                     "ArenaEscape: returning a promoted value that still belongs to an outer arena domain moves it out of that domain; promote it again to the ordinary domain".to_string(),
-                ));
+                )
+                .with_point("escape site", escape_line)
+                .with_point("promote site", self.expr_promoted_line(v)));
             }
             // The return gate runs before the value is
             // checked, so the promote target is derived
@@ -795,7 +924,9 @@ impl Checker {
                         return Err(err(
                             ErrorKind::ArenaEscape,
                             "ArenaEscape: returning a value promoted only to an outer arena domain moves it out of that domain; promote it again to the ordinary domain".to_string(),
-                        ));
+                        )
+                        .with_point("escape site", escape_line)
+                        .with_point("promote site", call.line));
                     }
                 }
             }
@@ -845,7 +976,12 @@ impl Checker {
                     format!(
                         "ArenaEscape: storing an arena-owned value into outer-domain place `{name}` moves it out of its arena domain"
                     ),
-                ));
+                )
+                .with_point(
+                    "escape site",
+                    if stmt_line != 0 { stmt_line } else { value_line(value) },
+                )
+                .with_point("arena root site", self.expr_root_line(value)));
             }
             if !self.is_current_root(name) && self.expr_reaches_promoted_arena(value) {
                 return Err(err(
@@ -853,7 +989,12 @@ impl Checker {
                     format!(
                         "ArenaEscape: storing a promoted value that still belongs to an arena domain into outer-domain place `{name}` moves it out of that domain"
                     ),
-                ));
+                )
+                .with_point(
+                    "escape site",
+                    if stmt_line != 0 { stmt_line } else { value_line(value) },
+                )
+                .with_point("promote site", self.expr_promoted_line(value)));
             }
         }
         Ok(())
@@ -888,7 +1029,9 @@ impl Checker {
                     return Err(err(
                         ErrorKind::ArenaGoroutine,
                         "ArenaGoroutine: passing an arena-owned value to a spawned function crosses the goroutine boundary; clone it out first".to_string(),
-                    ));
+                    )
+                    .with_point("spawn site", call.line)
+                    .with_point("arena root site", self.expr_root_line(a)));
                 }
                 // region-p3 58457 (S3): a promoted value still
                 // owned by an arena domain crosses the same
@@ -897,7 +1040,9 @@ impl Checker {
                     return Err(err(
                         ErrorKind::ArenaGoroutine,
                         "ArenaGoroutine: passing a promoted value that still belongs to an arena domain to a spawned function crosses the goroutine boundary; promote it to the ordinary domain first".to_string(),
-                    ));
+                    )
+                    .with_point("spawn site", call.line)
+                    .with_point("promote site", self.expr_promoted_line(a)));
                 }
             }
             return Ok(());
@@ -921,7 +1066,9 @@ impl Checker {
                                 return Err(err(
                                     ErrorKind::ArenaGoroutine,
                                     "ArenaGoroutine: sending an arena-owned value on a channel crosses the goroutine boundary; clone it out first".to_string(),
-                                ));
+                                )
+                                .with_point("send site", call.line)
+                                .with_point("arena root site", self.expr_root_line(a)));
                             }
                             // region-p3 58457 (S3): promoted
                             // values still in an arena domain
@@ -930,7 +1077,9 @@ impl Checker {
                                 return Err(err(
                                     ErrorKind::ArenaGoroutine,
                                     "ArenaGoroutine: sending a promoted value that still belongs to an arena domain on a channel crosses the goroutine boundary; promote it to the ordinary domain first".to_string(),
-                                ));
+                                )
+                                .with_point("send site", call.line)
+                                .with_point("promote site", self.expr_promoted_line(a)));
                             }
                         }
                         return Ok(());
@@ -972,7 +1121,9 @@ impl Checker {
                             "ArenaEscape: passing arena-owned value `{name}` by value to `{}` moves it out of its arena domain; pass a borrow or clone it",
                             call.func_name
                         ),
-                    ));
+                    )
+                    .with_point("escape site", call.line)
+                    .with_point("arena root site", self.root_def_line(name)));
                 }
                 // region-p3 58457 (S3): a promoted value still
                 // owned by an arena domain escapes it the same
@@ -984,6 +1135,11 @@ impl Checker {
                             "ArenaEscape: passing promoted value `{name}` by value to `{}` moves it out of the arena domain it still belongs to; pass a borrow or promote it to the ordinary domain",
                             call.func_name
                         ),
+                    )
+                    .with_point("escape site", call.line)
+                    .with_point(
+                        "promote site",
+                        self.promoted_binding(name).map(|p| p.call_line).unwrap_or(0),
                     ));
                 }
             }
@@ -1112,6 +1268,17 @@ impl Checker {
                 self.arena_pending_escape = Some(format!(
                     "ArenaEscape: passing arena-owned value `{name}` by value to `{}` moves it out of its arena domain; pass a borrow or clone it",
                     call.func_name
+                ));
+                // frozen-p1 58861 (S2, muse 59317): the two
+                // points ride along to the raise site.
+                self.arena_pending_escape_points = Some((
+                    call.line,
+                    if promoted_arena {
+                        self.promoted_binding(name).map(|p| p.call_line).unwrap_or(0)
+                    } else {
+                        self.root_def_line(name)
+                    },
+                    promoted_arena,
                 ));
                 return;
             }

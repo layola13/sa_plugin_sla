@@ -113,15 +113,18 @@ impl Checker {
         if call.args.is_empty() {
             return None;
         }
-        let recv_ty = match self.check_expr(&call.args[0]) {
+        let recv_ty_raw = match self.check_expr(&call.args[0]) {
             Ok(t) => t,
             Err(e) => return Some(Err(e)),
         };
-        // frozen-p1 58861 (S1): read-only receiver matching
-        // peels the frozen wrapper (mutating-receiver rejection
-        // is S2's SLA-FROZEN-002).
-        let recv_ty = crate::types_util::peel_frozen(&recv_ty);
-        let segments: [fn(&mut Checker, &CallExpr, &Type) -> Option<CheckResult<Type>>; 16] = [
+        // frozen-p1 58861 (S1/S2): read-only receiver matching
+        // peels the frozen wrapper; the S2 gate below rejects
+        // mutating leaf claims on a frozen receiver
+        // (SLA-FROZEN-002) and segments propagate Frozen into
+        // projection results.
+        let frozen = crate::types_util::type_is_frozen_head(&recv_ty_raw);
+        let recv_ty = crate::types_util::peel_frozen(&recv_ty_raw);
+        let segments: [fn(&mut Checker, &CallExpr, &Type, bool) -> Option<CheckResult<Type>>; 16] = [
             Self::seg_option,
             Self::seg_result,
             Self::seg_atomic_i32,
@@ -140,11 +143,23 @@ impl Checker {
             Self::seg_maps_sets,
         ];
         for seg in segments {
-            if let Some(r) = seg(self, call, &recv_ty) {
+            if let Some(r) = seg(self, call, &recv_ty, frozen) {
+                if let Some(d) =
+                    self.frozen_leaf_receiver_gate(call, &recv_ty_raw)
+                {
+                    return Some(Err(d));
+                }
                 return Some(r);
             }
         }
-        self.leaf_iterable(call, &recv_ty)
+        let r = self.leaf_iterable(call, &recv_ty, frozen);
+        if r.is_some() {
+            if let Some(d) = self.frozen_leaf_receiver_gate(call, &recv_ty_raw)
+            {
+                return Some(Err(d));
+            }
+        }
+        r
     }
 
     // -- closure arguments with context ----------------------------
@@ -406,6 +421,9 @@ impl Checker {
     fn leaf_push(&mut self, call: &CallExpr) -> CheckResult<Type> {
         arity(call, 2)?;
         let recv_ty = self.check_expr(&call.args[0])?;
+        if let Some(d) = self.frozen_leaf_receiver_gate(call, &recv_ty) {
+            return Err(d);
+        }
         let elem = vec_like_elem(&recv_ty).ok_or_else(type_mismatch)?;
         let arg_ty = self.check_expr(&call.args[1])?;
         if !types_equal(&elem, &arg_ty) {
@@ -439,6 +457,9 @@ impl Checker {
     fn leaf_pop(&mut self, call: &CallExpr) -> CheckResult<Type> {
         arity(call, 1)?;
         let recv_ty = self.check_expr(&call.args[0])?;
+        if let Some(d) = self.frozen_leaf_receiver_gate(call, &recv_ty) {
+            return Err(d);
+        }
         let elem = vec_element_type(&recv_ty).ok_or_else(type_mismatch)?;
         if matches!(elem, Type::Infer) {
             return Err(type_mismatch());
@@ -453,6 +474,7 @@ impl Checker {
         &mut self,
         call: &CallExpr,
         recv_ty: &Type,
+        frozen: bool,
     ) -> Option<CheckResult<Type>> {
         let inner = option_inner_type(recv_ty)?;
         let name = call.func_name.as_str();
@@ -464,13 +486,20 @@ impl Checker {
                 arity(call, 1)?;
                 match &inner {
                     Type::Borrow(b) => {
-                        Ok(user_ty("Option", vec![(**b).clone()]))
+                        Ok(user_ty(
+                            "Option",
+                            vec![crate::types_util::frozen_wrap(
+                                frozen,
+                                (**b).clone(),
+                            )],
+                        ))
                     }
                     _ => Err(type_mismatch()),
                 }
             })(),
             "map" => (|| {
                 arity(call, 2)?;
+                let inner = crate::types_util::frozen_wrap(frozen, inner.clone());
                 let (params, ret) =
                     self.check_closure_arg(&call.args[1], &[inner.clone()])?;
                 Self::closure_gate(&params, 1, Some(&inner))?;
@@ -478,6 +507,7 @@ impl Checker {
             })(),
             "and_then" => (|| {
                 arity(call, 2)?;
+                let inner = crate::types_util::frozen_wrap(frozen, inner.clone());
                 let (params, ret) =
                     self.check_closure_arg(&call.args[1], &[inner.clone()])?;
                 Self::closure_gate(&params, 1, Some(&inner))?;
@@ -486,12 +516,27 @@ impl Checker {
                 }
                 Ok(ret)
             })(),
-            "unwrap" => arity(call, 1).map(|_| inner.clone()),
+            "unwrap" => arity(call, 1)
+                .map(|_| crate::types_util::frozen_wrap(frozen, inner.clone())),
             "unwrap_or" => (|| {
                 arity(call, 2)?;
                 let default_ty = self.check_expr(&call.args[1])?;
-                if !types_equal(&inner, &default_ty) {
+                // frozen-p1 58861 (S2): the result aliases the
+                // frozen payload or the default; a non-copy
+                // default must itself be frozen for the result
+                // to stay frozen.
+                let default_base = crate::types_util::peel_frozen(&default_ty);
+                if !types_equal(&inner, &default_base) {
                     return Err(type_mismatch());
+                }
+                if frozen && !self.type_is_copy(&inner) {
+                    if !crate::types_util::type_is_frozen_head(&default_ty) {
+                        return Err(type_mismatch());
+                    }
+                    return Ok(crate::types_util::frozen_wrap(
+                        frozen,
+                        inner.clone(),
+                    ));
                 }
                 Ok(inner.clone())
             })(),
@@ -499,12 +544,23 @@ impl Checker {
                 arity(call, 2)?;
                 let (params, ret) = self.check_closure_arg(&call.args[1], &[])?;
                 Self::closure_gate(&params, 0, None)?;
-                if !types_equal(&inner, &ret) {
+                let ret_base = crate::types_util::peel_frozen(&ret);
+                if !types_equal(&inner, &ret_base) {
                     return Err(type_mismatch());
+                }
+                if frozen && !self.type_is_copy(&inner) {
+                    if !crate::types_util::type_is_frozen_head(&ret) {
+                        return Err(type_mismatch());
+                    }
+                    return Ok(crate::types_util::frozen_wrap(
+                        frozen,
+                        inner.clone(),
+                    ));
                 }
                 Ok(inner.clone())
             })(),
-            "unwrap_or_default" => arity(call, 1).map(|_| inner.clone()),
+            "unwrap_or_default" => arity(call, 1)
+                .map(|_| crate::types_util::frozen_wrap(frozen, inner.clone())),
             _ => return None,
         })
     }
@@ -513,6 +569,7 @@ impl Checker {
         &mut self,
         call: &CallExpr,
         recv_ty: &Type,
+        frozen: bool,
     ) -> Option<CheckResult<Type>> {
         let ok = result_ok_type(recv_ty)?;
         let name = call.func_name.as_str();
@@ -521,17 +578,26 @@ impl Checker {
             "map" => (|| {
                 arity(call, 2)?;
                 let err = result_err_type(recv_ty).ok_or_else(type_mismatch)?;
+                let ok = crate::types_util::frozen_wrap(frozen, ok.clone());
                 let (params, ret) =
                     self.check_closure_arg(&call.args[1], &[ok.clone()])?;
                 Self::closure_gate(&params, 1, Some(&ok))?;
                 Ok(user_ty("Result", vec![ret, err]))
             })(),
-            "unwrap" => arity(call, 1).map(|_| ok.clone()),
+            "unwrap" => arity(call, 1)
+                .map(|_| crate::types_util::frozen_wrap(frozen, ok.clone())),
             "unwrap_or" => (|| {
                 arity(call, 2)?;
                 let default_ty = self.check_expr(&call.args[1])?;
-                if !types_equal(&ok, &default_ty) {
+                let default_base = crate::types_util::peel_frozen(&default_ty);
+                if !types_equal(&ok, &default_base) {
                     return Err(type_mismatch());
+                }
+                if frozen && !self.type_is_copy(&ok) {
+                    if !crate::types_util::type_is_frozen_head(&default_ty) {
+                        return Err(type_mismatch());
+                    }
+                    return Ok(crate::types_util::frozen_wrap(frozen, ok.clone()));
                 }
                 Ok(ok.clone())
             })(),
@@ -543,6 +609,7 @@ impl Checker {
         &mut self,
         call: &CallExpr,
         recv_ty: &Type,
+        _frozen: bool,
     ) -> Option<CheckResult<Type>> {
         if ud_name(recv_ty) != Some("AtomicI32") {
             return None;
@@ -554,6 +621,7 @@ impl Checker {
         &mut self,
         call: &CallExpr,
         recv_ty: &Type,
+        _frozen: bool,
     ) -> Option<CheckResult<Type>> {
         if ud_name(recv_ty) != Some("AtomicUsize") {
             return None;
@@ -624,6 +692,7 @@ impl Checker {
         &mut self,
         call: &CallExpr,
         recv_ty: &Type,
+        _frozen: bool,
     ) -> Option<CheckResult<Type>> {
         let inner = ud_inner(recv_ty, "Cell")?;
         Some(match call.func_name.as_str() {
@@ -651,12 +720,17 @@ impl Checker {
         &mut self,
         call: &CallExpr,
         recv_ty: &Type,
+        frozen: bool,
     ) -> Option<CheckResult<Type>> {
         let inner = ud_inner(recv_ty, "RefCell")?;
         match call.func_name.as_str() {
-            "borrow" | "borrow_mut" => {
-                Some(arity(call, 1).map(|_| Type::Borrow(Box::new(inner))))
-            }
+            "borrow" | "borrow_mut" => Some(
+                arity(call, 1).map(|_| {
+                    Type::Borrow(Box::new(crate::types_util::frozen_wrap(
+                        frozen, inner,
+                    )))
+                }),
+            ),
             _ => None,
         }
     }
@@ -665,6 +739,7 @@ impl Checker {
         &mut self,
         call: &CallExpr,
         recv_ty: &Type,
+        _frozen: bool,
     ) -> Option<CheckResult<Type>> {
         let inner = ud_inner(recv_ty, "Mutex")?;
         match call.func_name.as_str() {
@@ -684,6 +759,7 @@ impl Checker {
         &mut self,
         call: &CallExpr,
         recv_ty: &Type,
+        _frozen: bool,
     ) -> Option<CheckResult<Type>> {
         let inner = ud_inner(recv_ty, "RwLock")?;
         let guard = match call.func_name.as_str() {

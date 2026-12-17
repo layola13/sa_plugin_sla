@@ -64,6 +64,6 @@ impl Checker {
                 format!("UndefinedVariable: `{symbol}`"),
             )
         })?;
-        self.check_method_args(name, &sig, &call.args, false)
+        self.check_method_args(name, &sig, &call.args, false, call.line)
     }
 }

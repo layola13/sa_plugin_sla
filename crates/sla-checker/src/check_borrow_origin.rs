@@ -99,6 +99,7 @@ impl Checker {
         self.origin_views.clear();
         self.origin_invalidated.clear();
         self.def_lines.clear();
+        self.frozen_lines.clear();
     }
 
     /// Look up a binding's view owner.

@@ -301,11 +301,12 @@ impl Checker {
                         &adjusted,
                         &call.args,
                         true,
+                        call.line,
                     );
                 }
             }
         }
-        self.check_method_args(&call.func_name, &sig, &call.args, true)
+        self.check_method_args(&call.func_name, &sig, &call.args, true, call.line)
     }
 
     // -- the shared signature checker (method paths) ----------------
@@ -323,6 +324,25 @@ impl Checker {
     ) -> bool {
         if types_equal(param_ty, &unwrap_borrow_for_call_arg(arg, arg_ty)) {
             return true;
+        }
+        // frozen-p1 58861 (S2): a frozen argument matches a
+        // plain parameter of the peeled type. The
+        // SLA-FROZEN-002 call-site gate has already rejected
+        // may-write parameters before matching runs, so this
+        // acceptance only admits read-only flow.
+        {
+            let eff = unwrap_borrow_for_call_arg(arg, arg_ty);
+            if types_equal(param_ty, &crate::types_util::peel_frozen(&eff)) {
+                return true;
+            }
+            if let Type::Borrow(inner) = &eff {
+                if types_equal(
+                    param_ty,
+                    &Type::Borrow(Box::new(crate::types_util::peel_frozen(inner))),
+                ) {
+                    return true;
+                }
+            }
         }
         if matches!(arg, Node::Literal(Literal::StringVal(_)))
             && is_string_type(param_ty)
@@ -342,7 +362,13 @@ impl Checker {
             return false;
         };
         match param_ty {
-            Type::Pointer(inner) => types_equal(inner, borrow_inner),
+            Type::Pointer(inner) => {
+                types_equal(inner, borrow_inner)
+                    || types_equal(
+                        inner,
+                        &crate::types_util::peel_frozen(borrow_inner),
+                    )
+            }
             _ => false,
         }
     }
@@ -360,6 +386,9 @@ impl Checker {
         sig: &FuncSig,
         args: &[Node],
         auto_borrow_receiver: bool,
+        // frozen-p1 58861 (S2): call line for SLA-FROZEN-002's
+        // write-site point.
+        line: u32,
     ) -> CheckResult<Type> {
         if sig.params.len() != args.len() {
             return Err(Diagnostic::new(
@@ -396,6 +425,11 @@ impl Checker {
                 if let Some(trait_name) = dyn_trait_name(&param.ty) {
                     let trait_name = trait_name.to_string();
                     let arg_ty = self.check_expr(arg)?;
+                    if i > 0 {
+                        let mw =
+                            sig.param_may_write.get(i).copied().unwrap_or(true);
+                        self.frozen_arg_gate(None, i, param, mw, arg, &arg_ty, line)?;
+                    }
                     if let Some(arg_trait) = dyn_trait_name(&arg_ty) {
                         if !self.trait_extends_trait(arg_trait, &trait_name) {
                             return Err(Diagnostic::new(
@@ -437,6 +471,10 @@ impl Checker {
                     Type::Borrow(inner) => (**inner).clone(),
                     other => other.clone(),
                 };
+                // frozen-p1 58861 (S2): the receiver write gate
+                // (check_receiver_call) has already judged a
+                // frozen receiver; matching peels the wrapper.
+                let effective = crate::types_util::peel_frozen(&effective);
                 if let Some(target_trait) = dyn_trait_name(&param.ty) {
                     if let Some(arg_trait) = dyn_trait_name(&effective) {
                         if !self.trait_extends_trait(arg_trait, target_trait) {
@@ -462,9 +500,17 @@ impl Checker {
             }
             if let Type::Borrow(param_inner) = &param.ty {
                 let arg_ty = self.check_expr(arg)?;
+                if i > 0 {
+                    let mw = sig.param_may_write.get(i).copied().unwrap_or(true);
+                    self.frozen_arg_gate(None, i, param, mw, arg, &arg_ty, line)?;
+                }
                 let matched = match &arg_ty {
                     Type::Borrow(arg_inner) => {
                         types_equal(param_inner, arg_inner)
+                            || types_equal(
+                                param_inner,
+                                &crate::types_util::peel_frozen(arg_inner),
+                            )
                             // Same reborrow acceptance as the
                             // plain-call path (check_call_sig.rs):
                             // Zig's one shared plainCallArgMatches
@@ -488,8 +534,18 @@ impl Checker {
             }
             if param.is_borrow && !matches!(arg, Node::BorrowExpr(_)) {
                 let arg_ty = self.check_expr(arg)?;
+                if i > 0 {
+                    let mw = sig.param_may_write.get(i).copied().unwrap_or(true);
+                    self.frozen_arg_gate(None, i, param, mw, arg, &arg_ty, line)?;
+                }
                 let matched = match &arg_ty {
-                    Type::Borrow(inner) => types_equal(&param.ty, inner),
+                    Type::Borrow(inner) => {
+                        types_equal(&param.ty, inner)
+                            || types_equal(
+                                &param.ty,
+                                &crate::types_util::peel_frozen(inner),
+                            )
+                    }
                     _ => false,
                 };
                 if !matched {
@@ -518,6 +574,10 @@ impl Checker {
                 ));
             }
             let arg_ty = self.check_expr(arg)?;
+            if i > 0 {
+                let mw = sig.param_may_write.get(i).copied().unwrap_or(true);
+                self.frozen_arg_gate(None, i, param, mw, arg, &arg_ty, line)?;
+            }
             if !self.plain_call_arg_matches(&param.ty, arg, &arg_ty) {
                 return Err(Diagnostic::new(
                     ErrorKind::TypeMismatch,
@@ -585,8 +645,10 @@ impl Checker {
             Ok(t) => t,
             Err(e) => return Some(Err(e)),
         };
-        // frozen-p1 58861 (S1): receiver matching peels the
-        // frozen wrapper (write gates are S2's SLA-FROZEN-002).
+        // frozen-p1 58861 (S1/S2): receiver matching peels the
+        // frozen wrapper; the S2 gates below reject mutating
+        // methods on a frozen receiver (SLA-FROZEN-002).
+        let frozen = crate::types_util::type_is_frozen_head(&recv_ty);
         let recv_ty = crate::types_util::peel_frozen(&recv_ty);
 
         // 1. Inherent: peel borrow/pointer to a user-defined type.
@@ -598,11 +660,28 @@ impl Checker {
                 .cloned()
                 .or_else(|| self.imported_funcs.get(&key).cloned());
             if let Some(sig) = sig {
+                // frozen-p1 58861 (S2): mutating inherent method
+                // on a frozen receiver (imported methods have
+                // no scannable body — conservative, muse 59169
+                // ruling 2).
+                if frozen
+                    && (!self.param_write_facts.contains_key(&key)
+                        || self.method_is_mutating(&key))
+                {
+                    return Some(Err(self.frozen_write_diag(
+                        call.line,
+                        crate::types_util::root_identifier_deep(&call.args[0]),
+                        &format!(
+                            "cannot call mutating method `{name}` on a frozen value"
+                        ),
+                    )));
+                }
                 return Some(self.check_method_args(
                     name,
                     &sig,
                     &call.args,
                     true,
+                    call.line,
                 ));
             }
         }
@@ -623,12 +702,27 @@ impl Checker {
                         .get(&symbol)
                         .cloned()
                         .or_else(|| self.imported_funcs.get(&symbol).cloned());
+                    if frozen
+                        && (!self.param_write_facts.contains_key(&symbol)
+                            || self.method_is_mutating(&symbol))
+                    {
+                        return Some(Err(self.frozen_write_diag(
+                            call.line,
+                            crate::types_util::root_identifier_deep(
+                                &call.args[0],
+                            ),
+                            &format!(
+                                "cannot call mutating method `{name}` on a frozen value"
+                            ),
+                        )));
+                    }
                     return Some(match sig {
                         Some(sig) => self.check_method_args(
                             name,
                             &sig,
                             &call.args,
                             true,
+                            call.line,
                         ),
                         None => Err(Diagnostic::new(
                             ErrorKind::UndefinedVariable,
@@ -666,6 +760,18 @@ impl Checker {
             });
         if let Some(trait_name) = dyn_name {
             if let Some(method) = self.find_trait_method(&trait_name, name) {
+                // frozen-p1 58861 (S2): dyn methods have no
+                // scannable body — conservative SLA-FROZEN-002
+                // on a frozen receiver (muse 59169 ruling 1).
+                if frozen {
+                    return Some(Err(self.frozen_write_diag(
+                        call.line,
+                        crate::types_util::root_identifier_deep(&call.args[0]),
+                        &format!(
+                            "cannot call dyn method `{name}` on a frozen value"
+                        ),
+                    )));
+                }
                 if method.params.len() != call.args.len() {
                     return Some(Err(Diagnostic::new(
                         ErrorKind::InvalidArgsCount,
@@ -716,6 +822,20 @@ impl Checker {
             ) {
                 Err(e) => return Some(Err(e)),
                 Ok(Some(symbol)) => {
+                    if frozen
+                        && (!self.param_write_facts.contains_key(&symbol)
+                            || self.method_is_mutating(&symbol))
+                    {
+                        return Some(Err(self.frozen_write_diag(
+                            call.line,
+                            crate::types_util::root_identifier_deep(
+                                &call.args[0],
+                            ),
+                            &format!(
+                                "cannot call mutating method `{name}` on a frozen value"
+                            ),
+                        )));
+                    }
                     return Some(
                         self.check_using_extension_call(&symbol, call),
                     )
@@ -735,10 +855,30 @@ impl Checker {
         // on every shared name, so current-head verdicts win;
         // a leaf here can only resolve a call every earlier
         // stage missed.
-        if let Some(result) = self.check_std_receiver_leaf(call, &recv_ty) {
+        if let Some(result) = self.check_std_receiver_leaf(call, &recv_ty, frozen)
+        {
+            if frozen && crate::check_freeze::leaf_method_is_mutating(name) {
+                return Some(Err(self.frozen_write_diag(
+                    call.line,
+                    crate::types_util::root_identifier_deep(&call.args[0]),
+                    &format!(
+                        "cannot call mutating method `{name}` on a frozen value"
+                    ),
+                )));
+            }
             return Some(result);
         }
-        if let Some(result) = self.check_std_receiver_leaf2(call, &recv_ty) {
+        if let Some(result) = self.check_std_receiver_leaf2(call, &recv_ty, frozen)
+        {
+            if frozen && crate::check_freeze::leaf_method_is_mutating(name) {
+                return Some(Err(self.frozen_write_diag(
+                    call.line,
+                    crate::types_util::root_identifier_deep(&call.args[0]),
+                    &format!(
+                        "cannot call mutating method `{name}` on a frozen value"
+                    ),
+                )));
+            }
             return Some(result);
         }
 

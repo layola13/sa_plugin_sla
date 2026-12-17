@@ -51,6 +51,7 @@ impl Checker {
         &mut self,
         call: &CallExpr,
         recv_ty: &Type,
+        frozen: bool,
     ) -> Option<CheckResult<Type>> {
         let name = call.func_name.as_str();
         let argc = call.args.len();
@@ -205,7 +206,10 @@ impl Checker {
                         }
                         Ok(user_ty(
                             "Slice",
-                            vec![Type::Primitive(Primitive::U8)],
+                            vec![crate::types_util::frozen_wrap(
+                                frozen,
+                                Type::Primitive(Primitive::U8),
+                            )],
                         ))
                     })());
                 }
@@ -222,7 +226,7 @@ impl Checker {
         }
 
         // -- map/set arms (check_std_leaf3.rs) --------------------
-        if let Some(r) = self.check_std_map_leaf(call, recv_ty) {
+        if let Some(r) = self.check_std_map_leaf(call, recv_ty, frozen) {
             return Some(r);
         }
 

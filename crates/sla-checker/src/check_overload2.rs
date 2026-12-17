@@ -191,6 +191,11 @@ pub fn extern_member_key(name: &str, sig: &ExternSig) -> String {
 /// match.
 fn extern_spelling_to_type(spelling_raw: &str) -> Option<Type> {
     let spelling = spelling_raw.trim();
+    // frozen-p1 58861 (S2): `frozen T` contract spelling.
+    if let Some(inner) = spelling.strip_prefix("frozen ") {
+        let inner_ty = extern_spelling_to_type(inner)?;
+        return Some(Type::Frozen(Box::new(inner_ty)));
+    }
     if let Some(inner) = spelling
         .strip_prefix('*')
         .or_else(|| spelling.strip_prefix('^'))
@@ -301,6 +306,16 @@ fn primitive_from_spelling(name: &str) -> Option<Primitive> {
 /// anything else demands the same-named user-defined type.
 fn contract_param_matches(spelling_raw: &str, arg: &Node, arg_ty: &Type) -> bool {
     let spelling = spelling_raw.trim();
+    // frozen-p1 58861 (S2): a frozen contract parameter
+    // requires a frozen-head argument whose peeled type
+    // matches the inner spelling.
+    if let Some(inner_spelling) = spelling.strip_prefix("frozen ") {
+        if !crate::types_util::type_is_frozen_head(arg_ty) {
+            return false;
+        }
+        let peeled = crate::types_util::peel_frozen(arg_ty);
+        return contract_param_matches(inner_spelling, arg, &peeled);
+    }
     // unwrapBorrowForCallArg: only an explicit borrow node unwraps.
     let effective: &Type = match (arg, arg_ty) {
         (Node::BorrowExpr(_), Type::Borrow(inner)) => inner,
@@ -727,7 +742,13 @@ impl Checker {
                             sla_ast::overload_member_symbol(name, &tys),
                         );
                     }
-                    self.check_call_args_against_sig(name, &sig, &call.args, &call.generics)
+                    self.check_call_args_against_sig(
+                        name,
+                        &sig,
+                        &call.args,
+                        &call.generics,
+                        call.line,
+                    )
                 }
                 Candidate::Extern(sig) => {
                     let sig = sig.clone();

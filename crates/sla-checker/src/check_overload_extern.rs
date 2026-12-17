@@ -53,6 +53,30 @@ impl Checker {
         }
         for (param, arg) in ext.params.iter().zip(call.args.iter()) {
             let arg_ty = self.check_expr(arg)?;
+            // frozen-p1 58861 (S2): SLA-FROZEN-002 — a frozen
+            // argument may not flow into an extern parameter
+            // whose spelling is not frozen (unknown may-write;
+            // muse 59169 ruling 2).
+            {
+                let spelling = param.ty.trim();
+                let spelling_inner = spelling
+                    .strip_prefix('&')
+                    .or_else(|| spelling.strip_prefix('*'))
+                    .unwrap_or(spelling)
+                    .trim_start();
+                if crate::types_util::type_is_frozen_head(&arg_ty)
+                    && !spelling_inner.starts_with("frozen ")
+                {
+                    return Err(self.frozen_write_diag(
+                        call.line,
+                        crate::types_util::root_identifier_deep(arg),
+                        &format!(
+                            "cannot pass a frozen value to extern parameter `{}` of `{name}`",
+                            param.name
+                        ),
+                    ));
+                }
+            }
             // A closure has no callable trampoline address; passing
             // one to a by-value `ptr` parameter is a loud error.
             if !param.is_borrow

@@ -28,6 +28,10 @@ use sla_ast::types::{Primitive, Type};
 pub fn extern_ret_type(abi: &str) -> Type {
     use sla_ast::types::Primitive as P;
     let trimmed = abi.trim();
+    // frozen-p1 58861 (S2): `frozen T` return spelling.
+    if let Some(inner) = trimmed.strip_prefix("frozen ") {
+        return Type::Frozen(Box::new(extern_ret_type(inner)));
+    }
     let payload_of = |s: &str| match s {
         "" | "void" | "void_type" => Some(types_util::prim(P::VoidType)),
         "ptr" | "*u8" | "*const u8" | "raw_ptr" => Some(types_util::prim(P::RawPtr)),

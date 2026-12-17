@@ -257,6 +257,7 @@ impl Checker {
                     &sig,
                     &call.args,
                     &call.generics,
+                    call.line,
                 );
             }
         }
@@ -856,6 +857,7 @@ impl Checker {
                 &sig,
                 &call.args,
                 false,
+                call.line,
             ));
         }
 
@@ -888,7 +890,7 @@ impl Checker {
             Err(e) => Some(Err(e)),
             Ok(Some(symbol)) => Some(match self.funcs.get(&symbol).cloned() {
                 Some(sig) => {
-                    self.check_method_args(name, &sig, &call.args, false)
+                    self.check_method_args(name, &sig, &call.args, false, call.line)
                 }
                 None => Err(Diagnostic::new(
                     ErrorKind::UndefinedVariable,

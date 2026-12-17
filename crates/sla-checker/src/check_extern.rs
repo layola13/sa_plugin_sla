@@ -42,7 +42,19 @@ impl Checker {
             ));
         }
         for arg in &call.args {
-            self.check_expr(arg)?;
+            let arg_ty = self.check_expr(arg)?;
+            // frozen-p1 58861 (S2): header-less contracts carry
+            // no frozen spelling — a frozen argument is
+            // SLA-FROZEN-002 (muse 59169 ruling 2).
+            if crate::types_util::type_is_frozen_head(&arg_ty) {
+                return Err(self.frozen_write_diag(
+                    call.line,
+                    crate::types_util::root_identifier_deep(arg),
+                    &format!(
+                        "cannot pass a frozen value to extern `{name}` without a frozen contract spelling"
+                    ),
+                ));
+            }
         }
         for (i, &mv) in ext.move_params.iter().enumerate() {
             let Some(arg) = call.args.get(i) else { continue };

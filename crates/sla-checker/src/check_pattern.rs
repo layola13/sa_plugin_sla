@@ -24,7 +24,10 @@ impl Checker {
     /// The enum declaration name a value type refers to, if it is a
     /// registered enum (Zig `enumDeclForValueType`).
     pub fn enum_decl_name_for_value(&self, value_ty: &Type) -> Option<String> {
-        match peel_borrow_pointer(value_ty) {
+        // frozen-p1 58861 (S2): a frozen enum scrutinee still
+        // names its declaration.
+        let base = crate::types_util::peel_frozen(value_ty);
+        match peel_borrow_pointer(&base) {
             Type::UserDefined(u) if self.enum_variants.contains_key(&u.name) => {
                 Some(u.name.clone())
             }
@@ -43,7 +46,11 @@ impl Checker {
         value_ty: &Type,
         context: &str,
     ) -> CheckResult<Option<Type>> {
-        if let Some(inner) = option_inner_type(value_ty) {
+        // frozen-p1 58861 (S2): a frozen Option/Result
+        // scrutinee binds a frozen payload (design §3.3).
+        let frozen = crate::types_util::type_is_frozen_head(value_ty);
+        let base = crate::types_util::peel_frozen(value_ty);
+        if let Some(inner) = option_inner_type(&base) {
             if pattern.enum_name != "Option" {
                 return Err(Diagnostic::new(
                     ErrorKind::TypeMismatch,
@@ -61,7 +68,7 @@ impl Checker {
                             "Some pattern requires one binding",
                         ));
                     }
-                    return Ok(Some(inner));
+                    return Ok(Some(crate::types_util::frozen_wrap(frozen, inner)));
                 }
                 "None" => {
                     if !pattern.bindings.is_empty() {
@@ -80,8 +87,8 @@ impl Checker {
                 }
             }
         }
-        if let Some(ok_ty) = result_ok_type(value_ty) {
-            let err_ty = result_err_type(value_ty).ok_or_else(|| {
+        if let Some(ok_ty) = result_ok_type(&base) {
+            let err_ty = result_err_type(&base).ok_or_else(|| {
                 Diagnostic::new(
                     ErrorKind::TypeMismatch,
                     "Result value without error type",
@@ -104,7 +111,7 @@ impl Checker {
                             "Ok pattern requires one binding",
                         ));
                     }
-                    return Ok(Some(ok_ty));
+                    return Ok(Some(crate::types_util::frozen_wrap(frozen, ok_ty)));
                 }
                 "Err" => {
                     if pattern.bindings.len() != 1 {
@@ -113,7 +120,7 @@ impl Checker {
                             "Err pattern requires one binding",
                         ));
                     }
-                    return Ok(Some(err_ty));
+                    return Ok(Some(crate::types_util::frozen_wrap(frozen, err_ty)));
                 }
                 other => {
                     return Err(Diagnostic::new(
@@ -138,12 +145,20 @@ impl Checker {
         value_ty: &Type,
         context: &str,
         is_const: bool,
+        // frozen-p1 58861 (S2): freeze-production line of the
+        // scrutinee root, for SLA-FROZEN-002's second point.
+        frozen_line: u32,
     ) -> CheckResult<()> {
-        if option_inner_type(value_ty).is_some() || result_ok_type(value_ty).is_some() {
+        let base = crate::types_util::peel_frozen(value_ty);
+        if option_inner_type(&base).is_some() || result_ok_type(&base).is_some() {
             if let Some(ty) = self.pattern_binding_type(pattern, value_ty, context)? {
                 // pattern_binding_type has already proven exactly
                 // one binding exists on this path.
+                let is_frozen = crate::types_util::type_is_frozen_head(&ty);
                 self.define_symbol(&pattern.bindings[0], ty, is_const)?;
+                if is_frozen {
+                    self.record_frozen_line(&pattern.bindings[0], frozen_line);
+                }
             }
             return Ok(());
         }
@@ -198,8 +213,16 @@ impl Checker {
             .iter()
             .map(|(n, t)| (n.clone(), t.clone()))
             .collect();
+        let frozen = crate::types_util::type_is_frozen_head(value_ty);
         for (binding, (_, field_ty)) in pattern.bindings.iter().zip(fields.iter()) {
-            self.define_symbol(binding, field_ty.clone(), is_const)?;
+            self.define_symbol(
+                binding,
+                crate::types_util::frozen_wrap(frozen, field_ty.clone()),
+                is_const,
+            )?;
+            if frozen {
+                self.record_frozen_line(binding, frozen_line);
+            }
         }
         Ok(())
     }

@@ -135,9 +135,14 @@ impl Checker {
                     break;
                 }
             };
-            if let Err(e) =
-                self.define_pattern_bindings(&cond.pattern, &value_ty, "if let", true)
-            {
+            let frozen_line = self.frozen_line_for_value(&cond.value, 0);
+            if let Err(e) = self.define_pattern_bindings(
+                &cond.pattern,
+                &value_ty,
+                "if let",
+                true,
+                frozen_line,
+            ) {
                 chain_result = Err(e);
                 break;
             }

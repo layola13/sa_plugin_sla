@@ -13,6 +13,6 @@ impl Checker {
     /// Tail-expression form of route 1: `fn f() -> T { arena { .. v } }`
     /// — the block's tail value flows out as the function result.
     pub fn arena_check_tail(&mut self, tail: &Node) -> CheckResult<()> {
-        self.arena_check_return(Some(tail))
+        self.arena_check_return(Some(tail), crate::check_arena::value_line(tail))
     }
 }

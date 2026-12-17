@@ -207,7 +207,15 @@ impl Checker {
             .get(name)
             .cloned()
             .or_else(|| self.imported_funcs.get(name).cloned());
-        sig.map(|sig| self.check_call_args_against_sig(name, &sig, &call.args, &call.generics))
+        sig.map(|sig| {
+            self.check_call_args_against_sig(
+                name,
+                &sig,
+                &call.args,
+                &call.generics,
+                call.line,
+            )
+        })
     }
 
     fn resolve_overload_set_call(
@@ -293,7 +301,13 @@ impl Checker {
                     expr_key,
                     sla_ast::overload_member_symbol(name, &tys),
                 );
-                self.check_call_args_against_sig(name, winners[0], &call.args, &call.generics)
+                self.check_call_args_against_sig(
+                    name,
+                    winners[0],
+                    &call.args,
+                    &call.generics,
+                    call.line,
+                )
             }
             _ => Err(Diagnostic::new(
                 ErrorKind::AmbiguousCall,

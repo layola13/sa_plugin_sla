@@ -274,6 +274,21 @@ pub struct Checker {
     /// lines (let sites), for SLA-FROZEN-004's second point.
     /// Cleared with the origin ledger at function entry.
     pub def_lines: Vec<(String, u32)>,
+    /// frozen-p1 58861 (S2): freeze-production line per frozen
+    /// binding (SLA-FROZEN-002's second point). Function-local,
+    /// cleared with `def_lines` at function entry.
+    pub frozen_lines: Vec<(String, u32)>,
+    /// frozen-p1 58861 (S2): per-parameter write facts from
+    /// the registration-time body scan (check_freeze.rs),
+    /// keyed by callable symbol.
+    pub param_write_facts: std::collections::HashMap<
+        String,
+        Vec<crate::check_freeze::MethodWriteFacts>,
+    >,
+    /// frozen-p1 58861 (S2): lazily computed fixpoint of
+    /// (callable, parameter) pairs that may be written
+    /// through.
+    pub mutating_params: Option<std::collections::HashSet<(String, usize)>>,
     /// R-3: live borrow-origin views, function-local
     /// (check_borrow_origin.rs): view binding -> owner binding.
     /// (view, owner, registration line) — the line is the view
@@ -383,6 +398,9 @@ pub struct Checker {
     /// post-resolution plain-call gate (check_arena.rs); raised by
     /// the `check_call` wrapper once the call's own checking is done.
     pub arena_pending_escape: Option<String>,
+    /// frozen-p1 58861 (S2, muse 59317): (escape line, anchor
+    /// line, anchor is a promote site) for the pending escape.
+    pub arena_pending_escape_points: Option<(u32, u32, bool)>,
     /// The current function's return type (Zig: the
     /// `return_ty_sentinel` symbol; here a field — D-C5).
     pub current_ret_ty: Option<Type>,
@@ -423,6 +441,9 @@ impl Checker {
             imported_overload_sets: HashMap::new(),
             field_borrows: Vec::new(),
             def_lines: Vec::new(),
+            frozen_lines: Vec::new(),
+            param_write_facts: HashMap::new(),
+            mutating_params: None,
             origin_views: Vec::new(),
             origin_invalidated: std::collections::HashSet::new(),
             region_clauses: HashMap::new(),
@@ -450,6 +471,7 @@ impl Checker {
             fn_root_depth: 0,
             current_ret_ty: None,
             arena_pending_escape: None,
+            arena_pending_escape_points: None,
             current_self_ty: None,
             current_func: None,
         }
@@ -503,6 +525,15 @@ impl Checker {
             param_may_write: crate::check_call_places::param_may_write_flags(func),
         };
         self.funcs.insert(symbol.to_string(), sig);
+        // frozen-p1 58861 (S2): parameter-write facts for
+        // the SLA-FROZEN-002 gates.
+        self.param_write_facts.insert(
+            symbol.to_string(),
+            (0..func.params.len())
+                .map(|i| crate::check_freeze::param_write_facts(func, i))
+                .collect(),
+        );
+        self.mutating_params = None;
         // region-p3 58457 (S2): the clause rides beside the
         // signature so call sites can tie result domains.
         if let Some(clause) = &func.region {

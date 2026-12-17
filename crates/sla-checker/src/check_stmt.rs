@@ -257,6 +257,12 @@ impl Checker {
             // frozen-p1 58861 (S1): definition line for
             // SLA-FROZEN-004's second point.
             self.def_lines.push((name.to_string(), stmt_line));
+            // frozen-p1 58861 (S2): freeze-production line for
+            // SLA-FROZEN-002's second point.
+            if crate::types_util::type_is_frozen_head(&expected) {
+                let fl = self.frozen_line_for_value(value, stmt_line);
+                self.record_frozen_line(name, fl);
+            }
         }
         // Implicit-move consumption exists only in the `let` arm.
         if !is_const {
@@ -352,7 +358,14 @@ impl Checker {
                 "let else block must diverge",
             ));
         }
-        self.define_pattern_bindings(&stmt.pattern, &value_ty, "let else", false)
+        let frozen_line = self.frozen_line_for_value(&stmt.value, 0);
+        self.define_pattern_bindings(
+            &stmt.pattern,
+            &value_ty,
+            "let else",
+            false,
+            frozen_line,
+        )
     }
 
     /// Mirrors the `let_destructure_stmt` arm
@@ -368,6 +381,11 @@ impl Checker {
         stmt: &sla_ast::stmts::LetDestructureStmt,
     ) -> CheckResult<()> {
         let val_ty = self.check_expr(&stmt.value)?;
+        // frozen-p1 58861 (S2): destructuring a frozen value
+        // yields frozen component bindings (design §3.3).
+        let frozen = crate::types_util::type_is_frozen_head(&val_ty);
+        let frozen_line = self.frozen_line_for_value(&stmt.value, 0);
+        let val_ty = crate::types_util::peel_frozen(&val_ty);
         if stmt.is_slice {
             let elem_ty = match crate::types_util::array_type_of(&val_ty) {
                 Some((elem, _)) => elem,
@@ -403,9 +421,13 @@ impl Checker {
                     }
                 }
             }
+            let elem_ty = crate::types_util::frozen_wrap(frozen, elem_ty);
             for name in &stmt.names {
                 if !is_discard_name(name) {
                     self.define_symbol(name, elem_ty.clone(), false)?;
+                    if frozen {
+                        self.record_frozen_line(name, frozen_line);
+                    }
                 }
             }
             let slice_ty = Type::UserDefined(sla_ast::types::UserDefined {
@@ -415,11 +437,17 @@ impl Checker {
             if let Some(rest) = &stmt.rest_name {
                 if !is_discard_name(rest) {
                     self.define_symbol(rest, slice_ty.clone(), false)?;
+                    if frozen {
+                        self.record_frozen_line(rest, frozen_line);
+                    }
                 }
             }
             if let Some(alias) = &stmt.rest_alias {
                 if !is_discard_name(alias) {
                     self.define_symbol(alias, slice_ty.clone(), false)?;
+                    if frozen {
+                        self.record_frozen_line(alias, frozen_line);
+                    }
                 }
             }
         } else {
@@ -444,7 +472,14 @@ impl Checker {
             }
             for (name, elem_ty) in stmt.names.iter().zip(elems.iter()) {
                 if !is_discard_name(name) {
-                    self.define_symbol(name, elem_ty.clone(), false)?;
+                    self.define_symbol(
+                        name,
+                        crate::types_util::frozen_wrap(frozen, elem_ty.clone()),
+                        false,
+                    )?;
+                    if frozen {
+                        self.record_frozen_line(name, frozen_line);
+                    }
                 }
             }
         }
@@ -521,6 +556,16 @@ impl Checker {
                     format!("ConstReassign: cannot assign to const binding `{name}`"),
                 ));
             }
+            // frozen-p1 58861 (S2): SLA-FROZEN-002 — assigning
+            // to a frozen binding writes through the frozen
+            // root (design §3.3; muse 59169 ruling 3).
+            if crate::types_util::type_is_frozen_head(&target_ty) {
+                return Err(self.frozen_write_diag(
+                    line,
+                    Some(name.as_str()),
+                    &format!("cannot assign to frozen binding `{name}`"),
+                ));
+            }
             // R-6 (F3): reassigning a root with a live field borrow
             // is a BorrowConflict; otherwise the assignment drops
             // the target's own registered borrows.
@@ -588,6 +633,19 @@ impl Checker {
             }
         }
         let target_ty = self.check_expr(target)?;
+        // frozen-p1 58861 (S2): SLA-FROZEN-002 — a place whose
+        // type is frozen-headed (S1 projection propagation
+        // carries Frozen through field / index / deref /
+        // call-root places) rejects the write; deref
+        // write-through is NOT exempt (design §3.3).
+        if crate::types_util::type_is_frozen_head(&target_ty) {
+            let root = crate::types_util::root_identifier_deep(target);
+            return Err(self.frozen_write_diag(
+                line,
+                root,
+                "cannot assign through a frozen projection",
+            ));
+        }
         let val_ty = self.check_expr(value)?;
         // DEF-RUST-STRPTR-CHECKER: assign-site refinement (Zig :7693).
         let val_ty = self.refine_string_literal_for_slot(value, val_ty, &target_ty);
@@ -623,7 +681,11 @@ impl Checker {
             }
         };
         // R-3: arena escape gate on the return value (route 1).
-        self.arena_check_return(value)?;
+        let stmt_line = match node {
+            Node::ReturnStmt(r) => r.line,
+            _ => 0,
+        };
+        self.arena_check_return(value, stmt_line)?;
         // R-3: borrow-origin return gate.
         if let Some(func) = self.current_func.clone() {
             self.origin_check_return(&func, value)?;
@@ -774,10 +836,18 @@ impl Checker {
             // `iter_at`, see protocol_iterable_element_type) and
             // iterates `iter_at`'s return type. Anything else is a
             // TypeMismatch naming the value's tag.
-            match peel_borrow_pointer(&coll_ty) {
-                Type::Array(a) => (*a.elem).clone(),
-                _ => match self.protocol_iterable_element_type(&coll_ty) {
-                    Some(elem) => elem,
+            // frozen-p1 58861 (S2): iterating a frozen
+            // collection yields frozen elements (design §3.3).
+            let coll_frozen = crate::types_util::type_is_frozen_head(&coll_ty);
+            let coll_base = crate::types_util::peel_frozen(&coll_ty);
+            match peel_borrow_pointer(&coll_base) {
+                Type::Array(a) => {
+                    crate::types_util::frozen_wrap(coll_frozen, (*a.elem).clone())
+                }
+                _ => match self.protocol_iterable_element_type(&coll_base) {
+                    Some(elem) => {
+                        crate::types_util::frozen_wrap(coll_frozen, elem)
+                    }
                     None => {
                         return Err(Diagnostic::new(
                             ErrorKind::TypeMismatch,
@@ -790,6 +860,10 @@ impl Checker {
                 },
             }
         };
+        if crate::types_util::type_is_frozen_head(&var_ty) {
+            let fl = self.frozen_line_for_value(start, 0);
+            self.record_frozen_line(var_name, fl);
+        }
         let pre = self.scopes.save_states();
         let frame = self.scopes.push_frame();
         self.define_symbol_with_state(
@@ -847,9 +921,14 @@ impl Checker {
         // body), with `is_const = true` — the Zig `writable`
         // argument's literal value (D-C15).
         if let Some(pattern) = let_pattern {
-            if let Err(e) =
-                self.define_pattern_bindings(pattern, &cond_ty, "while let", true)
-            {
+            let frozen_line = self.frozen_line_for_value(cond, 0);
+            if let Err(e) = self.define_pattern_bindings(
+                pattern,
+                &cond_ty,
+                "while let",
+                true,
+                frozen_line,
+            ) {
                 self.scopes.pop_frame();
                 return Err(e);
             }

@@ -56,6 +56,13 @@
 //!   (`docs/region-p3-58457/probes/p3_g1..g4`) are SPEC-ONLY
 //!   until P2; G4 (chan escape, no scope syntax) is wired
 //!   into the corpus as a cand-only=0 gate.
+//! * frozen-p1 58861 (S2): a frozen value in the ordinary
+//!   (non-arena) domain is always a legal spawn argument /
+//!   chan payload — immortal storage has no reclamation
+//!   point, so no T ⊆ D inclusion is needed (design §4).
+//!   Arena-domain frozen values stay under the arena routes
+//!   above (SLA-FROZEN-005 reuses ArenaEscape /
+//!   ArenaGoroutine).
 //! * `defer` requires a call operand (DeferNonCall otherwise);
 //!   the call itself is checked normally.
 //! * a BLOCKING `select` may not appear in an `async fn`
@@ -95,6 +102,8 @@ fn go_param_is_word_or_ptr(ty: &Type) -> bool {
         Type::Pointer(_) => true,
         Type::FnPtr(_) => true,
         Type::UserDefined(u) => u.name == "Chan",
+        // frozen-p1 58861 (S2): `frozen *T` is a word payload.
+        Type::Frozen(inner) => go_param_is_word_or_ptr(inner),
         _ => false,
     }
 }
@@ -263,7 +272,9 @@ impl Checker {
         // goroutine boundary with an arena-owned value is the
         // arena fault regardless of the callee's own shape.
         let synth = CallExpr {
-            line: 0,
+            // frozen-p1 58861 (S2, muse 59317): carry the real
+            // spawn line so ArenaGoroutine gets its spawn point.
+            line: call.line,
             func_name: "go".to_string(),
             associated_target: None,
             generics: Vec::new(),

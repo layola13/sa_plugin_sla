@@ -147,6 +147,16 @@ impl<'c> Codegen<'c> {
         }
         self.wl(&sig);
         self.wl("L_ENTRY:");
+        // frozen-p1 58861 (S2): frozen parameters carry the
+        // same `; sla-frozen <reg>` marker at function entry
+        // (D-6; spec in docs/frozen-p1-58861/).
+        for p in &f.params {
+            let frozen_param = matches!(&*p.ty, Type::Frozen(_))
+                || matches!(&*p.ty, Type::Borrow(inner) if matches!(&**inner, Type::Frozen(_)));
+            if frozen_param {
+                self.wl(&format!("; sla-frozen {}", p.name));
+            }
+        }
 
         // Extern variadic batch (LINE-CENSUS-VARIADIC): bind
         // the VaList name before anything else in the body

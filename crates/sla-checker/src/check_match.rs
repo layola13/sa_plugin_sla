@@ -151,7 +151,10 @@ impl Checker {
             val_ty = inferred;
         }
 
-        if option_inner_type(&val_ty).is_some() || result_ok_type(&val_ty).is_some() {
+        // frozen-p1 58861 (S2): a frozen Option/Result
+        // scrutinee takes the Option/Result path.
+        let val_base = crate::types_util::peel_frozen(&val_ty);
+        if option_inner_type(&val_base).is_some() || result_ok_type(&val_base).is_some() {
             return self.check_match_option_result(expr, &val_ty, match_node_key);
         }
         self.check_match_enum(expr, &val_ty, match_node_key)
@@ -182,7 +185,13 @@ impl Checker {
                     // pattern_binding_type proved exactly one
                     // binding exists on this path (Zig indexes
                     // bindings[0] unguarded here).
+                    let is_frozen =
+                        crate::types_util::type_is_frozen_head(&binding_ty);
                     self.define_symbol(&case.pattern.bindings[0], binding_ty, true)?;
+                    if is_frozen {
+                        let fl = self.frozen_line_for_value(&expr.val, 0);
+                        self.record_frozen_line(&case.pattern.bindings[0], fl);
+                    }
                 }
                 if let Some(guard) = &case.guard {
                     self.check_match_guard(guard)?;
@@ -314,10 +323,19 @@ impl Checker {
                 variant.fields.iter().map(|(_, t)| t.clone()).collect();
             self.scopes.push_frame();
             let case_result = (|| -> CheckResult<()> {
+                let frozen = crate::types_util::type_is_frozen_head(val_ty);
+                let frozen_line = self.frozen_line_for_value(&expr.val, 0);
                 for (binding, field_ty) in
                     case.pattern.bindings.iter().zip(fields.iter())
                 {
-                    self.define_symbol(binding, field_ty.clone(), true)?;
+                    self.define_symbol(
+                        binding,
+                        crate::types_util::frozen_wrap(frozen, field_ty.clone()),
+                        true,
+                    )?;
+                    if frozen {
+                        self.record_frozen_line(binding, frozen_line);
+                    }
                 }
                 if let Some(guard) = &case.guard {
                     self.check_match_guard(guard)?;

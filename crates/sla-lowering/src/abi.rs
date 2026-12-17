@@ -92,6 +92,9 @@ pub fn abi_type_string(ty: &Type) -> &'static str {
             Primitive::VoidType => "ptr",
         },
         Type::Array(_) | Type::Tuple(_) => "ptr",
+        // frozen-p1 58861 (S2): frozen is representation-
+        // identical to its payload (design §3.2).
+        Type::Frozen(inner) => abi_type_string(inner),
         _ => "ptr",
     }
 }
@@ -100,6 +103,7 @@ pub fn abi_type_string(ty: &Type) -> &'static str {
 pub fn abi_return_type_string(ty: &Type) -> &'static str {
     match ty {
         Type::Borrow(_) => "&ptr",
+        Type::Frozen(inner) => abi_return_type_string(inner),
         _ => abi_type_string(ty),
     }
 }
@@ -379,6 +383,7 @@ pub fn abi_type_size(ty: &Type) -> usize {
         },
         Type::Array(_) => 8,
         Type::Tuple(tuple) => tuple_abi_size(tuple),
+        Type::Frozen(inner) => abi_type_size(inner),
         _ => 8,
     }
 }

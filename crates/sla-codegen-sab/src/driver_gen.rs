@@ -375,14 +375,17 @@ impl<'c> Driver<'c> {
             })?;
             return self.gen_promote_clone_value(source, &ty);
         }
-        // frozen-p1 58861 (S1): the SAB frozen marker lands in
-        // S2 (design §3.2); until then freeze stops loudly
+        // frozen-p1 58861 (S2): the SAB binary marker encoding
+        // is a sci-side format decision (D-6 cross-repo
+        // segment; the text-backend `; sla-frozen <reg>`
+        // marker and its FrozenProjection spec shipped in S2).
+        // Until sci rules the encoding, freeze stops loudly
         // instead of silently emitting a mutable value.
         if call.func_name == "freeze" && call.associated_target.is_none() {
             return Err(unsupported(
                 "freeze operator",
-                "frozen-p1 58861 (S1) SAB marker pending S2",
-                "design §3.2",
+                "frozen-p1 58861 (S2) SAB marker encoding pending sci D-6 ruling",
+                "design §3.2; docs/frozen-p1-58861/FROZEN-PROJECTION-SPEC.md",
             ));
         }
         // G wiring (Zig genCall's bare-name builtin arms, ahead

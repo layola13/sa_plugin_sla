@@ -27,6 +27,9 @@ impl Checker {
         sig: &FuncSig,
         args: &[Node],
         call_generics: &[Type],
+        // frozen-p1 58861 (S2): call line for SLA-FROZEN-002's
+        // write-site point.
+        line: u32,
     ) -> CheckResult<Type> {
         if sig.params.len() != args.len() {
             return Err(Diagnostic::new(
@@ -124,7 +127,7 @@ impl Checker {
             &sig.param_may_write,
             args,
         )?;
-        for (param, arg) in sig_params.iter().zip(args.iter()) {
+        for (i, (param, arg)) in sig_params.iter().zip(args.iter()).enumerate() {
             // Var Phase-2: a `var` argument (`fill(var x)`) passes
             // the caller's slot itself. It is only well-formed
             // against a `var` parameter, and it counts as a use of
@@ -169,6 +172,22 @@ impl Checker {
                         return Err(Diagnostic::new(
                             ErrorKind::UndefinedVariable,
                             format!("UndefinedVariable: `{}`", v.name),
+                        ));
+                    }
+                }
+                // frozen-p1 58861 (S2): a frozen binding cannot
+                // be a var argument (the callee writes back
+                // through the slot) — judged before the slot
+                // type comparison so the verdict is 002.
+                if let Some(slot_ty) = self.lookup_ty(&v.name) {
+                    if crate::types_util::type_is_frozen_head(&slot_ty) {
+                        return Err(self.frozen_write_diag(
+                            line,
+                            Some(v.name.as_str()),
+                            &format!(
+                                "cannot pass frozen binding `{}` as a var argument",
+                                v.name
+                            ),
                         ));
                     }
                 }
@@ -218,6 +237,21 @@ impl Checker {
                 ));
             }
             let arg_ty = self.check_expr(arg)?;
+            // frozen-p1 58861 (S2): SLA-FROZEN-002 call-site
+            // gate (frozen argument into a may-write
+            // parameter).
+            {
+                let mw = sig.param_may_write.get(i).copied().unwrap_or(true);
+                self.frozen_arg_gate(
+                    Some(name),
+                    i,
+                    param,
+                    mw,
+                    arg,
+                    &arg_ty,
+                    line,
+                )?;
+            }
             // R-3 borrow-origin gate: when this parameter is the
             // ANNOTATED ORIGIN parameter of the callee, the
             // argument must be a borrowable place; a non-place
@@ -282,6 +316,10 @@ impl Checker {
                 match &arg_ty {
                     Type::Borrow(arg_inner) => {
                         types_equal(param_inner, arg_inner)
+                            || types_equal(
+                                param_inner,
+                                &crate::types_util::peel_frozen(arg_inner),
+                            )
                             // A borrow EXPRESSION of an already-borrow
                             // binding (`&view` where `view: &[u8]`)
                             // reborrows the same view: Zig's shared
@@ -308,6 +346,16 @@ impl Checker {
                         &Type::Borrow(Box::new(param.ty.clone())),
                         &arg_ty,
                     )
+                    // frozen-p1 58861 (S2): frozen argument
+                    // forms (gate already judged may-write).
+                    || types_equal(
+                        &param.ty,
+                        &crate::types_util::peel_frozen(&arg_ty),
+                    )
+                    || matches!(&arg_ty, Type::Borrow(inner) if types_equal(
+                        &param.ty,
+                        &crate::types_util::peel_frozen(inner),
+                    ))
                     // Dyn-borrow parameter (Zig
                     // checkCallArgsAgainstSignature's is_borrow +
                     // dynTraitName arm, type_checker.zig:4596):
@@ -340,6 +388,10 @@ impl Checker {
                     )
             } else if let Type::Borrow(inner) = &arg_ty {
                 types_equal(&param.ty, inner)
+                    || types_equal(
+                        &param.ty,
+                        &crate::types_util::peel_frozen(inner),
+                    )
                     // A borrow EXPRESSION passed to a pointer
                     // parameter (`&a` for `p: *Handle`): Zig's
                     // shared plainCallArgMatches accepts it when

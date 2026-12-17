@@ -1,0 +1,18 @@
+// frozen-p1 58861 (S2): frozen marker emission minim.
+// The freeze point in `main` and the frozen parameter entry
+// in `count` must both emit `; sla-frozen <reg>` marker lines
+// (D-6; spec in docs/frozen-p1-58861/FROZEN-PROJECTION-SPEC.md).
+fn count(cfg: frozen Vec<String>) -> u64 {
+    return cfg.len();
+}
+
+fn main() -> i32 {
+    let v: Vec<String> = Vec::new();
+    v.push(format("a"));
+    v.push(format("b"));
+    let cfg = freeze(^v);
+    let n = count(cfg);
+    if n != 2 { return 1; };
+    println("FROZEN-PASS");
+    return 0;
+}

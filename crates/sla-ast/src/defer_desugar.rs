@@ -99,7 +99,7 @@ impl Desugarer {
                     if let Some(value) = &ret_value {
                         if !matches!(**value, Node::Identifier(_) | Node::Literal(_)) {
                             let name = self.fresh_name("sla_dfret_");
-                            out.push(Node::LetStmt(LetStmt {
+                            out.push(Node::LetStmt(LetStmt { line: 0,
                                 name: name.clone(),
                                 ty: None,
                                 value: Box::new((**value).clone()),
@@ -164,7 +164,7 @@ impl Desugarer {
         let mut new_args: Vec<Node> = Vec::new();
         for arg in &call.args {
             let name = self.fresh_name("sla_dfa_");
-            out.push(Node::LetStmt(LetStmt {
+            out.push(Node::LetStmt(LetStmt { line: 0,
                 name: name.clone(),
                 ty: None,
                 value: Box::new(arg.clone()),

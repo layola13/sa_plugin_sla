@@ -29,7 +29,7 @@ fn build_for(map_name: &str) -> (Node, MapCheckInfo) {
             "main",
             &[],
             vec![
-                Node::LetStmt(LetStmt {
+                Node::LetStmt(LetStmt { line: 0,
                     name: "m".to_string(),
                     ty: Some(Box::new(map_ty(map_name))),
                     value: Box::new(int(0)),

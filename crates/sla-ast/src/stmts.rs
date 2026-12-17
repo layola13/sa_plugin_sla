@@ -8,6 +8,11 @@ use crate::types::Type;
 /// Mirrors Zig `LetStmt`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LetStmt {
+    /// region-p3 58457 (S4): 1-based source line of the `let`
+    /// keyword, filled by the parser; 0 for synthetic/test
+    /// nodes. The SLA-REGION-104 move point uses it (an
+    /// identifier value carries no line of its own).
+    pub line: u32,
     pub name: String,
     pub ty: Option<Box<Type>>,
     pub value: Box<Node>,
@@ -52,6 +57,11 @@ pub struct VarStmt {
 /// Mirrors Zig `AssignStmt`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AssignStmt {
+    /// region-p3 58457 (S4): 1-based source line of the
+    /// assignment statement, filled by the parser; 0 for
+    /// synthetic/test nodes. The SLA-REGION-104 move point
+    /// uses it (an identifier value carries no line).
+    pub line: u32,
     pub target: Box<Node>,
     pub value: Box<Node>,
 }

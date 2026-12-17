@@ -101,7 +101,7 @@ fn repeat_literal_annotated_let_u8_fill() {
             Vec::new(),
             void_ty(),
             vec![
-                Node::LetStmt(LetStmt {
+                Node::LetStmt(LetStmt { line: 0,
                     name: "a".to_string(),
                     ty: Some(Box::new(arr_ty(prim(Primitive::U8), 4))),
                     value: Box::new(Node::RepeatArrayLiteral(RepeatArrayLiteral {
@@ -222,7 +222,7 @@ fn nested_array_literal_annotated_let() {
             Vec::new(),
             void_ty(),
             vec![
-                Node::LetStmt(LetStmt {
+                Node::LetStmt(LetStmt { line: 0,
                     name: "m".to_string(),
                     ty: Some(Box::new(arr_ty(arr_ty(prim(Primitive::U8), 2), 2))),
                     value: Box::new(Node::ArrayLiteral(ArrayLiteral {
@@ -281,7 +281,7 @@ fn repeat_literal_struct_field_uses_field_type() {
             Vec::new(),
             void_ty(),
             vec![
-                Node::LetStmt(LetStmt {
+                Node::LetStmt(LetStmt { line: 0,
                     name: "b".to_string(),
                     ty: None,
                     value: Box::new(lit),

@@ -42,7 +42,7 @@ fn func_with_let(name: &str, ty: Option<Type>) -> Node {
             params: Vec::new(),
             ret_ty: Box::new(void_ty()),
             body: vec![
-                Node::LetStmt(LetStmt {
+                Node::LetStmt(LetStmt { line: 0,
                     name: name.to_string(),
                     ty: ty.map(Box::new),
                     value: Box::new(Node::Literal(Literal::StringVal("hi".to_string()))),

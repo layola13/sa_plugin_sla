@@ -503,15 +503,25 @@ fn promote_moved_back_in_is_104() {
     );
     assert_eq!(err.points[0].role, "promote");
     assert_eq!(err.points[0].line, 4);
+    // S4: the move point carries the let statement's line
+    // (an identifier value has no line of its own).
+    assert_eq!(err.points.len(), 2, "{err:?}");
+    assert_eq!(err.points[1].role, "move");
+    assert_eq!(err.points[1].line, 6);
 }
 
 #[test]
 fn promote_stored_back_in_is_104() {
-    expect_region(
+    let err = expect_region(
         "fn bad() -> i32 {\n    arena {\n        let v: Vec<String> = Vec::new();\n        let w = region_promote(v);\n        arena {\n            let u: Vec<String> = Vec::new();\n            u = w;\n        }\n    }\n    return 0;\n}\n",
         ErrorKind::RegionPromoteDirection,
         "SLA-REGION-104",
     );
+    assert_eq!(err.points.len(), 2, "{err:?}");
+    assert_eq!(err.points[0].role, "promote");
+    assert_eq!(err.points[0].line, 4);
+    assert_eq!(err.points[1].role, "move");
+    assert_eq!(err.points[1].line, 7);
 }
 
 #[test]

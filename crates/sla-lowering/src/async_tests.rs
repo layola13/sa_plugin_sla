@@ -184,7 +184,7 @@ fn single_await_continuation_plan() {
         expr: Box::new(call(Some("future"), "defer_ready", vec![int(41)])),
     });
     let body = vec![
-        Node::LetStmt(LetStmt {
+        Node::LetStmt(LetStmt { line: 0,
             name: "v".to_string(),
             ty: None,
             value: Box::new(awaited),
@@ -209,7 +209,7 @@ fn single_await_continuation_plan() {
         expr: Box::new(call(Some("future"), "ready", vec![int(41)])),
     });
     let body = vec![
-        Node::LetStmt(LetStmt {
+        Node::LetStmt(LetStmt { line: 0,
             name: "v".to_string(),
             ty: None,
             value: Box::new(awaited_ready),

@@ -258,7 +258,7 @@ impl Monomorphizer {
                 } else if let Some(ty) = self.infer_node_type_shallow(&new_val) {
                     self.record_var(&l.name, ty);
                 }
-                Node::LetStmt(LetStmt {
+                Node::LetStmt(LetStmt { line: l.line,
                     name: l.name,
                     ty: new_ty,
                     value: Box::new(new_val),
@@ -302,7 +302,7 @@ impl Monomorphizer {
                 name: v.name,
                 ty: Box::new(self.specialize_type(*v.ty)?),
             }),
-            Node::AssignStmt(a) => Node::AssignStmt(AssignStmt {
+            Node::AssignStmt(a) => Node::AssignStmt(AssignStmt { line: a.line,
                 target: Box::new(self.specialize_node(*a.target)?),
                 value: Box::new(self.specialize_node(*a.value)?),
             }),

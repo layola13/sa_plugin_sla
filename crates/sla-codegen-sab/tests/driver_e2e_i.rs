@@ -76,7 +76,7 @@ fn ident(name: &str) -> Node {
 }
 
 fn let_stmt(name: &str, value: Node) -> Node {
-    Node::LetStmt(LetStmt {
+    Node::LetStmt(LetStmt { line: 0,
         name: name.to_string(),
         ty: None,
         value: Box::new(value),

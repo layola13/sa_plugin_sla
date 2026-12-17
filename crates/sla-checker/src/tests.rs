@@ -43,7 +43,7 @@ fn expr_stmt(e: Node) -> Node {
 }
 
 fn let_stmt(name: &str, ty: Option<Type>, value: Node) -> Node {
-    Node::LetStmt(LetStmt {
+    Node::LetStmt(LetStmt { line: 0,
         name: name.to_string(),
         ty: ty.map(Box::new),
         value: Box::new(value),
@@ -258,7 +258,7 @@ fn var_assigned_only_in_loop_is_uninit_after() {
             Node::WhileStmt(WhileStmt {
                 cond: Box::new(ident("flag")),
                 let_pattern: None,
-                body: vec![Node::AssignStmt(AssignStmt {
+                body: vec![Node::AssignStmt(AssignStmt { line: 0,
                     target: Box::new(ident("x")),
                     value: Box::new(int_lit(1)),
                 })],

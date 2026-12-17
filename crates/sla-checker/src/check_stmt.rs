@@ -20,8 +20,8 @@ use sla_ast::types::{Primitive, Type};
 impl Checker {
     pub fn check_stmt(&mut self, node: &Node) -> CheckResult<()> {
         match node {
-            Node::LetStmt(l) => self.check_let(&l.name, l.ty.as_deref(), &l.value, false),
-            Node::ConstStmt(c) => self.check_let(&c.name, c.ty.as_deref(), &c.value, true),
+            Node::LetStmt(l) => self.check_let(&l.name, l.ty.as_deref(), &l.value, false, l.line),
+            Node::ConstStmt(c) => self.check_let(&c.name, c.ty.as_deref(), &c.value, true, 0),
             Node::VarStmt(v) => {
                 if !is_primitive_scalar(&v.ty) {
                     return Err(Diagnostic::new(
@@ -41,7 +41,7 @@ impl Checker {
                 Ok(())
             }
             Node::AssignStmt(a) => {
-                self.arena_check_assign(&a.target, &a.value)?;
+                self.arena_check_assign(&a.target, &a.value, a.line)?;
                 // region-p3 58457 (S2): tied-domain store gate
                 // (SLA-REGION-004) beside the arena store gate.
                 self.region_check_escape_assign(&a.target, &a.value)?;
@@ -133,6 +133,9 @@ impl Checker {
         declared: Option<&Type>,
         value: &Node,
         is_const: bool,
+        // region-p3 58457 (S4): let statement line, threaded
+        // to the arena 104 move point (0 for const/synthetic).
+        stmt_line: u32,
     ) -> CheckResult<()> {
         let val_ty = self.check_expr(value)?;
         // DEF-RUST-FITER-HELDCHAIN-RESIDUAL: compute the value's
@@ -246,7 +249,7 @@ impl Checker {
                 self.chain_bindings.insert(binding_id, stages);
             }
             // R-3: arena domain gates for the new binding.
-            self.arena_on_let(name, &expected, value)?;
+            self.arena_on_let(name, &expected, value, stmt_line)?;
             // R-3: borrow-origin registration for view bindings.
             self.origin_on_bind(name, value, &expected)?;
             // region-p3 58457 (S2): region-tied view registration.

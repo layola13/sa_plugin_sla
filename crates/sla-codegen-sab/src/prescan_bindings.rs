@@ -439,7 +439,7 @@ mod tests {
     }
 
     fn assign(target: Node, value: Node) -> Node {
-        Node::AssignStmt(AssignStmt {
+        Node::AssignStmt(AssignStmt { line: 0,
             target: Box::new(target),
             value: Box::new(value),
         })
@@ -535,7 +535,7 @@ mod tests {
             right: Box::new(int(1)),
         });
         let body = vec![
-            Node::LetStmt(LetStmt {
+            Node::LetStmt(LetStmt { line: 0,
                 name: "p".to_string(),
                 ty: None,
                 value: Box::new(Node::BorrowExpr(BorrowExpr {
@@ -558,7 +558,7 @@ mod tests {
         // Same name let-bound once in each of two functions is not
         // multi; twice in one body is.
         let let_a = |v: i64| {
-            Node::LetStmt(LetStmt {
+            Node::LetStmt(LetStmt { line: 0,
                 name: "a".to_string(),
                 ty: None,
                 value: Box::new(int(v)),

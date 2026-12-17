@@ -333,12 +333,12 @@ fn program_p2() -> Node {
         "while_sum",
         vec![param("limit")],
         vec![
-            Node::LetStmt(LetStmt {
+            Node::LetStmt(LetStmt { line: 0,
                 name: "t".into(),
                 ty: Some(Box::new(i32_ty())),
                 value: Box::new(int(0)),
             }),
-            Node::LetStmt(LetStmt {
+            Node::LetStmt(LetStmt { line: 0,
                 name: "i".into(),
                 ty: Some(Box::new(i32_ty())),
                 value: Box::new(int(0)),
@@ -347,11 +347,11 @@ fn program_p2() -> Node {
                 cond: Box::new(bin(BinaryOp::Lt, ident("i"), ident("limit"))),
                 let_pattern: None,
                 body: vec![
-                    Node::AssignStmt(AssignStmt {
+                    Node::AssignStmt(AssignStmt { line: 0,
                         target: Box::new(ident("t")),
                         value: Box::new(bin(BinaryOp::Add, ident("t"), ident("i"))),
                     }),
-                    Node::AssignStmt(AssignStmt {
+                    Node::AssignStmt(AssignStmt { line: 0,
                         target: Box::new(ident("i")),
                         value: Box::new(bin(BinaryOp::Add, ident("i"), int(1))),
                     }),
@@ -566,7 +566,7 @@ fn driver_str_eq_and_string_let_are_loudly_uncovered() {
             "main",
             vec![],
             vec![
-                Node::LetStmt(LetStmt {
+                Node::LetStmt(LetStmt { line: 0,
                     name: "s".into(),
                     ty: None,
                     value: Box::new(Node::Literal(Literal::StringVal("a".into()))),

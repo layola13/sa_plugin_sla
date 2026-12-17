@@ -108,7 +108,7 @@ fn if_legacy_integer_condition_passes() {
         body: vec![Node::ExprStmt(Box::new(Node::IfExpr(IfExpr {
             cond: Box::new(Node::Identifier("v".to_string())),
             let_chain: None,
-            then_block: vec![Node::LetStmt(LetStmt {
+            then_block: vec![Node::LetStmt(LetStmt { line: 0,
                 name: "x".to_string(),
                 ty: None,
                 value: Box::new(Node::Literal(Literal::IntVal(1))),
@@ -156,7 +156,7 @@ fn if_infer_condition_passes() {
         body: vec![Node::ExprStmt(Box::new(Node::IfExpr(IfExpr {
             cond: Box::new(Node::Identifier("v".to_string())),
             let_chain: None,
-            then_block: vec![Node::LetStmt(LetStmt {
+            then_block: vec![Node::LetStmt(LetStmt { line: 0,
                 name: "x".to_string(),
                 ty: None,
                 value: Box::new(Node::Literal(Literal::IntVal(1))),

@@ -115,7 +115,7 @@ fn future_ready_runtime_call_emits_helpers() {
         false,
         ptr_ty(),
         vec![
-            Node::LetStmt(LetStmt {
+            Node::LetStmt(LetStmt { line: 0,
                 name: "r".to_string(),
                 ty: None,
                 value: Box::new(ready_call),
@@ -164,7 +164,7 @@ fn single_await_async_fn_emits_state_machine() {
         true,
         i64_ty(),
         vec![
-            Node::LetStmt(LetStmt {
+            Node::LetStmt(LetStmt { line: 0,
                 name: "v".to_string(),
                 ty: None,
                 value: Box::new(awaited),
@@ -198,7 +198,7 @@ fn task_new_future_new_state_operand_uses_forget_form() {
         false,
         Type::Primitive(Primitive::VoidType),
         vec![
-            Node::LetStmt(LetStmt {
+            Node::LetStmt(LetStmt { line: 0,
                 name: "t".to_string(),
                 ty: None,
                 value: Box::new(task_call),

@@ -29,7 +29,7 @@ fn expr_stmt(e: Node) -> Node {
 }
 
 fn let_stmt(name: &str, value: Node) -> Node {
-    Node::LetStmt(LetStmt {
+    Node::LetStmt(LetStmt { line: 0,
         name: name.to_string(),
         ty: None,
         value: Box::new(value),
@@ -37,7 +37,7 @@ fn let_stmt(name: &str, value: Node) -> Node {
 }
 
 fn let_typed(name: &str, ty: Type, value: Node) -> Node {
-    Node::LetStmt(LetStmt {
+    Node::LetStmt(LetStmt { line: 0,
         name: name.to_string(),
         ty: Some(Box::new(ty)),
         value: Box::new(value),

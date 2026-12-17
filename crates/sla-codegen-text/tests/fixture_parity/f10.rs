@@ -74,7 +74,7 @@ pub fn assert_copied_dispatch() {
             "main",
             &[],
             vec![
-                Node::LetStmt(LetStmt {
+                Node::LetStmt(LetStmt { line: 0,
                     name: "o".to_string(),
                     ty: Some(Box::new(option_ty(Type::Primitive(Primitive::I32)))),
                     value: Box::new(int(0)),

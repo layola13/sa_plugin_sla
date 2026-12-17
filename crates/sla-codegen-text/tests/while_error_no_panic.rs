@@ -28,7 +28,7 @@ fn erroring_while_body_returns_error_not_panic() {
     let body = vec![Node::WhileStmt(WhileStmt {
         cond: Box::new(cond),
         let_pattern: None,
-        body: vec![Node::LetStmt(LetStmt {
+        body: vec![Node::LetStmt(LetStmt { line: 0,
             name: "x".to_string(),
             ty: None,
             value: Box::new(asm_expr),

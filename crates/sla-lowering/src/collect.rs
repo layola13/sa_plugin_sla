@@ -152,7 +152,7 @@ mod tests {
     use sla_ast::{LetStmt, Literal};
 
     fn let_node(name: &str) -> Node {
-        Node::LetStmt(LetStmt {
+        Node::LetStmt(LetStmt { line: 0,
             name: name.to_string(),
             ty: None,
             value: Box::new(Node::Literal(Literal::IntVal(1))),

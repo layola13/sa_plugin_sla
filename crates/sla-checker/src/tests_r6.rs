@@ -39,7 +39,7 @@ fn expr_stmt(e: Node) -> Node {
 }
 
 fn let_stmt(name: &str, ty: Option<Type>, value: Node) -> Node {
-    Node::LetStmt(LetStmt {
+    Node::LetStmt(LetStmt { line: 0,
         name: name.to_string(),
         ty: ty.map(Box::new),
         value: Box::new(value),
@@ -323,7 +323,7 @@ fn r6_f3_root_reassign_while_borrowed() {
             vec![
                 let_stmt("s", None, pair_lit()),
                 let_stmt("x", None, borrow(field(ident("s"), "a"))),
-                Node::AssignStmt(AssignStmt {
+                Node::AssignStmt(AssignStmt { line: 0,
                     target: Box::new(ident("s")),
                     value: Box::new(pair_lit()),
                 }),
@@ -624,7 +624,7 @@ fn r6_loop_consume_fill_rejected() {
                             vec![("buf", ident("seed")), ("tag", ident("i"))],
                         ),
                     ),
-                    Node::AssignStmt(AssignStmt {
+                    Node::AssignStmt(AssignStmt { line: 0,
                         target: Box::new(ident("i")),
                         value: Box::new(bin(BinaryOp::Add, ident("i"), int_lit(1))),
                     }),
@@ -667,7 +667,7 @@ fn r6_fix_a_return_fill_inside_loop_is_legal() {
                 let_pattern: None,
                 body: vec![
                     expr_stmt(early_return),
-                    Node::AssignStmt(AssignStmt {
+                    Node::AssignStmt(AssignStmt { line: 0,
                         target: Box::new(ident("i")),
                         value: Box::new(bin(BinaryOp::Add, ident("i"), int_lit(1))),
                     }),
@@ -698,7 +698,7 @@ fn r6_fix_b_scalar_field_read_then_assign_is_legal() {
             vec![
                 let_stmt("s", None, pair_lit()),
                 let_stmt("old", None, field(ident("s"), "a")),
-                Node::AssignStmt(AssignStmt {
+                Node::AssignStmt(AssignStmt { line: 0,
                     target: Box::new(field(ident("s"), "a")),
                     value: Box::new(int_lit(9)),
                 }),

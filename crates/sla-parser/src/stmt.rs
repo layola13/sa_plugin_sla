@@ -80,6 +80,9 @@ impl<'a> Parser<'a> {
                 "loop labels are not supported".to_string(),
             ));
         }
+        // region-p3 58457 (S4): statement line for AssignStmt
+        // (the SLA-REGION-104 move point).
+        let line = self.cur_line();
         let expr = self.parse_expr(0)?;
         let stmt = if self.eat(Tag::Equal) {
             // Assignment; further `=` links make it a chain.
@@ -94,6 +97,7 @@ impl<'a> Parser<'a> {
             };
             if targets.len() == 1 {
                 Node::AssignStmt(AssignStmt {
+                    line,
                     target: Box::new(targets.into_iter().next().unwrap()),
                     value: Box::new(value),
                 })
@@ -102,12 +106,14 @@ impl<'a> Parser<'a> {
                 // (assignments emitted in reverse target order).
                 let tmp = self.synth_temp("__chain");
                 let mut body = vec![Node::LetStmt(LetStmt {
+                    line,
                     name: tmp.clone(),
                     ty: None,
                     value: Box::new(value),
                 })];
                 for target in targets.into_iter().rev() {
                     body.push(Node::AssignStmt(AssignStmt {
+                        line,
                         target: Box::new(target),
                         value: Box::new(Parser::make_identifier(&tmp)),
                     }));
@@ -118,6 +124,7 @@ impl<'a> Parser<'a> {
             self.advance();
             let rhs = self.parse_expr(0)?;
             Node::AssignStmt(AssignStmt {
+                line,
                 target: Box::new(expr.clone()),
                 value: Box::new(Node::BinaryExpr(BinaryExpr {
                     op,
@@ -131,6 +138,7 @@ impl<'a> Parser<'a> {
             let inner = Parser::make_call("unwrap_or", vec![expr.clone(), rhs]);
             let wrapped = Parser::make_call("Some", vec![inner]);
             Node::AssignStmt(AssignStmt {
+                line,
                 target: Box::new(expr),
                 value: Box::new(wrapped),
             })
@@ -147,6 +155,9 @@ impl<'a> Parser<'a> {
     /// Zig `parseLetStmt`, including let-else (pattern gate), tuple
     /// destructure and slice destructure forms.
     pub fn parse_let_stmt(&mut self) -> Result<Node, ParseError> {
+        // region-p3 58457 (S4): statement line for LetStmt
+        // (the SLA-REGION-104 move point).
+        let line = self.cur_line();
         self.expect(Tag::KeywordLet)?;
         // Legacy `let mut` is rejected by the Zig parser.
         if self.peek() == Tag::KeywordMut {
@@ -235,7 +246,7 @@ impl<'a> Parser<'a> {
         self.expect(Tag::Equal)?;
         let value = self.parse_expr(0)?;
         self.expect(Tag::Semicolon)?;
-        Ok(Node::LetStmt(LetStmt { name, ty, value: Box::new(value) }))
+        Ok(Node::LetStmt(LetStmt { line, name, ty, value: Box::new(value) }))
     }
 
     /// Zig `parseConstStmt` (also the shape of a top-level `const` decl).

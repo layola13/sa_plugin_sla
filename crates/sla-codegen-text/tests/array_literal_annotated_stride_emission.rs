@@ -51,7 +51,7 @@ fn annotated_array_let_of_bare_ints_lays_out_at_u8_stride() {
             params: Vec::new(),
             ret_ty: Box::new(void_ty()),
             body: vec![
-                Node::LetStmt(LetStmt {
+                Node::LetStmt(LetStmt { line: 0,
                     name: "a".to_string(),
                     ty: Some(Box::new(array_u8_ty(2))),
                     value: Box::new(Node::ArrayLiteral(ArrayLiteral {

@@ -233,7 +233,7 @@ fn generic_func_ref_becomes_mangled_identifier() {
         vec![],
         i32_ty(),
         vec![
-            Node::LetStmt(LetStmt {
+            Node::LetStmt(LetStmt { line: 0,
                 name: "f".to_string(),
                 ty: None,
                 value: Box::new(gref("fn_ptr_generic_identity", vec![i32_ty()])),
@@ -541,7 +541,7 @@ fn enum_literal_renamed_for_specialized_let() {
         vec![],
         i32_ty(),
         vec![
-            Node::LetStmt(LetStmt {
+            Node::LetStmt(LetStmt { line: 0,
                 name: "x".to_string(),
                 ty: Some(Box::new(ud("Option", vec![i32_ty()]))),
                 value: Box::new(Node::EnumLiteral(EnumLiteral {

@@ -28,7 +28,7 @@ pub fn build() -> (Node, MapCheckInfo) {
             "main",
             &[],
             vec![
-                Node::LetStmt(LetStmt {
+                Node::LetStmt(LetStmt { line: 0,
                     name: "m".to_string(),
                     ty: Some(Box::new(hashmap_i64_u64())),
                     value: Box::new(int(0)),

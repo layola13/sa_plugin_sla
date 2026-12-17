@@ -219,6 +219,10 @@ impl Checker {
         name: &str,
         ty: &Type,
         value: &Node,
+        // region-p3 58457 (S4): the let statement's line; an
+        // identifier value carries no line, so the 104 move
+        // point falls back to it.
+        stmt_line: u32,
     ) -> CheckResult<()> {
         if !arena_active() {
             return Ok(());
@@ -258,7 +262,7 @@ impl Checker {
                         ),
                     )
                     .with_point("promote", p.call_line)
-                    .with_point("move", value_line(value)));
+                    .with_point("move", if stmt_line != 0 { stmt_line } else { value_line(value) }));
                 }
                 self.register_promoted(name, p.target, p.call_line);
                 return Ok(());
@@ -789,6 +793,10 @@ impl Checker {
         &self,
         target: &Node,
         value: &Node,
+        // region-p3 58457 (S4): the assign statement's line,
+        // for the 104 move point (identifier values carry
+        // no line of their own).
+        stmt_line: u32,
     ) -> CheckResult<()> {
         if !arena_active() {
             return Ok(());
@@ -810,7 +818,7 @@ impl Checker {
                                 ),
                             )
                             .with_point("promote", p.call_line)
-                            .with_point("move", value_line(value)));
+                            .with_point("move", if stmt_line != 0 { stmt_line } else { value_line(value) }));
                         }
                     }
                 }

@@ -70,7 +70,7 @@ fn ret(v: Node) -> Node {
 }
 
 fn let_stmt(name: &str, value: Node) -> Node {
-    Node::LetStmt(LetStmt {
+    Node::LetStmt(LetStmt { line: 0,
         name: name.to_string(),
         ty: None,
         value: Box::new(value),
@@ -169,7 +169,7 @@ fn program_for_range() -> Node {
                     var_name: "i".to_string(),
                     start: Box::new(int(0)),
                     end: Some(Box::new(int(3))),
-                    body: vec![Node::AssignStmt(AssignStmt {
+                    body: vec![Node::AssignStmt(AssignStmt { line: 0,
                         target: Box::new(ident("s")),
                         value: Box::new(bin(BinaryOp::Add, ident("s"), ident("i"))),
                     })],

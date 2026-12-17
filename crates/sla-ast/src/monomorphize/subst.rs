@@ -109,7 +109,7 @@ impl Monomorphizer {
             | Node::TestDecl(_) => node,
 
             // -- statements --
-            Node::LetStmt(l) => Node::LetStmt(LetStmt {
+            Node::LetStmt(l) => Node::LetStmt(LetStmt { line: l.line,
                 name: l.name,
                 ty: l
                     .ty
@@ -139,7 +139,7 @@ impl Monomorphizer {
                 name: v.name,
                 ty: Box::new(self.substitute_type(&v.ty, params, args)),
             }),
-            Node::AssignStmt(a) => Node::AssignStmt(AssignStmt {
+            Node::AssignStmt(a) => Node::AssignStmt(AssignStmt { line: a.line,
                 target: Box::new(self.substitute_node(*a.target, params, args)),
                 value: Box::new(self.substitute_node(*a.value, params, args)),
             }),

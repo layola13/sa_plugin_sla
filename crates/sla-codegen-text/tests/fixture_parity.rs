@@ -86,7 +86,7 @@ pub fn println_stmt(args: Vec<Node>) -> Node {
 }
 
 pub fn let_stmt(name: &str, value: Node) -> Node {
-    Node::LetStmt(LetStmt {
+    Node::LetStmt(LetStmt { line: 0,
         name: name.to_string(),
         ty: None,
         value: Box::new(value),
@@ -94,7 +94,7 @@ pub fn let_stmt(name: &str, value: Node) -> Node {
 }
 
 pub fn let_typed(name: &str, value: Node) -> Node {
-    Node::LetStmt(LetStmt {
+    Node::LetStmt(LetStmt { line: 0,
         name: name.to_string(),
         ty: Some(Box::new(i32t())),
         value: Box::new(value),
@@ -113,7 +113,7 @@ pub fn expr_stmt(expr: Node) -> Node {
 }
 
 pub fn assign(target: &str, value: Node) -> Node {
-    Node::AssignStmt(AssignStmt {
+    Node::AssignStmt(AssignStmt { line: 0,
         target: Box::new(ident(target)),
         value: Box::new(value),
     })

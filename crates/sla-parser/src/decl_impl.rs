@@ -163,6 +163,7 @@ impl<'a> Parser<'a> {
             ret_borrow_origin: None,
             is_variadic: false,
             contracts: Vec::new(),
+            region: None,
         }))
     }
 

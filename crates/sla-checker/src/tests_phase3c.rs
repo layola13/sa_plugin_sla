@@ -74,6 +74,7 @@ fn func(
         is_async: false,
         is_variadic: false,
         contracts: Vec::new(),
+        region: None,
     })
 }
 
@@ -258,6 +259,7 @@ fn generic_receiver_key_uses_base_name() {
         is_async: false,
         is_variadic: false,
         contracts: Vec::new(),
+        region: None,
     });
     let result = checker.check_program(&Program { decls: vec![host] });
     assert!(result.is_ok(), "{result:?}");

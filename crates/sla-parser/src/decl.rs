@@ -178,6 +178,7 @@ impl<'a> Parser<'a> {
                 | "intrinsic"
                 | "requires"
                 | "ensures"
+                | "region"
                
         )
         // NOTE: Zig also admits imported-macro names and
@@ -218,8 +219,13 @@ impl<'a> Parser<'a> {
                     name: hook,
                 }))
             }
-            "requires" | "ensures" => {
-                self.parse_contract_attr_decl(name == "ensures", at_line)
+            "requires" | "ensures" | "region" => {
+                let head = match name.as_str() {
+                    "ensures" => crate::decl_contract::ContractAttrHead::Ensures,
+                    "region" => crate::decl_contract::ContractAttrHead::Region,
+                    _ => crate::decl_contract::ContractAttrHead::Requires,
+                };
+                self.parse_contract_attr_decl(head, at_line)
             }
             "sublanguage" => self.parse_sublanguage_decl(),
             "test" => self.parse_test_decl(),
@@ -456,6 +462,7 @@ impl<'a> Parser<'a> {
             ret_borrow_origin,
             is_variadic: is_variadic_decl,
             contracts: Vec::new(),
+            region: None,
         }))
     }
 

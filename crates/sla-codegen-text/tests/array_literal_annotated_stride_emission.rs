@@ -71,6 +71,7 @@ fn annotated_array_let_of_bare_ints_lays_out_at_u8_stride() {
             ret_borrow_origin: None,
             is_variadic: false,
             contracts: Vec::new(),
+            region: None,
         })],
     });
     let check = MapCheckInfo::new();

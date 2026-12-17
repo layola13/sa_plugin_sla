@@ -110,6 +110,12 @@ pub enum ErrorKind {
     ContractRequiresUnproven,
     ContractEnsuresUnproven,
     ContractRecursive,
+    // region-p3 58457 (S1): `@region` clause gates. The stable
+    // SLA-REGION-001 / -002 / -005 codes ride in
+    // `Diagnostic::marker`; kinds stay form-named.
+    RegionNonBorrowReturn,
+    RegionItemUntieable,
+    RegionClauseMalformed,
 }
 
 impl ErrorKind {
@@ -174,6 +180,9 @@ impl ErrorKind {
             ErrorKind::ContractRequiresUnproven => "ContractRequiresUnproven",
             ErrorKind::ContractEnsuresUnproven => "ContractEnsuresUnproven",
             ErrorKind::ContractRecursive => "ContractRecursive",
+            ErrorKind::RegionNonBorrowReturn => "RegionNonBorrowReturn",
+            ErrorKind::RegionItemUntieable => "RegionItemUntieable",
+            ErrorKind::RegionClauseMalformed => "RegionClauseMalformed",
         }
     }
 }

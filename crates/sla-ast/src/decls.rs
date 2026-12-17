@@ -144,6 +144,37 @@ pub struct FuncDecl {
     /// attributes stacked before this function, in source order.
     /// Empty for functions without contracts (the common case).
     pub contracts: Vec<ContractAttr>,
+    /// region-p3 58457 (S1): the `@region(...)` return-borrow
+    /// contract clause, when written. `None` keeps today's
+    /// semantics (no clause = no tightening; call sites treat
+    /// the returned borrow as tied to every borrow parameter's
+    /// shortest domain, as before).
+    pub region: Option<RegionClause>,
+}
+
+/// region-p3 58457 (S1): one `@region(...)` clause — the set of
+/// parameters the returned borrow is tied to. An empty item
+/// list (`@region()`) ties the returned borrow to static data
+/// only. Clause legality (borrow-carrying return, tieable
+/// parameters, item form) is the checker's S1 gate
+/// (SLA-REGION-001/002/005), not the parser's.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RegionClause {
+    pub items: Vec<RegionItem>,
+    /// 1-based source line of the `@` attribute — the contract
+    /// anchor of the two-point diagnostics (S4 pipeline).
+    pub line: u32,
+}
+
+/// region-p3 58457 (S1): one `@region` item. `name` ties the
+/// returned borrow to the parameter itself; `name.*` ties it
+/// to the data the parameter points at (the borrow's domain
+/// follows the pointee, not the carrier).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RegionItem {
+    pub param: String,
+    /// Written `name.*`.
+    pub deref: bool,
 }
 
 /// contract-attr 55859 (S1): which side of a function a contract

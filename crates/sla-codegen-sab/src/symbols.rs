@@ -350,6 +350,7 @@ mod tests {
         FuncDecl {
             is_variadic: false,
             contracts: Vec::new(),
+            region: None,
             name: name.to_string(),
             is_pub: false,
             is_extern,

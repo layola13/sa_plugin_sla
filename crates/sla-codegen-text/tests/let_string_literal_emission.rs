@@ -57,6 +57,7 @@ fn func_with_let(name: &str, ty: Option<Type>) -> Node {
             ret_borrow_origin: None,
             is_variadic: false,
             contracts: Vec::new(),
+            region: None,
         })],
     })
 }

@@ -90,6 +90,7 @@ impl Monomorphizer {
                     ret_borrow_origin: f.ret_borrow_origin,
                     is_variadic: f.is_variadic,
                     contracts: f.contracts.clone(),
+                    region: f.region,
                 })
             }
             Node::Program(_)

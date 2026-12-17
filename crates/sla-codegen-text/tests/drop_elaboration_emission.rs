@@ -73,6 +73,7 @@ fn release_param_program(ty: Type, extra_decls: Vec<Node>) -> (Node, MapCheckInf
         ret_borrow_origin: None,
         is_variadic: false,
         contracts: Vec::new(),
+        region: None,
     }));
     let program = Node::Program(Program { decls });
     let Node::Program(prog) = &program else {

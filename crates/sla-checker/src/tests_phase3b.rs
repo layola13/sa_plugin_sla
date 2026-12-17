@@ -113,6 +113,7 @@ fn func(
         is_async: false,
         is_variadic: false,
         contracts: Vec::new(),
+        region: None,
     })
 }
 

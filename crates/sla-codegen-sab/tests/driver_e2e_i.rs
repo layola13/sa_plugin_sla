@@ -40,6 +40,7 @@ fn func(name: &str, body: Vec<Node>) -> Node {
     Node::FuncDecl(FuncDecl {
         is_variadic: false,
         contracts: Vec::new(),
+        region: None,
         name: name.to_string(),
         is_pub: false,
         is_extern: false,
@@ -627,6 +628,7 @@ fn i_impl_and_overload_decls_generate() {
         Node::FuncDecl(FuncDecl {
             is_variadic: false,
             contracts: Vec::new(),
+            region: None,
             name: name.to_string(),
             is_pub: false,
             is_extern: false,

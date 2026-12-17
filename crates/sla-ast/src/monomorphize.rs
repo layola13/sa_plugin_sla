@@ -311,6 +311,7 @@ impl Monomorphizer {
             ret_borrow_origin: template.ret_borrow_origin.clone(),
             is_variadic: template.is_variadic,
             contracts: template.contracts.clone(),
+            region: template.region.clone(),
         }));
         Ok(())
     }

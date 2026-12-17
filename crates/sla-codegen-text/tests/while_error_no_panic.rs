@@ -54,6 +54,7 @@ fn erroring_while_body_returns_error_not_panic() {
             ret_borrow_origin: None,
             is_variadic: false,
             contracts: Vec::new(),
+            region: None,
         })],
     });
 

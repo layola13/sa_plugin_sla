@@ -81,6 +81,7 @@ fn str_eq_uses_bytewise_str_eq_macro() {
             ret_borrow_origin: None,
             is_variadic: false,
             contracts: Vec::new(),
+            region: None,
         })],
     });
     let mut check = MapCheckInfo::new();

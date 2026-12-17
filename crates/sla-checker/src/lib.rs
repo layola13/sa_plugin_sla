@@ -73,6 +73,7 @@ mod check_std_leaf2;
 mod check_std_leaf3;
 mod check_trait;
 mod check_contract;
+mod check_region;
 mod check_contract_lin;
 mod check_contract_proof;
 mod check_contract_exec;
@@ -120,6 +121,9 @@ mod tests_const_assign;
 
 #[cfg(test)]
 mod tests_contract;
+
+#[cfg(test)]
+mod tests_region;
 
 #[cfg(test)]
 mod tests_contract_proof;

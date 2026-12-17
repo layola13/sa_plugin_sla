@@ -652,11 +652,14 @@ impl Checker {
                     // are skipped).
                     if !f.is_decl_only && (!f.is_extern || !f.body.is_empty()) {
                         self.check_func(f)?;
-                    } else if !f.contracts.is_empty() {
+                    } else if !f.contracts.is_empty() || f.region.is_some() {
                         // contract-attr 55859 (S2): a body-less
                         // declaration's predicates are still
                         // judged; the gate is declaration-level.
+                        // region-p3 58457 (S1): the @region
+                        // clause gate is declaration-level too.
                         self.check_contracts(f)?;
+                        self.check_region_clause(f)?;
                     }
                 }
                 Node::TestDecl(t) => self.check_test(t)?,
@@ -688,6 +691,9 @@ impl Checker {
         // typing at declaration level, before the body, so an
         // illegal predicate is rejected at its attribute line.
         self.check_contracts(func)?;
+        // region-p3 58457 (S1): @region clause legality at
+        // declaration level, before the body (001/002/005).
+        self.check_region_clause(func)?;
         // R-3: borrow-origin declaration gates + per-function
         // ledger reset; the current function is remembered for
         // the return gate.

@@ -1,6 +1,12 @@
 // SPEC-ONLY (P1 58861, not wired into harness yet)
-// expect: pass for ok_promote_freeze; SLA-FROZEN-003 for
-//   bad_freeze_arena_borrow; ArenaEscape for bad_frozen_escape.
+// expect: pass for ok_promote_freeze; ArenaUnsafe for
+//   bad_freeze_arena_borrow (S3 amendment, muse 59368: the
+//   pre-existing arena-root rule rejects the borrow-typed let
+//   before the freeze gate, identically on base 980aa71, so the
+//   designed SLA-FROZEN-003 is unreachable for a let-bound arena
+//   borrow); SLA-FROZEN-003 for bad_freeze_arena_param_borrow
+//   (the reachable freeze-gate form); ArenaEscape for
+//   bad_frozen_escape.
 // Design: 2.5/4 combination point (P3-X1 promoted) - promote then
 // freeze is the zero-copy sharing finish: the promoted ordinary-
 // domain value freezes and crosses spawn legally. Freezing an
@@ -29,6 +35,13 @@ fn bad_freeze_arena_borrow() -> i64 {
         v.push(format("a"));
         let r = &v;
         let f = freeze(^r);
+        return f.len();
+    }
+}
+
+fn bad_freeze_arena_param_borrow(p: &Vec<String>) -> i64 {
+    arena {
+        let f = freeze(^p);
         return f.len();
     }
 }

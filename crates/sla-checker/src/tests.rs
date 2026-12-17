@@ -573,6 +573,7 @@ fn extern_bypass_ignores_arg_types() {
             is_variadic: false,
             ret_abi: "i32".to_string(),
             fallible: false,
+            region: None,
         },
     );
     let program = Program {
@@ -605,6 +606,7 @@ fn extern_move_contract_consumes() {
             is_variadic: false,
             ret_abi: "void".to_string(),
             fallible: false,
+            region: None,
         },
     );
     let program = Program {

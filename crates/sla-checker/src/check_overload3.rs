@@ -31,6 +31,10 @@ pub fn extern_sig_from_parts(
         is_variadic,
         ret_abi: ret_abi.to_string(),
         fallible,
+        // region-p3 58457 (S2): parts-built signatures carry no
+        // clause; the plugin wiring attaches the contract's
+        // `@region` after construction.
+        region: None,
     }
 }
 

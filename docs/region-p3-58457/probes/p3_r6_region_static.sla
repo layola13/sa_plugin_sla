@@ -3,9 +3,10 @@
 // Design: 2.1/2.3 R-6 - @region() ties only to static data (literals);
 // a borrow of a local String violates the empty clause.
 // Diff role: new-feature gate.
+const GREETING: String = "lit";
 @region()
 fn ok_static() -> &String {
-    return &"lit";
+    return &GREETING;
 }
 
 @region()

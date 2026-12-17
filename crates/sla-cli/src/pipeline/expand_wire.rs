@@ -62,6 +62,12 @@ pub fn register_imported_signatures(
                     checker.register_imported_signature(&func.name, sig.clone());
                     let alias = format!("{}__{}", module.namespace, func.name);
                     checker.register_imported_signature(&alias, sig);
+                    // region-p3 58457 (S2): imported `@region`
+                    // clauses ride beside the signature.
+                    if let Some(clause) = &func.region {
+                        checker.register_region_clause(&func.name, clause.clone());
+                        checker.register_region_clause(&alias, clause.clone());
+                    }
                     if !func.generics.is_empty() {
                         // DEF-RUST-BUNDLE3-GENBORROW: keep the
                         // template's generic parameter names next
@@ -103,6 +109,9 @@ pub fn register_imported_signatures(
                                 ),
                             };
                             checker.register_imported_signature(&symbol, func_sig(func));
+                            if let Some(clause) = &func.region {
+                                checker.register_region_clause(&symbol, clause.clone());
+                            }
                         }
                     }
                 }

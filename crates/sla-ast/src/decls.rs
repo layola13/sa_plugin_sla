@@ -158,7 +158,7 @@ pub struct FuncDecl {
 /// only. Clause legality (borrow-carrying return, tieable
 /// parameters, item form) is the checker's S1 gate
 /// (SLA-REGION-001/002/005), not the parser's.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RegionClause {
     pub items: Vec<RegionItem>,
     /// 1-based source line of the `@` attribute — the contract
@@ -170,7 +170,7 @@ pub struct RegionClause {
 /// returned borrow to the parameter itself; `name.*` ties it
 /// to the data the parameter points at (the borrow's domain
 /// follows the pointee, not the carrier).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RegionItem {
     pub param: String,
     /// Written `name.*`.

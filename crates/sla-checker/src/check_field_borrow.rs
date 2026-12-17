@@ -333,6 +333,13 @@ impl Checker {
         if crate::types_util::is_borrow_like_type(root_ty) {
             return Ok(());
         }
+        // region-p3 58457 (S2): a global-scope root (frame 0,
+        // top-level consts) is static data — it is not dropped
+        // when the function returns, so borrowing it cannot
+        // dangle. The gate's premise is a function-local root.
+        if self.scopes.frame_of(&place.root) == Some(0) {
+            return Ok(());
+        }
         // D-1 (task 43): a borrow through a raw-pointer deref
         // (`&(*p)` where `p: *T`) reborrows the pointee, which the
         // pointer does not own - the pointee's lifetime is not tied

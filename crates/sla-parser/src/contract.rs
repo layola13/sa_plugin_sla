@@ -40,6 +40,10 @@ pub struct ExternalFunction {
     pub return_fallible: bool,
     /// R-3: the parameter list ends with a C-variadic `...`.
     pub is_variadic: bool,
+    /// region-p3 58457 (S2): an `@region(...)` line directly
+    /// above the `@extern` line ties the returned borrow to
+    /// contract parameters (design §2.2 modularity).
+    pub region: Option<sla_ast::decls::RegionClause>,
 }
 
 /// One `#def` layout define (Zig `contract_parser.LayoutDefine`).
@@ -85,16 +89,71 @@ fn trim_space_tab(s: &str) -> &str {
 /// `loadContracts` relies on this for the absent half of a pair).
 pub fn parse_sai(content: &str) -> Result<Vec<ExternalFunction>, ContractParseError> {
     let mut functions = Vec::new();
-    for raw_line in content.split('\n') {
+    // region-p3 58457 (S2): an `@region(...)` line attaches
+    // to the next `@extern` line; its contract point is the
+    // 1-based line inside the .sai file.
+    let mut pending_region: Option<sla_ast::decls::RegionClause> = None;
+    for (idx, raw_line) in content.split('\n').enumerate() {
         let line = trim(raw_line);
         if line.is_empty() || line.starts_with("//") {
             continue;
         }
+        if line.starts_with("@region") {
+            pending_region = Some(parse_region_line(line, (idx + 1) as u32)?);
+            continue;
+        }
         if line.starts_with("@extern") {
-            functions.push(parse_extern_line(line)?);
+            let mut func = parse_extern_line(line)?;
+            func.region = pending_region.take();
+            functions.push(func);
         }
     }
     Ok(functions)
+}
+
+/// region-p3 58457 (S2): `@region(a, b.*)` — items split on
+/// ',', a trailing `.*` marks the deref tie. A malformed
+/// item is a loud parse error, never silently dropped.
+fn parse_region_line(
+    line: &str,
+    line_no: u32,
+) -> Result<sla_ast::decls::RegionClause, ContractParseError> {
+    let open = line
+        .find('(')
+        .ok_or(ContractParseError::SaiParseError)?;
+    let close = line
+        .rfind(')')
+        .ok_or(ContractParseError::SaiParseError)?;
+    if close < open {
+        return Err(ContractParseError::SaiParseError);
+    }
+    let inner = &line[open + 1..close];
+    let mut items = Vec::new();
+    for raw in inner.split(',') {
+        let item = trim_space_tab(raw);
+        if item.is_empty() {
+            continue;
+        }
+        let (param, deref) = match item.strip_suffix(".*") {
+            Some(name) => (trim_space_tab(name), true),
+            None => (item, false),
+        };
+        if param.is_empty()
+            || !param
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            return Err(ContractParseError::SaiParseError);
+        }
+        items.push(sla_ast::decls::RegionItem {
+            param: param.to_string(),
+            deref,
+        });
+    }
+    Ok(sla_ast::decls::RegionClause {
+        items,
+        line: line_no,
+    })
 }
 
 /// Zig `parseExternLine`. The reference line shape is:
@@ -212,6 +271,7 @@ fn parse_extern_line(line: &str) -> Result<ExternalFunction, ContractParseError>
         ret_ty: ret_ty.to_string(),
         return_fallible,
         is_variadic,
+        region: None,
     })
 }
 
@@ -294,6 +354,23 @@ mod tests {
         assert!(!functions[0].return_fallible);
         assert_eq!(functions[2].ret_ty, "i32");
         assert!(functions[2].return_fallible);
+
+        // region-p3 58457 (S2): an `@region` line attaches to
+        // the next `@extern`; other declarations stay untied.
+        let region_content = "@region(a, b.*)\n\
+            @extern ext_pick(&a: ptr, &b: ptr) -> ptr\n\
+            @extern ext_plain(x: u64) -> u32\n";
+        let functions = parse_sai(region_content).unwrap();
+        assert_eq!(functions.len(), 2);
+        let clause = functions[0].region.as_ref().expect("region clause");
+        assert_eq!(clause.line, 1);
+        assert_eq!(clause.items.len(), 2);
+        assert_eq!(clause.items[0].param, "a");
+        assert!(!clause.items[0].deref);
+        assert_eq!(clause.items[1].param, "b");
+        assert!(clause.items[1].deref);
+        assert!(functions[1].region.is_none());
+        assert!(parse_sai("@region(a..)\n@extern f() -> u32\n").is_err());
 
         let defines = parse_sal(sal_content).unwrap();
         assert_eq!(defines.len(), 3);

@@ -44,7 +44,7 @@ use std::path::Path;
 /// unification needs (candidate identity and matching both work on
 /// spellings, exactly as Zig's contract registration does).
 pub fn extern_sig_of(func: &ExternalFunction) -> ExternSig {
-    sla_checker::check_overload3::extern_sig_from_parts(
+    let mut sig = sla_checker::check_overload3::extern_sig_from_parts(
         &func
             .params
             .iter()
@@ -53,7 +53,11 @@ pub fn extern_sig_of(func: &ExternalFunction) -> ExternSig {
         &func.ret_ty,
         func.return_fallible,
         func.is_variadic,
-    )
+    );
+    // region-p3 58457 (S2): the contract's `@region` clause
+    // rides into the checker registration (design §2.2).
+    sig.region = func.region.clone();
+    sig
 }
 
 /// The program's `@import` paths, in declaration order (Zig
@@ -150,6 +154,7 @@ mod tests {
             ret_ty: "i32".to_string(),
             return_fallible: false,
             is_variadic: false,
+            region: None,
         };
         let sig = extern_sig_of(&func);
         assert_eq!(sig.move_params, vec![true]);

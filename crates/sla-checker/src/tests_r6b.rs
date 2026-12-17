@@ -235,6 +235,7 @@ fn r6_headerless_extern_bypass_still_works() {
             is_variadic: false,
             ret_abi: "i32".to_string(),
             fallible: false,
+            region: None,
         },
     );
     let program = Program {

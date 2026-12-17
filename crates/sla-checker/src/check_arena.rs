@@ -198,7 +198,7 @@ impl Checker {
 
     /// Which live arena frame (index into the stack) owns `name` as a
     /// root, if any.
-    fn arena_root_domain(&self, name: &str) -> Option<usize> {
+    pub(crate) fn arena_root_domain(&self, name: &str) -> Option<usize> {
         with_stack(|s| {
             s.iter()
                 .rposition(|f| f.roots.iter().any(|r| r == name))
@@ -504,6 +504,14 @@ impl Checker {
         // this arm is inert).
         if call.func_name == "go" {
             for a in &call.args {
+                // region-p3 58457 (S2): a region-tied result
+                // crossing to a goroutine substitutes its tied
+                // domain into this route (SLA-REGION-004).
+                self.region_check_escape_crossing(
+                    a,
+                    call.line,
+                    "the goroutine boundary",
+                )?;
                 if self.expr_reaches_current_root(a) {
                     return Err(err(
                         ErrorKind::ArenaGoroutine,
@@ -520,6 +528,14 @@ impl Checker {
                     let base = ud.name.rsplit("::").next().unwrap_or(ud.name.as_str());
                     if base == "Chan" || base == "Sender" {
                         for a in call.args.iter().skip(1) {
+                            // region-p3 58457 (S2): tied-domain
+                            // substitution on the channel route
+                            // (SLA-REGION-004).
+                            self.region_check_escape_crossing(
+                                a,
+                                call.line,
+                                "a channel",
+                            )?;
                             if self.expr_reaches_current_root(a) {
                                 return Err(err(
                                     ErrorKind::ArenaGoroutine,

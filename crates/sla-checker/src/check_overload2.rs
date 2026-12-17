@@ -424,6 +424,9 @@ pub(crate) fn extern_sig_of_decl(func: &FuncDecl) -> ExternSig {
         is_variadic: func.is_variadic,
         ret_abi: param_spelling(&func.ret_ty),
         fallible: false,
+        // region-p3 58457 (S2): a declaration lowered to an
+        // extern signature keeps its return-tie clause.
+        region: func.region.clone(),
     }
 }
 

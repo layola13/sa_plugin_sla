@@ -19,7 +19,7 @@ use crate::diag::{CheckResult, Diagnostic, ErrorKind};
 use crate::rules::ValueState;
 use crate::scope::{Binding, BindingId, ScopeStack};
 use crate::types_util;
-use sla_ast::decls::{FuncDecl, MacroDecl, Param};
+use sla_ast::decls::{FuncDecl, MacroDecl, Param, RegionClause};
 use sla_ast::node::Node;
 use sla_ast::types::Type;
 use std::collections::HashMap;
@@ -121,6 +121,11 @@ pub struct ExternSig {
     pub ret_abi: String,
     /// R-6 / lang-gap A_min: the contract declared `-> T!`.
     pub fallible: bool,
+    /// region-p3 58457 (S2): the contract's `@region(...)`
+    /// return-tie clause, carried from the `.sai` declaration
+    /// (design §2.2 modularity: call sites tie without the
+    /// callee body).
+    pub region: Option<RegionClause>,
 }
 
 /// Registered struct shape for field access and Copy derivation.
@@ -272,6 +277,17 @@ pub struct Checker {
     /// event on their owner; reading one is
     /// BorrowUseAfterInvalidation.
     pub origin_invalidated: std::collections::HashSet<String>,
+    /// region-p3 58457 (S2): `@region` clauses by callable name
+    /// (function symbol or imported name), filled at
+    /// registration so call sites can tie result domains
+    /// without the callee body (design §2.2). Extern contracts
+    /// carry their clause in `ExternSig.region` instead.
+    pub region_clauses: HashMap<String, RegionClause>,
+    /// region-p3 58457 (S2): live region-tied views,
+    /// function-local (check_region.rs): binding -> the caller
+    /// roots its borrow is tied to (domain intersection),
+    /// plus the producing clause line for diagnostics.
+    pub region_views: Vec<crate::check_region::RegionView>,
     /// DEF-RUST-FITER-HELDCHAIN-RESIDUAL: held iterator-chain
     /// bindings (mirrors codegen `iter_chain_bindings`,
     /// codegen.rs:93): BindingId -> the chain stages the held
@@ -402,6 +418,8 @@ impl Checker {
             field_borrows: Vec::new(),
             origin_views: Vec::new(),
             origin_invalidated: std::collections::HashSet::new(),
+            region_clauses: HashMap::new(),
+            region_views: Vec::new(),
             chain_bindings: HashMap::new(),
             extern_funcs: HashMap::new(),
             imported_funcs: HashMap::new(),
@@ -478,6 +496,12 @@ impl Checker {
             param_may_write: crate::check_call_places::param_may_write_flags(func),
         };
         self.funcs.insert(symbol.to_string(), sig);
+        // region-p3 58457 (S2): the clause rides beside the
+        // signature so call sites can tie result domains.
+        if let Some(clause) = &func.region {
+            self.region_clauses
+                .insert(symbol.to_string(), clause.clone());
+        }
         if !func.generics.is_empty() {
             self.func_generics
                 .insert(symbol.to_string(), func.generics.clone());
@@ -506,6 +530,13 @@ impl Checker {
     /// Mirrors Zig `registerImportedFunctionSignature`.
     pub fn register_imported_signature(&mut self, name: &str, sig: FuncSig) {
         self.imported_funcs.insert(name.to_string(), sig);
+    }
+
+    /// region-p3 58457 (S2): attach a `@region` clause to a
+    /// callable registered without its declaration (imported
+    /// signatures), so call sites can tie result domains.
+    pub fn register_region_clause(&mut self, name: &str, clause: RegionClause) {
+        self.region_clauses.insert(name.to_string(), clause);
     }
 
     /// Mirrors the `.sai` contract registration that fills

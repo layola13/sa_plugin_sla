@@ -42,6 +42,9 @@ impl Checker {
             }
             Node::AssignStmt(a) => {
                 self.arena_check_assign(&a.target, &a.value)?;
+                // region-p3 58457 (S2): tied-domain store gate
+                // (SLA-REGION-004) beside the arena store gate.
+                self.region_check_escape_assign(&a.target, &a.value)?;
                 self.check_assign(&a.target, &a.value)
             }
             Node::BlockStmt(b) => self.check_block(&b.body),
@@ -246,6 +249,8 @@ impl Checker {
             self.arena_on_let(name, &expected, value)?;
             // R-3: borrow-origin registration for view bindings.
             self.origin_on_bind(name, value, &expected)?;
+            // region-p3 58457 (S2): region-tied view registration.
+            self.region_on_bind(name, value);
         }
         // Implicit-move consumption exists only in the `let` arm.
         if !is_const {
@@ -261,6 +266,9 @@ impl Checker {
                         self.check_let_move_root_free(src, name)?;
                         // R-3: moving an owner invalidates its views.
                         self.origin_on_move(src);
+                        // region-p3 58457 (S2): tied views of a
+                        // moved root degrade to temporary ties.
+                        self.region_on_move(src);
                         self.consume_binding(src, "implicit let move")?;
                     }
                 }
@@ -515,6 +523,8 @@ impl Checker {
             }
             // R-3: borrow-origin merge/rebind gate.
             self.origin_on_assign(name, value, &val_ty)?;
+            // region-p3 58457 (S2): region-tied view rebind.
+            self.region_on_assign(name, value);
             if let Node::Identifier(src) = value {
                 if !self.type_is_copy(&val_ty) && !is_borrow_like_type(&val_ty) {
                     self.consume_binding(src, "assignment move")?;
@@ -595,6 +605,19 @@ impl Checker {
         }
         if let Some(v) = value {
             let val_ty = self.check_expr(v)?;
+            // region-p3 58457 (S2): definition-point tie gate
+            // (003/006) and call-site domain escape (004) on
+            // the return route, ahead of the generic
+            // element-borrow gate so clause functions report
+            // the region codes.
+            let exit_line = match node {
+                Node::ReturnStmt(r) => r.line,
+                _ => 0,
+            };
+            if let Some(func) = self.current_func.clone() {
+                self.region_check_return(&func, value, &val_ty, exit_line)?;
+            }
+            self.region_check_escape_return(value, exit_line)?;
             // Element-borrow return gate: a borrow whose place
             // roots at a function-local owned binding must not
             // escape through the return — the root is dropped

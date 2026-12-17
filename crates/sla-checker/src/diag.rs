@@ -116,6 +116,12 @@ pub enum ErrorKind {
     RegionNonBorrowReturn,
     RegionItemUntieable,
     RegionClauseMalformed,
+    // region-p3 58457 (S2): definition-point source ties
+    // (SLA-REGION-003 / -006) and call-site domain escape
+    // (SLA-REGION-004), design §2.3.
+    RegionReturnTie,
+    RegionCallEscape,
+    RegionStaticTie,
 }
 
 impl ErrorKind {
@@ -183,6 +189,9 @@ impl ErrorKind {
             ErrorKind::RegionNonBorrowReturn => "RegionNonBorrowReturn",
             ErrorKind::RegionItemUntieable => "RegionItemUntieable",
             ErrorKind::RegionClauseMalformed => "RegionClauseMalformed",
+            ErrorKind::RegionReturnTie => "RegionReturnTie",
+            ErrorKind::RegionCallEscape => "RegionCallEscape",
+            ErrorKind::RegionStaticTie => "RegionStaticTie",
         }
     }
 }

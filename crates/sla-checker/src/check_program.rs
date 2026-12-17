@@ -699,6 +699,8 @@ impl Checker {
         // the return gate.
         self.origin_check_decl(func)?;
         self.origin_reset();
+        // region-p3 58457 (S2): per-function region-view ledger.
+        self.region_reset();
         // DEF-RUST-FITER-HELDCHAIN-RESIDUAL: clear the held
         // chain-binding table per function, mirroring the
         // codegen's per-function `iter_chain_bindings.clear()`
@@ -860,6 +862,11 @@ impl Checker {
         // place's root identifier node.
         let root_ty = crate::check_field_borrow::place_root_node(inner)
             .and_then(|n| self.expr_types.get(&node_key_of(n)).cloned());
+        // region-p3 58457 (S2): tail-form definition-point
+        // and escape gates (no concrete exit line on a tail
+        // expression; the contract point still lands).
+        self.region_check_return(func, Some(inner), &ty, 0)?;
+        self.region_check_escape_return(Some(inner), 0)?;
         self.check_return_borrow_escape(inner, &ty, root_ty.as_ref())?;
         if value_assignable_to(ret_ty, &ty) {
             Ok(())
@@ -882,6 +889,8 @@ impl Checker {
         // (the codegen resets `iter_chain_bindings` per test
         // decl too).
         self.chain_bindings.clear();
+        // region-p3 58457 (S2): region views are function-local.
+        self.region_reset();
         let frame = self.scopes.push_frame();
         let saved_root = self.fn_root_depth;
         let saved_ret = self
